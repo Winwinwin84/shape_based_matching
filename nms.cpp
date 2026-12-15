@@ -7,13 +7,20 @@ namespace shm
 static double intersection_area(const cv::RotatedRect &a, const cv::RotatedRect &b)
 {
     std::vector<cv::Point2f> pts;
-    cv::Rect2f ra(a), rb(b);
+    auto bbox = [](const cv::RotatedRect &r) {
+        cv::Point2f v[4];
+        r.points(v);
+        float minx = v[0].x, maxx = v[0].x, miny = v[0].y, maxy = v[0].y;
+        for (int i = 1; i < 4; ++i)
+        {
+            minx = std::min(minx, v[i].x); maxx = std::max(maxx, v[i].x);
+            miny = std::min(miny, v[i].y); maxy = std::max(maxy, v[i].y);
+        }
+        return cv::Rect2f(minx, miny, maxx - minx, maxy - miny);
+    };
+    cv::Rect2f ra = bbox(a), rb = bbox(b);
     // Fast reject on axis-aligned bounding boxes
     if ((ra & rb).area() <= 0.f)
-        return 0.0;
-
-    cv::Rect2f bound = ra | rb;
-    if (bound.area() <= 0.f)
         return 0.0;
 
     int inter = cv::rotatedRectangleIntersection(a, b, pts);

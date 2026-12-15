@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include <psapi.h>
+#pragma comment(lib, "psapi.lib")
 
 #include <chrono>
 #include <cstdio>
@@ -25,7 +26,7 @@
 static double now_ms()
 {
     using namespace std::chrono;
-    return duration<double, milli>(steady_clock::now().time_since_epoch()).count();
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
 static double working_set_mb()
@@ -155,10 +156,11 @@ int main(int argc, char **argv)
     // ---- scale-capable model (coarse), class-filtered find ----
     rc = shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
                           0.f, 360.f, 15.f, 0.6f, 1.4f, 0.2f, 128, "rot_scale");
-    FindResult scaled = do_find(h, scene, "rot_scale", 90.f, 8, 0.5f);
+    // Coarse 15 deg step => expect a somewhat lower score than the 1 deg model
+    FindResult scaled = do_find(h, scene, "rot_scale", 70.f, 8, 0.5f);
     printf("\n[find rot_scale] rc=%d\n", rc); print_results(scaled);
     if (scaled.count == 0) { printf("FAIL: scale model found nothing\n"); ++failures; }
-    else if (scaled.scores[0] >= 90 && (scaled.scale[0] < 0.8 || scaled.scale[0] > 1.2))
+    else if (scaled.scale[0] < 0.8 || scaled.scale[0] > 1.2)
     { printf("WARN: scale far from 1.0\n"); }
 
     // ---- concurrent workers on one handle (LabVIEW parallel workers) ----
