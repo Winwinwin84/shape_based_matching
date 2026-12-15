@@ -14,10 +14,12 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
 
+#define NOMINMAX // windows.h defines max/min macros that break std::max/std::min
 #include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -168,10 +170,10 @@ static void test_subpixel_accuracy(const cv::Mat &templ)
     CHECK(rc == SHM_OK, "train translation model");
 
     // Sample a full period of the 4-px level-0 lattice with fractional
-    // ground-truth positions (never on the lattice itself).
+    // ground-truth positions (never on the lattice itself), 8x8 phases.
     std::vector<double> dxs, dys;
-    for (double fx = 0.375; fx < 4.0; fx += 1.0)
-        for (double fy = 0.375; fy < 4.0; fy += 1.0)
+    for (double fx = 0.375; fx < 4.0; fx += 0.5)
+        for (double fy = 0.375; fy < 4.0; fy += 0.5)
         { dxs.push_back(fx); dys.push_back(fy); }
 
     std::vector<double> err_int, err_sub;
@@ -210,18 +212,27 @@ static void test_subpixel_accuracy(const cv::Mat &templ)
 
     // Remove the constant anchor bias (same for both) by subtracting the mean
     // offset measured on the integer detections, so we compare spread only.
-    auto demean_rms = [](std::vector<double> e, double bias) {
+    auto demean_rms = [](std::vector<double> e, double bias, double *maxabs) {
         if (e.empty()) return 1e9;
-        double s = 0; for (double &v : e) { v -= bias; s += v * v; } return std::sqrt(s / e.size());
+        double s = 0;
+        for (double &v : e)
+        {
+            v -= bias;
+            s += v * v;
+            if (maxabs) *maxabs = std::max(*maxabs, std::fabs(v));
+        }
+        return std::sqrt(s / e.size());
     };
     double mean_int = 0, mean_sub = 0;
     for (size_t i = 0; i < err_int.size(); ++i) { mean_int += err_int[i]; mean_sub += err_sub[i]; }
     if (!err_int.empty()) { mean_int /= err_int.size(); mean_sub /= err_sub.size(); }
 
-    double rms_int = demean_rms(err_int, mean_int);
-    double rms_sub = demean_rms(err_sub, mean_sub);
-    printf("  composites found=%d/%zu  residual RMS: integer=%.3f px  subpixel=%.3f px\n",
-           nfound, dxs.size(), rms_int, rms_sub);
+    double mx_int = 0, mx_sub = 0;
+    double rms_int = demean_rms(err_int, mean_int, &mx_int);
+    double rms_sub = demean_rms(err_sub, mean_sub, &mx_sub);
+    printf("  composites found=%d/%zu  residual RMS: integer=%.3f px  subpixel=%.3f px"
+           "  max: integer=%.3f px  subpixel=%.3f px\n",
+           nfound, dxs.size(), rms_int, rms_sub, mx_int, mx_sub);
     CHECK(nfound >= (int)dxs.size() - 1, "most synthetic composites detected");
     CHECK(rms_sub <= rms_int + 1e-9, "subpixel residual RMS <= integer RMS");
     shm_destroy(h);
