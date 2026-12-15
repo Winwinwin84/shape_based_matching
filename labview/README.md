@@ -30,6 +30,22 @@ shm_create(void) -> Pointer            (call once at startup)
 shm_destroy(Pointer)                    (call at shutdown)
 ```
 
+## Optional startup config
+
+```
+shm_set_num_threads(I32 n) -> I32
+    Internal worker threads used inside one shm_find for per-image work
+    (gradient quantization, response maps). Default 4. If LabVIEW already
+    runs N parallel workers, set 1 to avoid oversubscribing the CPU.
+    Process-wide; call once at startup before any finds. n<=0 restores 4.
+
+shm_set_config(handle, I32 pyramid_depth) -> I32
+    pyramid_depth 2 (default) or 3. Depth 3 adds a 1/16-resolution pass that
+    only helps when the object is small relative to the scene; leave at 2 for
+    large templates. Call before shm_add_template / shm_load. Stored in the
+    model file and restored by shm_load.
+```
+
 ## shm_add_template (training VI — run once, or at startup after shm_load)
 
 ```
