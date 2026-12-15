@@ -461,6 +461,10 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         Instance *inst = sp.get();
         std::unique_lock<std::shared_mutex> lk(inst->mtx);
         inst->det = line2Dup::Detector();
+        // Re-apply instance-level config that the fresh detector lost
+        // (same as shm_load does after replacing the detector).
+        inst->det.setPyramidDepth(inst->pyramid_depth);
+        inst->det.setSubpixel(inst->subpixel);
         inst->classes.clear();
         return SHM_OK;
     }

@@ -379,6 +379,31 @@ static void test_memory(ShmHandle h, const cv::Mat &scene, const char *cls)
 }
 
 // ---------------------------------------------------------------------------
+// 8b. shm_clear must not silently drop instance config (pyramid depth, subpixel)
+// ---------------------------------------------------------------------------
+static void test_clear_config(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[clear] config survives shm_clear (depth 3 + subpixel)\n");
+    ShmHandle h = shm_create();
+    shm_set_config(h, 3);
+    shm_set_subpixel(h, 1);
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 10, 0, 0, 0, 96, "a");
+    FindResult a = do_find(h, scene, "a", 50.f, 8, 0.5f);
+    shm_clear(h);
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 10, 0, 0, 0, 96, "b");
+    FindResult b = do_find(h, scene, "b", 50.f, 8, 0.5f);
+    printf("  counts: a=%d b=%d\n", a.count, b.count);
+    CHECK(a.count >= 1, "first model finds the object");
+    CHECK(a.count == b.count, "same match count after clear+retrain");
+    if (a.count >= 1 && b.count >= 1)
+        CHECK(a.x[0] == b.x[0] && a.y[0] == b.y[0] && a.score[0] == b.score[0],
+              "retrained model reproduces identical subpixel result");
+    shm_destroy(h);
+}
+
+// ---------------------------------------------------------------------------
 // 9. Noise fuzz: random images must not crash and must return valid codes
 // ---------------------------------------------------------------------------
 static void test_fuzz(ShmHandle h, const cv::Mat &templ)
@@ -453,6 +478,7 @@ int main(int argc, char **argv)
     test_subpixel_accuracy(templ);
     test_edge_cases(scene, templ);
     test_save_load(scene, templ);
+    test_clear_config(scene, templ);
     test_multi_model(scene, templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
