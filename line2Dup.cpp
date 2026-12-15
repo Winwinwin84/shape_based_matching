@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <utility>
 
 using namespace std;
@@ -1107,6 +1106,16 @@ Detector::Detector(int num_features, std::vector<int> T, float weak_thresh, floa
     this->modality = makePtr<ColorGradient>(weak_thresh, num_features, strong_threash);
     pyramid_levels = T.size();
     T_at_level = T;
+}
+
+void Detector::setPyramidDepth(int depth)
+{
+    CV_Assert(numTemplates() == 0);
+    CV_Assert(depth == 2 || depth == 3);
+    pyramid_levels = depth;
+    T_at_level.clear();
+    for (int l = 0; l < depth; ++l)
+        T_at_level.push_back(4 << l); // {4, 8} or {4, 8, 16}
 }
 
 // Build the 8 linear memories from a quantized orientation map.

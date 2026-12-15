@@ -39,6 +39,7 @@ struct Instance
 {
     line2Dup::Detector det; // default: 2 pyramid levels, T = {4, 8}
     std::map<std::string, ClassData> classes;
+    int pyramid_depth = 2;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -127,6 +128,44 @@ SHM_EXPORT ShmHandle SHM_CALL shm_create(void)
     {
         set_error("shm_create: allocation failure");
         return nullptr;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_config: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (pyramid_depth != 2 && pyramid_depth != 3)
+        {
+            set_error("shm_set_config: pyramid_depth must be 2 or 3");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        if (inst->det.numTemplates() > 0)
+        {
+            set_error("shm_set_config: call before shm_add_template/shm_load");
+            return SHM_ERR_INVALID_ARG;
+        }
+        inst->pyramid_depth = pyramid_depth;
+        inst->det.setPyramidDepth(pyramid_depth);
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_set_config: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_set_config: unknown error");
+        return SHM_ERR_INTERNAL;
     }
 }
 
@@ -293,8 +332,9 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
             set_error(std::string("shm_save: cannot open '") + path + "'");
             return SHM_ERR_IO;
         }
-        fs << "shm_model" << 1 << "classes"
-           << "[";
+        fs << "shm_model" << 1
+           << "pyramid_depth" << inst->pyramid_depth
+           << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
             fs << "{";
@@ -344,6 +384,13 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
 
         inst->det = line2Dup::Detector();
         inst->classes.clear();
+
+        // Restore search configuration (older files lack this field)
+        cv::FileNode pd = fs["pyramid_depth"];
+        inst->pyramid_depth = pd.empty() ? 2 : static_cast<int>(pd);
+        if (inst->pyramid_depth != 2 && inst->pyramid_depth != 3)
+            inst->pyramid_depth = 2;
+        inst->det.setPyramidDepth(inst->pyramid_depth);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -458,10 +505,12 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
 
         // line2Dup requires (rows*cols) % 16 (SIMD: % mipp width) and each
         // pyramid level divisible by its T. Padding every dimension up to a
-        // multiple of 16 satisfies all of it. Skip the copy when not needed.
+        // multiple of 16 satisfies all of it for the 2-level pyramid; the
+        // 3-level pyramid (T=16 at 1/16 scale) needs multiples of 64.
         cv::Mat scene = img;
-        const int W2 = (width + 15) & ~15;
-        const int H2 = (height + 15) & ~15;
+        const int align = inst->pyramid_depth >= 3 ? 64 : 16;
+        const int W2 = (width + align - 1) & ~(align - 1);
+        const int H2 = (height + align - 1) & ~(align - 1);
         if (W2 != width || H2 != height || !img.isContinuous())
         {
             scene = cv::Mat::zeros(H2, W2, CV_8UC1);

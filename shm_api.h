@@ -143,6 +143,19 @@ SHM_EXPORT const char* SHM_CALL shm_last_error(void);
  */
 SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n);
 
+/*
+ * Tune the search pyramid for this instance. Call after shm_create() and
+ * before shm_add_template()/shm_load().
+ *
+ * pyramid_depth    2 (default): search at 1/8 resolution, refine at full res.
+ *                  3: adds a 1/16-resolution pass. Only helps when the object
+ *                  is small relative to the scene (large templates score too
+ *                  noisily at 1/16). Scenes must be at least 128x128.
+ *
+ * The setting is stored with shm_save() and restored by shm_load().
+ */
+SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth);
+
 #ifdef __cplusplus
 }
 #endif

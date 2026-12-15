@@ -174,6 +174,15 @@ public:
 
     int pyramidLevels() const { return pyramid_levels; }
 
+    /**
+     * \brief Configure the pyramid before training. depth 2 (default, T={4,8})
+     * or 3 (T={4,8,16}). Only valid while no templates are trained (templates
+     * embed the pyramid depth). Depth 3 only pays off when the template is
+     * small relative to the scene; for large templates the extra coarse level
+     * scores too noisily to help.
+     */
+    void setPyramidDepth(int depth);
+
     const std::vector<Template> &getTemplates(const std::string &class_id, int template_id) const;
 
     int numTemplates() const;

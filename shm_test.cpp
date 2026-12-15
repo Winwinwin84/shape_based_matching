@@ -209,6 +209,42 @@ int main(int argc, char **argv)
         shm_destroy(h1);
     }
 
+    // ---- limited-angle model (typical industrial setup: +/-45 deg sweep)
+    {
+        ShmHandle h2 = shm_create();
+        shm_add_template(h2, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                         326.f, 30.f, 1.f, 0.f, 0.f, 0.f, 128, "rot45");
+        FindResult lim = do_find(h2, scene, "rot45", 90.f, 16, 0.5f);
+        t0 = now_ms();
+        for (int i = 0; i < 10; ++i) do_find(h2, scene, "rot45", 90.f, 16, 0.5f);
+        printf("[limited-angle] %.1f ms/find (1 model x %d templates, %d matches)\n",
+               (now_ms() - t0) / 10, shm_num_templates(h2, "rot45"), lim.count);
+        shm_destroy(h2);
+    }
+
+    // ---- depth-3 pyramid config: smoke test of the config + save/load path.
+    // (For this large template the 1/16 level scores too noisily to be useful;
+    // depth 3 only pays off for small objects in large scenes.)
+    {
+        ShmHandle h3 = shm_create();
+        if (shm_set_config(h3, 3) != SHM_OK)
+        { printf("FAIL: set_config (%s)\n", shm_last_error()); ++failures; }
+        shm_add_template(h3, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                         0.f, 360.f, 1.f, 0.f, 0.f, 0.f, 128, "rot");
+        FindResult d3 = do_find(h3, scene, "rot", 90.f, 16, 0.5f);
+        printf("\n[depth3] rc=%d count=%d\n", d3.rc, d3.count);
+        if (d3.rc != SHM_OK) { printf("FAIL: depth3 find errored\n"); ++failures; }
+        // config must survive save/load and reproduce results
+        shm_save(h3, "shm_model_d3.yml");
+        shm_destroy(h3);
+        h3 = shm_create();
+        if (shm_load(h3, "shm_model_d3.yml") != SHM_OK)
+        { printf("FAIL: d3 load (%s)\n", shm_last_error()); ++failures; }
+        FindResult d3b = do_find(h3, scene, "rot", 90.f, 16, 0.5f);
+        if (!same_result(d3b, d3)) { printf("FAIL: depth3 after load differs\n"); ++failures; }
+        shm_destroy(h3);
+    }
+
     // ---- annotated visual output ----
     cv::Mat vis;
     cv::cvtColor(scene, vis, cv::COLOR_GRAY2BGR);
