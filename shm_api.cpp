@@ -40,6 +40,7 @@ struct Instance
     line2Dup::Detector det; // default: 2 pyramid levels, T = {4, 8}
     std::map<std::string, ClassData> classes;
     int pyramid_depth = 2;
+    bool subpixel = false;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -165,6 +166,29 @@ SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth)
     catch (...)
     {
         set_error("shm_set_config: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_subpixel: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->subpixel = (enable != 0);
+        inst->det.setSubpixel(inst->subpixel);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_subpixel: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -391,6 +415,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         if (inst->pyramid_depth != 2 && inst->pyramid_depth != 3)
             inst->pyramid_depth = 2;
         inst->det.setPyramidDepth(inst->pyramid_depth);
+        inst->det.setSubpixel(inst->subpixel);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -548,8 +573,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(m.class_id, m.template_id);
 
             Result r;
-            r.x = double(m.x) - tp[0].tl_x + ti.anchor_x;
-            r.y = double(m.y) - tp[0].tl_y + ti.anchor_y;
+            r.x = double(m.x) + double(m.dx) - tp[0].tl_x + ti.anchor_x;
+            r.y = double(m.y) + double(m.dy) - tp[0].tl_y + ti.anchor_y;
             r.angle = ti.angle;
             r.scale = ti.scale;
             r.score = m.similarity;

@@ -130,6 +130,11 @@ struct Match
 
     int x;
     int y;
+    // Sub-pixel offset (in pixels) from the integer (x,y) peak, filled in by
+    // Detector::match() only when sub-pixel refinement is enabled; otherwise 0.
+    // The refined centre is (x + dx, y + dy).
+    float dx = 0.f;
+    float dy = 0.f;
     float similarity;
     std::string class_id;
     int template_id;
@@ -183,6 +188,16 @@ public:
      */
     void setPyramidDepth(int depth);
 
+    /**
+     * \brief Enable sub-pixel refinement of the reported centre. After the
+     * integer peak is found at full resolution, a parabola is fitted to the
+     * response surface around it to estimate a continuous position offset
+     * (Match::dx/dy). Position-only: angle/scale remain at the trained template
+     * resolution. Off by default (results stay integer, bit-identical).
+     */
+    void setSubpixel(bool enable) { subpixel_ = enable; }
+    bool subpixel() const { return subpixel_; }
+
     const std::vector<Template> &getTemplates(const std::string &class_id, int template_id) const;
 
     int numTemplates() const;
@@ -205,6 +220,7 @@ protected:
     cv::Ptr<ColorGradient> modality;
     int pyramid_levels;
     std::vector<int> T_at_level;
+    bool subpixel_ = false;
 
     typedef std::vector<Template> TemplatePyramid;
     typedef std::map<std::string, std::vector<TemplatePyramid>> TemplatesMap;

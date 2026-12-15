@@ -156,6 +156,16 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n);
  */
 SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth);
 
+/*
+ * Enable sub-pixel refinement of the reported centre (default off). After the
+ * integer match is found, a parabola is fitted to the response surface around
+ * it to estimate a continuous (x, y) offset, typically reducing position error
+ * from ~0.5 px to ~0.1-0.3 px. Angle and scale remain at the trained template
+ * resolution. Adds negligible time. Call any time (per-instance, not stored in
+ * the model file). enable: 0 = off, non-zero = on.
+ */
+SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,25 +8,8 @@
 using namespace std;
 using namespace cv;
 
-#include <chrono>
-class Timer
-{
-public:
-    Timer() : beg_(clock_::now()) {}
-    void reset() { beg_ = clock_::now(); }
-    double elapsed() const {
-        return std::chrono::duration_cast<second_>
-            (clock_::now() - beg_).count(); }
-    void out(std::string message = ""){
-        double t = elapsed();
-        std::cout << message << "\nelasped time:" << t << "s\n" << std::endl;
-        reset();
-    }
-private:
-    typedef std::chrono::high_resolution_clock clock_;
-    typedef std::chrono::duration<double, std::ratio<1> > second_;
-    std::chrono::time_point<clock_> beg_;
-};
+// (upstream Timer class removed: it printed timings to stdout from inside the
+// library, which a production DLL must never do)
 
 #include <atomic>
 #include <thread>
@@ -543,10 +526,12 @@ bool ColorGradientPyramid::extractTemplate(Template &templ) const
     // We require a certain number of features
     if (candidates.size() < num_features){
         if(candidates.size() <= 4) {
-            std::cout << "too few features, abort" << std::endl;
+            // Too little gradient structure to train on. The caller gets the
+            // failure through the return value (shm_add_template maps it to an
+            // error code); a DLL must not write to the host's stdout.
             return false;
         }
-        std::cout << "have no enough features, exaustive mode" << std::endl;
+        // else: fall through to exhaustive mode with the features we have
     }
 
     // NOTE: Stable sort to agree with old code, which used std::list::sort()
@@ -1134,7 +1119,6 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
 std::vector<Match> Detector::match(Mat source, float threshold,
                                    const std::vector<std::string> &class_ids, const Mat mask) const
 {
-    Timer timer;
     std::vector<Match> matches;
 
     CV_Assert(mask.empty() || mask.size() == source.size());
@@ -1178,8 +1162,6 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             sizes[l] = quantized.size();
         }
     }
-    timer.out("response maps (coarse)");
-
     // ---- Phase 1: coarse search at the lowest level, one group per template
     struct Group
     {
@@ -1204,7 +1186,6 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             groups.push_back(std::move(g));
         }
     }
-    timer.out("templ match (coarse)");
 
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
     for (size_t gi = 0; gi < groups.size(); ++gi)
@@ -1286,7 +1267,6 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             quantizedToLinearMemories(quantized, T0, lm0[0]);
         }
     }
-    timer.out("response maps (level 0)");
 
     // ---- Phase 4: level-0 refinement, then collect in the original order
     for (size_t gi = 0; gi < groups.size(); ++gi)
@@ -1520,6 +1500,35 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         match2.similarity = best_score;
         match2.x = (xl / T - 8 + best_c) * T + offset + tl.x;
         match2.y = (yl / T - 8 + best_r) * T + offset + tl.y;
+
+        // Sub-pixel centre: fit a parabola to the response surface around the
+        // integer peak along each axis and take the vertex. The similarity grid
+        // is sampled on a T-pixel lattice, so the vertex lies within +/-T/2 px.
+        // Guarded to genuine concave peaks; flat/edge cases keep the integer pos.
+        match2.dx = 0.f;
+        match2.dy = 0.f;
+        if (subpixel_ && best_r > 0 && best_r < similarities2.rows - 1 &&
+            best_c > 0 && best_c < similarities2.cols - 1)
+        {
+            const ushort *pc = similarities2.ptr<ushort>(best_r);
+            float ym = float(pc[best_c - 1]), y0 = float(pc[best_c]), yp = float(pc[best_c + 1]);
+            float denom_x = ym - 2.f * y0 + yp;
+            if (denom_x < -1e-3f)
+            {
+                float d = 0.5f * (ym - yp) / denom_x;
+                match2.dx = std::max(-0.5f, std::min(0.5f, d)) * T;
+            }
+            const ushort *rm_up = similarities2.ptr<ushort>(best_r - 1);
+            const ushort *rm_dn = similarities2.ptr<ushort>(best_r + 1);
+            float z0 = float(rm_up[best_c]), z1 = float(similarities2.at<ushort>(best_r, best_c)),
+                  z2 = float(rm_dn[best_c]);
+            float denom_y = z0 - 2.f * z1 + z2;
+            if (denom_y < -1e-3f)
+            {
+                float d = 0.5f * (z0 - z2) / denom_y;
+                match2.dy = std::max(-0.5f, std::min(0.5f, d)) * T;
+            }
+        }
     }
 
     // Filter out any matches that drop below the similarity threshold
