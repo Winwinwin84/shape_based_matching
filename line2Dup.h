@@ -140,6 +140,14 @@ inline Match::Match(int _x, int _y, float _similarity, const std::string &_class
 {
 }
 
+/**
+ * \brief Set the number of threads used internally by match() for per-image work
+ * (gradient quantization, response maps). Clamped to [1, hardware_concurrency].
+ * Process-wide setting; thread-safe to call, but call it before starting finds.
+ */
+void setParallelism(int n);
+int getParallelism();
+
 class Detector
 {
 public:
@@ -197,11 +205,19 @@ protected:
     // Indexed as [pyramid level][ColorGradient][quantized label]
     typedef std::vector<std::vector<LinearMemories>> LinearMemoryPyramid;
 
-    void matchClass(const LinearMemoryPyramid &lm_pyramid,
-                                    const std::vector<cv::Size> &sizes,
-                                    float threshold, std::vector<Match> &matches,
-                                    const std::string &class_id,
-                                    const std::vector<TemplatePyramid> &template_pyramids) const;
+    void coarseSearchTemplate(const LinearMemories &lowest_lm, cv::Size lowest_size, int lowest_T,
+                              float threshold, const TemplatePyramid &tp,
+                              const std::string &class_id, int template_id,
+                              std::vector<Match> &candidates) const;
+
+    void refineIntermediate(const LinearMemoryPyramid &lm_pyramid,
+                            const std::vector<cv::Size> &sizes,
+                            float threshold, const TemplatePyramid &tp,
+                            std::vector<Match> &candidates) const;
+
+    void refineLevel0(const LinearMemories &lm0, cv::Size gsize, cv::Size psize, cv::Point tl,
+                      float threshold, const Template &tp0,
+                      std::vector<Match> &candidates) const;
 };
 
 } // namespace line2Dup

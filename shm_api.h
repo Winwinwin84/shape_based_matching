@@ -134,6 +134,15 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
 /* Human-readable message for the most recent error on this thread. */
 SHM_EXPORT const char* SHM_CALL shm_last_error(void);
 
+/*
+ * Set the number of worker threads the library may use inside one shm_find()
+ * (process-wide). Default is 4. Useful when LabVIEW itself already runs N
+ * parallel workers: set 1 to avoid oversubscription. Clamped to
+ * [1, number of CPU cores]. Call at startup before any finds.
+ * n <= 0 means "restore default (4)".
+ */
+SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n);
+
 #ifdef __cplusplus
 }
 #endif

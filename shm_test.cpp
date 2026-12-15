@@ -194,6 +194,21 @@ int main(int argc, char **argv)
     printf("\n[single-thread] %.1f ms/find (scene %dx%d, %d templates)\n",
            (now_ms() - t0) / 10, scene.cols, scene.rows, shm_num_templates(h, nullptr));
 
+    // ---- realistic production scenario: one model, one object in scene.
+    // Candidates are localized, so the lazy level-0 path should fire.
+    {
+        ShmHandle h1 = shm_create();
+        shm_add_template(h1, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                         0.f, 360.f, 1.f, 0.f, 0.f, 0.f, 128, "rot");
+        FindResult one = do_find(h1, scene, "rot", 90.f, 16, 0.5f);
+        t0 = now_ms();
+        for (int i = 0; i < 10; ++i) do_find(h1, scene, "rot", 90.f, 16, 0.5f);
+        printf("[single-class] %.1f ms/find (1 model x %d templates, %d matches)\n",
+               (now_ms() - t0) / 10, shm_num_templates(h1, "rot"), one.count);
+        if (!same_result(one, base)) { printf("FAIL: single-class differs from baseline\n"); ++failures; }
+        shm_destroy(h1);
+    }
+
     // ---- annotated visual output ----
     cv::Mat vis;
     cv::cvtColor(scene, vis, cv::COLOR_GRAY2BGR);

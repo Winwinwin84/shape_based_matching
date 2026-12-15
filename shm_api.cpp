@@ -566,4 +566,10 @@ SHM_EXPORT const char *SHM_CALL shm_last_error(void)
     return g_last_error.c_str();
 }
 
+SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n)
+{
+    line2Dup::setParallelism(n <= 0 ? 4 : n);
+    return SHM_OK;
+}
+
 } // extern "C"
