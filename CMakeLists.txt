@@ -1,41 +1,44 @@
-cmake_minimum_required(VERSION 2.8)
-set (CMAKE_CXX_STANDARD 14)
-project(shape_based_matching)
+cmake_minimum_required(VERSION 3.20)
+project(shm LANGUAGES CXX)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# debug or release
-SET(CMAKE_BUILD_TYPE "Release")
+if(MSVC)
+    # /MT static CRT so shm.dll does not depend on a VC redist of its own;
+    # /arch:AVX2 enables the MIPP AVX2 paths (Ryzen 7940H).
+    add_compile_options(/O2 /arch:AVX2 /utf-8 /wd4068 /wd4244 /wd4267 /wd4101 /wd4996 /wd4305)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+else()
+    # Original unix flags (GCC/Clang): real OpenMP reduction support there.
+    add_compile_options(-O3 -march=native -fopenmp -Wall -Wno-sign-compare)
+endif()
 
+find_package(OpenCV 4 REQUIRED)
 
-# arm or x86
-IF(${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm")
-    SET(PLATFORM_COMPILE_FLAGS "-mfpu=neon")
-ELSE()
-    SET(PLATFORM_COMPILE_FLAGS "-march=native")
+add_library(shm SHARED line2Dup.cpp shm_api.cpp nms.cpp)
+target_include_directories(shm PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/MIPP
+    ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
 
-    # some places of the algorithm are designed for 128 SIMD
-    # so 128 SSE may slightly faster than 256 AVX, you may want this
-#    SET(PLATFORM_COMPILE_FLAGS "-msse -msse2 -msse3 -msse4 -mssse3")  # SSE only
-ENDIF()
+# Console harness that mimics the LabVIEW usage (train -> save -> load ->
+# concurrent find from N threads).
+add_executable(shm_test shm_test.cpp)
+target_link_libraries(shm_test PRIVATE shm)
 
-# SET(PLATFORM_COMPILE_FLAGS "-DMIPP_NO_INTRINSICS")  # close SIMD
-SET(COMMON_COMPILE_FLAGS "-fopenmp -Wall -Wno-sign-compare")
-SET(CMAKE_CXX_FLAGS "${PLATFORM_COMPILE_FLAGS} ${COMMON_COMPILE_FLAGS} $ENV{CXXFLAGS}")
-SET(CMAKE_CXX_FLAGS_DEBUG "-O0 -g2 -ggdb")
-SET(CMAKE_CXX_FLAGS_RELEASE "-O3")
-
-
-# opencv
-set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} /opt/ros/kinetic)
-find_package(OpenCV 3 REQUIRED)
-include_directories(${OpenCV_INCLUDE_DIRS})
-
-
-# include MIPP headers
-include_directories (${INCLUDE_DIRECTORIES} "${CMAKE_CURRENT_SOURCE_DIR}/MIPP/")
-
-
-# test exe
-add_executable(${PROJECT_NAME}_test line2Dup.cpp test.cpp)
-target_link_libraries(${PROJECT_NAME}_test ${OpenCV_LIBS})
-
+# Keep the OpenCV runtime next to the binaries so both run without PATH edits.
+if(MSVC)
+    find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
+              HINTS "${OpenCV_DIR}"
+              PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
+    if(OPENCV_WORLD_DLL)
+        add_custom_command(TARGET shm_test POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:shm_test>)
+    else()
+        message(WARNING "opencv_world*.dll not found next to OpenCV_DIR; copy it next to shm.dll manually")
+    endif()
+endif()

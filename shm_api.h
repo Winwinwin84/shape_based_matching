@@ -1,0 +1,141 @@
+#ifndef SHM_API_H
+#define SHM_API_H
+/*
+ * shm_api.h — flat C API for HALCON-style shape-based matching, callable from
+ * LabVIEW's Call Library Function Node.
+ *
+ * Threading model:
+ *   - One handle can be shared by many threads.
+ *   - shm_find() is safe to call concurrently from any number of threads
+ *     (read-only access to trained templates).
+ *   - shm_add_template()/shm_load()/shm_clear() take an exclusive lock: they
+ *     serialize against concurrent shm_find() calls internally, but for
+ *     deterministic behavior train/load once at startup, then only find().
+ *
+ * All functions return SHM_OK (0) or a negative error code and never let a
+ * C++ exception cross the DLL boundary. Call shm_last_error() for details.
+ *
+ * Images: 8-bit grayscale, row-major. `step` is the byte distance between
+ * rows (pass 0 for tightly packed arrays; IMAQ mono8 images are packed).
+ * Pixel buffers are wrapped zero-copy when no alignment padding is needed.
+ */
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#define SHM_CALL __stdcall
+#ifdef SHM_BUILDING_DLL
+#define SHM_EXPORT __declspec(dllexport)
+#else
+#define SHM_EXPORT __declspec(dllimport)
+#endif
+#else
+#define SHM_CALL
+#define SHM_EXPORT
+#endif
+
+/* Opaque instance handle. Valid until shm_destroy(). */
+typedef void* ShmHandle;
+
+/* Return codes */
+#define SHM_OK 0
+#define SHM_ERR_INVALID_HANDLE (-1)
+#define SHM_ERR_INVALID_ARG (-2)
+#define SHM_ERR_TRAIN_FAILED (-3)   /* no features could be extracted from template */
+#define SHM_ERR_IO (-4)             /* save/load failure */
+#define SHM_ERR_NOT_TRAINED (-5)    /* find() called on a handle with no templates */
+#define SHM_ERR_INTERNAL (-6)       /* unexpected internal error (see shm_last_error) */
+
+/*
+ * Create an empty matcher instance.
+ * Returns NULL only on allocation failure.
+ */
+SHM_EXPORT ShmHandle SHM_CALL shm_create(void);
+
+/* Destroy an instance. Safe even if other threads are inside shm_find():
+ * in-flight calls finish on a still-valid object. */
+SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle);
+
+/*
+ * Train one model: generate rotated/scaled template variants and extract
+ * edge features from each.
+ *
+ * gray, mask   : 8-bit images of size width x height. mask may be NULL
+ *                (whole template is the object). Non-zero mask pixels mark
+ *                the object region.
+ * step         : row stride in bytes of gray and mask, 0 = width.
+ * angle_start, angle_extent, angle_step : degrees. angle_extent 0 => single
+ *                angle (angle_start). Extent may be negative (step is applied
+ *                in the direction of the extent). Endpoints are inclusive.
+ *                angle_step <= 0 selects the default of 15 degrees.
+ * scale_min, scale_max, scale_step : scale_min <= 0 => single scale of 1.0.
+ *                Endpoints inclusive. scale_step <= 0 selects 0.5.
+ * num_features : number of edge features per template, 0 = library default.
+ *                More features = more accurate, slower. 64..256 typical.
+ * class_id     : name of this model, e.g. "part_a". Must be unique per model.
+ *
+ * Returns SHM_OK, or SHM_ERR_TRAIN_FAILED if no template could be extracted
+ * (template too small / too little edge content).
+ */
+SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
+                                         const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                         const uint8_t* mask /* nullable */,
+                                         float angle_start, float angle_extent, float angle_step,
+                                         float scale_min, float scale_max, float scale_step,
+                                         int32_t num_features, const char* class_id);
+
+/*
+ * Serialize all trained models to a single YAML file, and load them back.
+ * Loading replaces everything currently in the instance.
+ */
+SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char* path);
+SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char* path);
+
+/* Remove all trained models. */
+SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle);
+
+/* Number of templates trained for a class (empty/NULL class_id = total).
+ * Returns a negative error code on bad arguments. */
+SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char* class_id /* nullable */);
+
+/*
+ * Find instances of all (or one) trained model(s) in a scene image.
+ * Thread-safe: any number of threads may call this concurrently on the same
+ * handle. Results are written into caller-provided arrays of length
+ * max_matches, sorted by score descending. *out_count receives the number of
+ * results written (may be 0).
+ *
+ * gray, step   : as in shm_add_template.
+ * class_id     : restrict search to one model; NULL or "" = all models.
+ * min_score    : minimum match score, 0..100 (e.g. 90).
+ * max_matches  : capacity of the output arrays, > 0.
+ * max_overlap  : non-maximum suppression. Two matches whose rotated template
+ *                rectangles overlap by more than this fraction of the smaller
+ *                rectangle are considered duplicates; the lower-scoring one
+ *                is dropped. 0.5 is a good default; 0 disables suppression.
+ * xs, ys       : center of the matched object in scene pixel coordinates
+ *                (0-based, pixel centers), corresponding to the center of the
+ *                template image passed to shm_add_template.
+ * angles       : degrees, same convention as angle_start.
+ * scales       : scale factor relative to the template image.
+ * scores       : match score, min_score..100.
+ */
+SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
+                                 const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                 const char* class_id /* nullable */,
+                                 float min_score, int32_t max_matches, float max_overlap,
+                                 double* xs, double* ys, double* angles, double* scales, double* scores,
+                                 int32_t* out_count);
+
+/* Human-readable message for the most recent error on this thread. */
+SHM_EXPORT const char* SHM_CALL shm_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SHM_API_H */

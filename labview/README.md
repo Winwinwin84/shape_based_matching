@@ -1,0 +1,101 @@
+# LabVIEW integration — shm.dll Call Library Function Node
+
+Target: LabVIEW 2020+ (64-bit). Deploy `shm.dll` + `opencv_world4140.dll` in one
+folder (same directory, or on PATH). `shm.dll` is /MT (static CRT);
+`opencv_world4140.dll` needs the **VC++ 2015-2022 x64 redistributable**
+(already present on any machine that has run LabVIEW 2020+).
+
+All functions are `__stdcall`, reentrant ("Run in any thread" in the CLFN
+thread usage dropdown). No function may be called after `shm_destroy`.
+
+## Data type mapping
+
+| C type        | LabVIEW CLFN type                                  |
+|---------------|----------------------------------------------------|
+| `void*`       | Pointer (the ShmHandle)                            |
+| `int32_t`     | 4-byte signed integer                              |
+| `float`       | Single (4-byte float)                              |
+| `double`      | Double                                             |
+| `const char*` | C string pointer (ANSI)                            |
+| `uint8_t*`    | Array handle → pass 2D U8 array or IMAQ pixel ptr  |
+| return int    | 4-byte signed integer                              |
+
+Pass `0` for `step` when the image is tightly packed (normal case, including
+IMAQ mono8 images).
+
+## shm_create / shm_destroy
+
+```
+shm_create(void) -> Pointer            (call once at startup)
+shm_destroy(Pointer)                    (call at shutdown)
+```
+
+## shm_add_template (training VI — run once, or at startup after shm_load)
+
+```
+shm_add_template(
+  handle            Pointer
+  gray              Pointer  <- U8 2D array or IMAQ pixel ptr
+  width  height     I32      <- cols, rows
+  step              I32      <- 0 = packed
+  mask              Pointer  <- pass a NULL constant pointer if unused
+  angle_start       Single   e.g. 0
+  angle_extent      Single   e.g. 360 (0 = no rotation invariance)
+  angle_step        Single   e.g. 1  (<=0 -> 15)
+  scale_min         Single   0 = single scale 1.0
+  scale_max         Single   0
+  scale_step        Single   0
+  num_features      I32      0 = default; 128 recommended
+  class_id          C string "part_a"
+) -> I32 error (0 = OK)
+```
+
+For IMAQ images: `IMAQ GetImagePixelPtr` (U8) + `IMAQ GetImageSize` (cols/rows)
+— zero copy into the DLL.
+
+## shm_find (run in every worker — thread-safe, any number of workers)
+
+```
+shm_find(
+  handle        Pointer
+  gray          Pointer   <- IMAQ pixel ptr or U8 array
+  width height  I32
+  step          I32       <- 0
+  class_id      C string  <- "" = search all models
+  min_score     Single    e.g. 90
+  max_matches   I32       <- capacity of output arrays, e.g. 16
+  max_overlap   Single    0.5 (0 disables duplicate suppression)
+  xs ys angles scales scores
+                Double arrays, pre-allocated to max_matches
+                (Array handle, "Pass as pointer")
+  out_count     I32*      <- pointer to an I32
+) -> I32 error
+```
+
+`xs/ys` are the center of the template image you trained with, in scene pixel
+coordinates (0-based). `angles` uses the same sign convention as
+`angle_start/angle_extent`. `scales` is relative to the trained template.
+
+## shm_save / shm_load
+
+```
+shm_save (handle, path C string) -> I32
+shm_load (handle, path C string) -> I32   (replaces all models)
+```
+
+Typical production startup: `shm_create` → `shm_load("models.yml")` →
+spawn workers → each worker runs `shm_find` per frame.
+
+## Error handling
+
+Any negative return is an error; wire `shm_last_error() -> C string` to a
+one-shot error cluster. Codes: -1 bad handle, -2 bad args, -3 training failed
+(no features), -4 file I/O, -5 find before training, -6 internal.
+
+## Threading rules
+
+- Train/load on one thread before starting workers (or serialize training).
+- `shm_find` is fully concurrent — N workers on one handle is the intended
+  usage. Each call allocates ~20–30 MB at 1024×1024; budget RAM per worker.
+- Batch all models into ONE `shm_find` call per image (response maps are
+  shared across models within a call).

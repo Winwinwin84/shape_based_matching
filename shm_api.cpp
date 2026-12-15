@@ -1,0 +1,569 @@
+#define SHM_BUILDING_DLL
+#include "shm_api.h"
+#include "line2Dup.h"
+#include "nms.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <map>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <vector>
+
+namespace
+{
+/* Per-template metadata recorded at training time, indexed by template_id.
+ * line2Dup::Detector only knows (x, y, template_id); we map template_id back
+ * to the (angle, scale) it was trained with, plus the anchor point (the center
+ * of the template image the user passed in, in padded-template coordinates). */
+struct TemplateInfo
+{
+    float angle = 0.f;
+    float scale = 1.f;
+    float anchor_x = 0.f;
+    float anchor_y = 0.f;
+};
+
+struct ClassData
+{
+    std::vector<TemplateInfo> infos;
+};
+
+struct Instance
+{
+    line2Dup::Detector det; // default: 2 pyramid levels, T = {4, 8}
+    std::map<std::string, ClassData> classes;
+    std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
+};
+
+std::shared_mutex g_handles_mtx;
+std::map<uintptr_t, std::shared_ptr<Instance>> g_handles;
+uintptr_t g_next_handle = 1;
+
+thread_local std::string g_last_error;
+
+void set_error(const std::string &msg) { g_last_error = msg; }
+
+std::shared_ptr<Instance> lookup(ShmHandle handle)
+{
+    if (!handle)
+        return nullptr;
+    std::shared_lock<std::shared_mutex> lk(g_handles_mtx);
+    auto it = g_handles.find(reinterpret_cast<uintptr_t>(handle));
+    return it == g_handles.end() ? std::shared_ptr<Instance>() : it->second;
+}
+
+cv::Mat wrap(const uint8_t *data, int width, int height, int step)
+{
+    return cv::Mat(height, width, CV_8UC1, const_cast<uint8_t *>(data),
+                   step > 0 ? static_cast<size_t>(step) : static_cast<size_t>(width));
+}
+
+/* angle_start .. angle_start+angle_extent, endpoints inclusive, signed extent */
+std::vector<float> make_angles(float start, float extent, float step)
+{
+    std::vector<float> out;
+    if (extent == 0.f)
+    {
+        out.push_back(start);
+        return out;
+    }
+    if (step <= 0.f)
+        step = 15.f;
+    const float sign = extent > 0.f ? 1.f : -1.f;
+    const float eps = 1e-4f;
+    const float end = start + extent;
+    for (float a = start; (sign > 0.f) ? (a <= end + eps) : (a >= end - eps); a += sign * step)
+        out.push_back(a);
+    return out;
+}
+
+std::vector<float> make_scales(float scale_min, float scale_max, float scale_step)
+{
+    std::vector<float> out;
+    if (scale_min <= 0.f)
+    {
+        out.push_back(1.f);
+        return out;
+    }
+    if (scale_max < scale_min)
+        scale_max = scale_min;
+    if (scale_step <= 0.f)
+        scale_step = 0.5f;
+    const float eps = 1e-5f;
+    for (float s = scale_min; s <= scale_max + eps; s += scale_step)
+        out.push_back(s);
+    return out;
+}
+
+cv::Mat warp(const cv::Mat &src, cv::Point2f center, float angle, float scale)
+{
+    cv::Mat rot = cv::getRotationMatrix2D(center, angle, scale);
+    cv::Mat dst;
+    cv::warpAffine(src, dst, rot, src.size());
+    return dst;
+}
+} // namespace
+
+extern "C" {
+
+SHM_EXPORT ShmHandle SHM_CALL shm_create(void)
+{
+    try
+    {
+        auto inst = std::make_shared<Instance>();
+        std::unique_lock<std::shared_mutex> lk(g_handles_mtx);
+        uintptr_t id = g_next_handle++;
+        g_handles[id] = inst;
+        return reinterpret_cast<ShmHandle>(id);
+    }
+    catch (...)
+    {
+        set_error("shm_create: allocation failure");
+        return nullptr;
+    }
+}
+
+SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
+{
+    if (!handle)
+        return;
+    std::unique_lock<std::shared_mutex> lk(g_handles_mtx);
+    g_handles.erase(reinterpret_cast<uintptr_t>(handle));
+    // Any in-flight shm_find() still holds a shared_ptr copy; the instance
+    // dies when the last one returns.
+}
+
+SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
+                                         const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                         const uint8_t *mask,
+                                         float angle_start, float angle_extent, float angle_step,
+                                         float scale_min, float scale_max, float scale_step,
+                                         int32_t num_features, const char *class_id)
+{
+    Instance *inst = nullptr;
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_add_template: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        inst = sp.get();
+
+        if (width < 4 || height < 4)
+        {
+            set_error("shm_add_template: image too small");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!gray || !class_id || !class_id[0])
+        {
+            set_error("shm_add_template: null image/class");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+
+        if (inst->classes.count(class_id))
+        {
+            set_error(std::string("shm_add_template: class '") + class_id + "' already trained");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        cv::Mat img = wrap(gray, width, height, step);
+
+        // Pad so rotated variants never clip the object (mirror of the manual
+        // padding in test.cpp). The padded image center is the anchor that
+        // shm_find() reports as (x, y).
+        const int pad = static_cast<int>(std::ceil(
+            (std::sqrt(double(width) * width + double(height) * height) - std::min(width, height)) / 2.0)) + 1;
+        const int W = width + 2 * pad;
+        const int H = height + 2 * pad;
+
+        cv::Mat padded_img = cv::Mat::zeros(H, W, CV_8UC1);
+        img.copyTo(padded_img(cv::Rect(pad, pad, width, height)));
+
+        cv::Mat padded_mask = cv::Mat::ones(H, W, CV_8UC1) * 255;
+        if (mask)
+        {
+            padded_mask.setTo(0);
+            wrap(mask, width, height, step).copyTo(padded_mask(cv::Rect(pad, pad, width, height)));
+        }
+
+        const std::vector<float> angles = make_angles(angle_start, angle_extent, angle_step);
+        const std::vector<float> scales = make_scales(scale_min, scale_max, scale_step);
+        const cv::Point2f center(W / 2.0f, H / 2.0f);
+        ClassData &cd = inst->classes[class_id];
+
+        int trained = 0;
+        for (float scale : scales)
+        {
+            int base_id = -1;
+            float base_angle = 0.f;
+            for (float angle : angles)
+            {
+                int tid;
+                if (base_id < 0)
+                {
+                    // Re-extract features from the warped image for the first
+                    // angle of this scale group (scale changes feature content).
+                    cv::Mat ws = warp(padded_img, center, angle, scale);
+                    cv::Mat wm = warp(padded_mask, center, angle, scale) > 0;
+                    tid = inst->det.addTemplate(ws, class_id, wm, num_features);
+                    if (tid < 0)
+                        break; // no features at this scale, try next scale
+                    base_id = tid;
+                    base_angle = angle;
+                }
+                else
+                {
+                    // Cheap variant: rotate the extracted feature points.
+                    tid = inst->det.addTemplate_rotate(class_id, base_id, angle - base_angle, center);
+                }
+
+                if (tid >= 0)
+                {
+                    // Keep infos aligned with template ids even if an earlier
+                    // addTemplate failed and left a gap.
+                    cd.infos.resize(size_t(inst->det.numTemplates(class_id)));
+                    TemplateInfo ti;
+                    ti.angle = angle;
+                    ti.scale = scale;
+                    ti.anchor_x = center.x;
+                    ti.anchor_y = center.y;
+                    cd.infos[size_t(tid)] = ti;
+                    ++trained;
+                }
+            }
+        }
+
+        if (trained == 0)
+        {
+            inst->classes.erase(class_id);
+            set_error("shm_add_template: no features extracted (template too small or too flat?)");
+            return SHM_ERR_TRAIN_FAILED;
+        }
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_add_template: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_add_template: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_add_template: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_save: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!path || !path[0])
+        {
+            set_error("shm_save: null path");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+
+        cv::FileStorage fs(path, cv::FileStorage::WRITE);
+        if (!fs.isOpened())
+        {
+            set_error(std::string("shm_save: cannot open '") + path + "'");
+            return SHM_ERR_IO;
+        }
+        fs << "shm_model" << 1 << "classes"
+           << "[";
+        for (const auto &kv : inst->classes)
+        {
+            fs << "{";
+            inst->det.writeClass(kv.first, fs);
+            fs << "infos"
+              << "[";
+            for (const TemplateInfo &ti : kv.second.infos)
+                fs << "{" << "angle" << ti.angle << "scale" << ti.scale
+                   << "anchor_x" << ti.anchor_x << "anchor_y" << ti.anchor_y << "}";
+            fs << "]";
+            fs << "}";
+        }
+        fs << "]";
+        return SHM_OK;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_save: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_load: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!path || !path[0])
+        {
+            set_error("shm_load: null path");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+
+        cv::FileStorage fs(path, cv::FileStorage::READ);
+        if (!fs.isOpened())
+        {
+            set_error(std::string("shm_load: cannot open '") + path + "'");
+            return SHM_ERR_IO;
+        }
+
+        inst->det = line2Dup::Detector();
+        inst->classes.clear();
+
+        cv::FileNode classes = fs["classes"];
+        for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
+        {
+            std::string class_id = inst->det.readClass(*it);
+            ClassData cd;
+            cv::FileNode infos = (*it)["infos"];
+            for (cv::FileNodeIterator iit = infos.begin(); iit != infos.end(); ++iit)
+            {
+                TemplateInfo ti;
+                (*iit)["angle"] >> ti.angle;
+                (*iit)["scale"] >> ti.scale;
+                (*iit)["anchor_x"] >> ti.anchor_x;
+                (*iit)["anchor_y"] >> ti.anchor_y;
+                cd.infos.push_back(ti);
+            }
+            inst->classes[class_id] = cd;
+        }
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_load: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_load: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_clear: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->det = line2Dup::Detector();
+        inst->classes.clear();
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_clear: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char *class_id)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_num_templates: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx);
+        if (!class_id || !class_id[0])
+            return inst->det.numTemplates();
+        return inst->det.numTemplates(class_id);
+    }
+    catch (...)
+    {
+        set_error("shm_num_templates: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
+                                 const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                 const char *class_id,
+                                 float min_score, int32_t max_matches, float max_overlap,
+                                 double *xs, double *ys, double *angles, double *scales, double *scores,
+                                 int32_t *out_count)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_find: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!gray || width <= 0 || height <= 0 || max_matches <= 0 || !out_count ||
+            !xs || !ys || !angles || !scales || !scores)
+        {
+            set_error("shm_find: null buffer or bad argument");
+            return SHM_ERR_INVALID_ARG;
+        }
+        *out_count = 0;
+
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx); // concurrent finds allowed
+
+        if (inst->det.numTemplates() == 0)
+        {
+            set_error("shm_find: no templates trained/loaded");
+            return SHM_ERR_NOT_TRAINED;
+        }
+
+        cv::Mat img = wrap(gray, width, height, step);
+
+        // line2Dup requires (rows*cols) % 16 (SIMD: % mipp width) and each
+        // pyramid level divisible by its T. Padding every dimension up to a
+        // multiple of 16 satisfies all of it. Skip the copy when not needed.
+        cv::Mat scene = img;
+        const int W2 = (width + 15) & ~15;
+        const int H2 = (height + 15) & ~15;
+        if (W2 != width || H2 != height || !img.isContinuous())
+        {
+            scene = cv::Mat::zeros(H2, W2, CV_8UC1);
+            img.copyTo(scene(cv::Rect(0, 0, width, height)));
+        }
+
+        std::vector<std::string> class_ids;
+        if (class_id && class_id[0])
+        {
+            if (!inst->classes.count(class_id))
+            {
+                set_error(std::string("shm_find: unknown class '") + class_id + "'");
+                return SHM_ERR_INVALID_ARG;
+            }
+            class_ids.push_back(class_id);
+        }
+
+        std::vector<line2Dup::Match> matches = inst->det.match(scene, min_score, class_ids);
+
+        struct Result
+        {
+            double x, y, angle, scale, score;
+            cv::RotatedRect rect;
+        };
+        std::vector<Result> results;
+        results.reserve(matches.size());
+
+        for (const line2Dup::Match &m : matches)
+        {
+            auto cd = inst->classes.find(m.class_id);
+            if (cd == inst->classes.end() || m.template_id < 0 ||
+                size_t(m.template_id) >= cd->second.infos.size())
+                continue; // defensive: template without recorded info
+            const TemplateInfo &ti = cd->second.infos[size_t(m.template_id)];
+            const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(m.class_id, m.template_id);
+
+            Result r;
+            r.x = double(m.x) - tp[0].tl_x + ti.anchor_x;
+            r.y = double(m.y) - tp[0].tl_y + ti.anchor_y;
+            r.angle = ti.angle;
+            r.scale = ti.scale;
+            r.score = m.similarity;
+            r.rect = cv::RotatedRect(cv::Point2f(float(r.x), float(r.y)),
+                                     cv::Size2f(float(tp[0].width) * ti.scale,
+                                                float(tp[0].height) * ti.scale),
+                                     -ti.angle);
+            results.push_back(r);
+        }
+
+        // match() returns best-first; NMS keeps the best of each cluster
+        std::vector<float> scores_v(results.size());
+        std::vector<cv::RotatedRect> rects_v(results.size());
+        for (size_t i = 0; i < results.size(); ++i)
+        {
+            scores_v[i] = float(results[i].score);
+            rects_v[i] = results[i].rect;
+        }
+        std::vector<int> keep;
+        if (max_overlap > 0.f && !results.empty())
+            keep = shm::nms_rotated(rects_v, scores_v, max_overlap);
+        else
+            keep.resize(results.size());
+        if (max_overlap <= 0.f)
+            std::iota(keep.begin(), keep.end(), 0);
+
+        // NMS kept indices are in best-first order already (nms processes best-first)
+        std::sort(keep.begin(), keep.end(),
+                  [&](int a, int b) { return results[size_t(a)].score > results[size_t(b)].score; });
+
+        const int32_t n = std::min<int32_t>(int32_t(keep.size()), max_matches);
+        for (int32_t i = 0; i < n; ++i)
+        {
+            const Result &r = results[size_t(keep[size_t(i)])];
+            xs[i] = r.x;
+            ys[i] = r.y;
+            angles[i] = r.angle;
+            scales[i] = r.scale;
+            scores[i] = r.score;
+        }
+        *out_count = n;
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_find: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_find: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_find: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT const char *SHM_CALL shm_last_error(void)
+{
+    return g_last_error.c_str();
+}
+
+} // extern "C"

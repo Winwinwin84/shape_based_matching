@@ -1,5 +1,7 @@
 #include "line2Dup.h"
 #include <iostream>
+#include <algorithm>
+#include <cmath>
 
 using namespace std;
 using namespace cv;
@@ -1134,10 +1136,15 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                           const std::string &class_id,
                           const std::vector<TemplatePyramid> &template_pyramids) const
 {
+// `declare reduction` is an OpenMP 3.1 extension; MSVC only ships OpenMP 2.0 and
+// rejects it. Without it the loop simply runs serially, which is fine for our
+// architecture (the LabVIEW workers drive parallelism at a higher level).
+#if defined(_OPENMP) && (_OPENMP >= 201307)
 #pragma omp declare reduction \
     (omp_insert: std::vector<Match>: omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()))
 
 #pragma omp parallel for reduction(omp_insert:matches)
+#endif
     for (size_t template_id = 0; template_id < template_pyramids.size(); ++template_id)
     {
         const TemplatePyramid &tp = template_pyramids[template_id];

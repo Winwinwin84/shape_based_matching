@@ -1,0 +1,69 @@
+#include "nms.h"
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+
+namespace shm
+{
+static double intersection_area(const cv::RotatedRect &a, const cv::RotatedRect &b)
+{
+    std::vector<cv::Point2f> pts;
+    cv::Rect2f ra(a), rb(b);
+    // Fast reject on axis-aligned bounding boxes
+    if ((ra & rb).area() <= 0.f)
+        return 0.0;
+
+    cv::Rect2f bound = ra | rb;
+    if (bound.area() <= 0.f)
+        return 0.0;
+
+    int inter = cv::rotatedRectangleIntersection(a, b, pts);
+    if (inter == cv::INTERSECT_NONE || pts.size() < 3)
+        return 0.0;
+
+    std::vector<cv::Point2f> hull;
+    cv::convexHull(pts, hull);
+    return cv::contourArea(hull);
+}
+
+std::vector<int> nms_rotated(const std::vector<cv::RotatedRect> &rects,
+                             const std::vector<float> &scores,
+                             float max_overlap)
+{
+    std::vector<int> keep;
+    const size_t n = rects.size();
+    if (n == 0)
+        return keep;
+
+    // Process best-first
+    std::vector<int> order(static_cast<int>(n));
+    for (size_t i = 0; i < n; ++i)
+        order[i] = static_cast<int>(i);
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b) { return scores[a] > scores[b]; });
+
+    std::vector<double> areas(n);
+    for (size_t i = 0; i < n; ++i)
+        areas[i] = static_cast<double>(rects[i].size.area());
+
+    for (size_t k = 0; k < n; ++k)
+    {
+        int i = order[k];
+        bool suppressed = false;
+        for (int j : keep)
+        {
+            double inter = intersection_area(rects[i], rects[j]);
+            if (inter <= 0.0)
+                continue;
+            double smaller = std::min(areas[i], areas[static_cast<size_t>(j)]);
+            if (smaller > 0.0 && inter / smaller > max_overlap)
+            {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed)
+            keep.push_back(i);
+    }
+    return keep;
+}
+} // namespace shm
