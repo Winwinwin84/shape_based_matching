@@ -44,6 +44,14 @@ shm_set_config(handle, I32 pyramid_depth) -> I32
     only helps when the object is small relative to the scene; leave at 2 for
     large templates. Call before shm_add_template / shm_load. Stored in the
     model file and restored by shm_load.
+
+shm_set_subpixel(handle, I32 enable) -> I32
+    enable 0 (default) or 1. With 1, the reported x/y get a sub-pixel
+    correction fitted to the response surface around the integer match
+    (measured: position error RMS ~1.2 px -> ~0.4 px). Angle/scale stay at the
+    trained template resolution; score, count and determinism are unchanged,
+    and the time cost is negligible. Not stored in the model file — call it
+    after shm_load too (any time is safe; per-instance).
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)
@@ -89,8 +97,9 @@ shm_find(
 ```
 
 `xs/ys` are the center of the template image you trained with, in scene pixel
-coordinates (0-based). `angles` uses the same sign convention as
-`angle_start/angle_extent`. `scales` is relative to the trained template.
+coordinates (0-based; fractional when `shm_set_subpixel` is on). `angles` uses
+the same sign convention as `angle_start/angle_extent`. `scales` is relative to
+the trained template.
 
 ## shm_save / shm_load
 

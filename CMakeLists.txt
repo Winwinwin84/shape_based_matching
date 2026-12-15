@@ -29,6 +29,11 @@ target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
 add_executable(shm_test shm_test.cpp)
 target_link_libraries(shm_test PRIVATE shm)
 
+# Validation / stress / robustness harness (determinism, sub-pixel accuracy,
+# edge cases, memory stability, fuzz).
+add_executable(shm_stress shm_stress.cpp)
+target_link_libraries(shm_stress PRIVATE shm)
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll

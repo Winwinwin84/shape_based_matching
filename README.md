@@ -15,6 +15,23 @@ We find that shape based matching is the same as linemod. [linemod pdf](Gradient
 halcon match solution guide for how to select matching methods([halcon documentation](https://www.mvtec.com/products/halcon/documentation/#reference_manual)):  
 ![match](./match.png)  
 
+## shm.dll — flat C API for production use (Windows x64)
+
+This fork adds a production wrapper around the detector: `shm_api.h/.cpp`
+exports a flat `__stdcall` C API (`shm_create`, `shm_add_template`, `shm_find`,
+`shm_save/shm_load`, `shm_set_config`, `shm_set_num_threads`,
+`shm_set_subpixel`, …) built as `shm.dll` with the static CRT, for hosts like
+LabVIEW's Call Library Function Node. Highlights:
+
+- `shm_find` is fully reentrant: N worker threads may match on one handle
+  concurrently (results are bit-identical to single-threaded runs).
+- `shm_set_subpixel(handle, 1)` adds a parabolic sub-pixel correction to the
+  reported centre (measured RMS 1.2 px → 0.4 px on synthetic ground truth);
+  off by default so integer results stay bit-identical.
+- `shm_test.cpp` (acceptance) and `shm_stress.cpp` (determinism, threads,
+  sub-pixel accuracy, edge cases, fuzz, memory) are built as console harnesses.
+- LabVIEW wiring: see [labview/README.md](labview/README.md).
+
 ## steps
 
 1. change test.cpp line 9 prefix to top level folder

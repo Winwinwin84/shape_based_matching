@@ -1,0 +1,450 @@
+/*
+ * shm_stress.cpp — validation / stress / robustness harness for shm.dll.
+ *
+ * Complements shm_test.cpp (which checks the happy-path acceptance values).
+ * This program hammers the library for correctness, determinism, thread
+ * safety, sub-pixel accuracy, edge-case robustness and memory stability.
+ * It prints a PASS/FAIL line per check and exits non-zero if anything fails.
+ *
+ * Usage: shm_stress [test_data_prefix]   (default: "test/")
+ */
+#include "shm_api.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        ++g_checks;                                                            \
+        if (!(cond)) { ++g_failures; printf("  FAIL: %s\n", (msg)); }         \
+    } while (0)
+
+static double now_ms()
+{
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static double working_set_mb()
+{
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        return pmc.WorkingSetSize / (1024.0 * 1024.0);
+    return -1.0;
+}
+
+struct FindResult
+{
+    std::vector<double> x, y, angle, scale, score;
+    int count = 0;
+    int rc = -999;
+};
+
+static FindResult do_find(ShmHandle h, const cv::Mat &scene, const char *cls,
+                          float min_score, int max_matches, float max_overlap)
+{
+    FindResult r;
+    r.x.assign(max_matches, 0); r.y.assign(max_matches, 0);
+    r.angle.assign(max_matches, 0); r.scale.assign(max_matches, 0);
+    r.score.assign(max_matches, 0);
+    int32_t n = 0;
+    r.rc = shm_find(h, scene.data, scene.cols, scene.rows, scene.step, cls,
+                    min_score, max_matches, max_overlap,
+                    r.x.data(), r.y.data(), r.angle.data(), r.scale.data(), r.score.data(), &n);
+    r.count = n;
+    return r;
+}
+
+static bool same_result(const FindResult &a, const FindResult &b)
+{
+    if (a.rc != b.rc || a.count != b.count)
+        return false;
+    for (int i = 0; i < a.count; ++i)
+        if (a.x[i] != b.x[i] || a.y[i] != b.y[i] || a.angle[i] != b.angle[i] ||
+            a.scale[i] != b.scale[i] || a.score[i] != b.score[i])
+            return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Determinism: identical input -> bit-identical output, repeated single-thread
+// ---------------------------------------------------------------------------
+static void test_determinism(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    printf("\n[determinism] 50x single-thread identical finds\n");
+    FindResult base = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    CHECK(base.rc == SHM_OK && base.count > 0, "baseline find produced results");
+    int bad = 0;
+    for (int i = 0; i < 50; ++i)
+    {
+        FindResult r = do_find(h, scene, cls, 90.f, 16, 0.5f);
+        if (!same_result(r, base)) ++bad;
+    }
+    CHECK(bad == 0, "all 50 repeats bit-identical");
+    printf("  count=%d, mismatches=%d/50\n", base.count, bad);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Thread determinism: N workers hammering one shared handle
+// ---------------------------------------------------------------------------
+static void test_thread_determinism(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    const int NT = 6, IT = 20;
+    printf("\n[threads] %d workers x %d finds on one handle\n", NT, IT);
+    FindResult base = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    std::vector<FindResult> out(size_t(NT * IT));
+    double t0 = now_ms();
+    {
+        std::vector<std::thread> th;
+        for (int t = 0; t < NT; ++t)
+            th.emplace_back([&, t] {
+                for (int i = 0; i < IT; ++i)
+                    out[size_t(t * IT + i)] = do_find(h, scene, cls, 90.f, 16, 0.5f);
+            });
+        for (auto &x : th) x.join();
+    }
+    double wall = now_ms() - t0;
+    int bad = 0;
+    for (auto &r : out) if (!same_result(r, base)) ++bad;
+    CHECK(bad == 0, "all concurrent finds bit-identical to baseline");
+    printf("  per-find=%.1f ms, mismatches=%d/%d, mem=%.0f MB\n",
+           wall / (NT * IT), bad, NT * IT, working_set_mb());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sub-pixel accuracy on synthetic composites with known ground-truth pose
+// ---------------------------------------------------------------------------
+// Build a scene where `templ`'s centre sits at fractional (cx, cy). The
+// background is the template's border replicated outward: the matcher scores
+// gradient context, so a foreign background would depress the coarse-level
+// score (see coarseSearchTemplate) and make the composite undetectable at
+// realistic thresholds. The object itself is resampled with INTER_LINEAR so
+// its true position is genuinely fractional.
+static cv::Mat composite(const cv::Mat &templ, double cx, double cy, int S)
+{
+    const double tx = cx - templ.cols / 2.0;
+    const double ty = cy - templ.rows / 2.0;
+    // Floor (not round) so the integer placement is deterministic for a given
+    // fractional centre; the fractional part is carried by the warp below.
+    const int padL = int(std::floor(tx));
+    const int padT = int(std::floor(ty));
+    cv::Mat scene;
+    cv::copyMakeBorder(templ, scene, padT, S - padT - templ.rows, padL, S - padL - templ.cols,
+                       cv::BORDER_REPLICATE);
+    cv::Mat M = (cv::Mat_<double>(2, 3) << 1, 0, tx, 0, 1, ty);
+    cv::Mat warped, ones(templ.size(), CV_8UC1, cv::Scalar(255)), wmask;
+    cv::warpAffine(templ, warped, M, scene.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::warpAffine(ones, wmask, M, scene.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                   cv::Scalar(0));
+    warped.copyTo(scene, wmask > 0);
+    return scene;
+}
+
+static void test_subpixel_accuracy(const cv::Mat &templ)
+{
+    printf("\n[subpixel] synthetic ground-truth accuracy (translation only)\n");
+    const int S = 640;
+
+    ShmHandle h = shm_create();
+    int rc = shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                              0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "t");
+    CHECK(rc == SHM_OK, "train translation model");
+
+    // Sample a full period of the 4-px level-0 lattice with fractional
+    // ground-truth positions (never on the lattice itself).
+    std::vector<double> dxs, dys;
+    for (double fx = 0.375; fx < 4.0; fx += 1.0)
+        for (double fy = 0.375; fy < 4.0; fy += 1.0)
+        { dxs.push_back(fx); dys.push_back(fy); }
+
+    std::vector<double> err_int, err_sub;
+    int nfound = 0;
+    bool first = true;
+    for (size_t k = 0; k < dxs.size(); ++k)
+    {
+        double cx = 301.0 + dxs[k];
+        double cy = 301.0 + dys[k];
+        cv::Mat scene = composite(templ, cx, cy, S);
+        if (first)
+        {
+            cv::imwrite("shm_stress_composite.png", scene);
+            first = false;
+        }
+
+        // Threshold 50: the coarse stage gates on the full threshold at 1/2
+        // scale (upstream behaviour), and the composite's crop-boundary
+        // context (replicated border vs the template's own pyrDown border)
+        // depresses the coarse score to ~55 while level 0 refines to ~94.
+        // Position accuracy of the refined match is what this test measures.
+        shm_set_subpixel(h, 0);
+        FindResult ri = do_find(h, scene, "t", 50.f, 4, 0.5f);
+        shm_set_subpixel(h, 1);
+        FindResult rs = do_find(h, scene, "t", 50.f, 4, 0.5f);
+
+        if (ri.count >= 1 && rs.count >= 1)
+        {
+            ++nfound;
+            err_int.push_back(ri.x[0] - cx);
+            err_int.push_back(ri.y[0] - cy);
+            err_sub.push_back(rs.x[0] - cx);
+            err_sub.push_back(rs.y[0] - cy);
+        }
+    }
+
+    // Remove the constant anchor bias (same for both) by subtracting the mean
+    // offset measured on the integer detections, so we compare spread only.
+    auto demean_rms = [](std::vector<double> e, double bias) {
+        if (e.empty()) return 1e9;
+        double s = 0; for (double &v : e) { v -= bias; s += v * v; } return std::sqrt(s / e.size());
+    };
+    double mean_int = 0, mean_sub = 0;
+    for (size_t i = 0; i < err_int.size(); ++i) { mean_int += err_int[i]; mean_sub += err_sub[i]; }
+    if (!err_int.empty()) { mean_int /= err_int.size(); mean_sub /= err_sub.size(); }
+
+    double rms_int = demean_rms(err_int, mean_int);
+    double rms_sub = demean_rms(err_sub, mean_sub);
+    printf("  composites found=%d/%zu  residual RMS: integer=%.3f px  subpixel=%.3f px\n",
+           nfound, dxs.size(), rms_int, rms_sub);
+    CHECK(nfound >= (int)dxs.size() - 1, "most synthetic composites detected");
+    CHECK(rms_sub <= rms_int + 1e-9, "subpixel residual RMS <= integer RMS");
+    shm_destroy(h);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Sub-pixel: boundedness + determinism + score unchanged
+// ---------------------------------------------------------------------------
+static void test_subpixel_properties(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    printf("\n[subpixel] properties on real scene\n");
+    shm_set_subpixel(h, 0);
+    FindResult off = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    shm_set_subpixel(h, 1);
+    FindResult on = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    shm_set_subpixel(h, 0);
+
+    CHECK(off.count == on.count, "subpixel does not change match count");
+    bool bounded = true, score_same = true, det_ok = true;
+    for (int i = 0; i < on.count && i < off.count; ++i)
+    {
+        double ddx = on.x[i] - off.x[i], ddy = on.y[i] - off.y[i];
+        if (std::fabs(ddx) > 2.001 || std::fabs(ddy) > 2.001) bounded = false;
+        if (on.score[i] != off.score[i]) score_same = false;
+    }
+    // determinism with subpixel on
+    for (int k = 0; k < 10; ++k)
+    {
+        shm_set_subpixel(h, 1);
+        FindResult r = do_find(h, scene, cls, 90.f, 16, 0.5f);
+        shm_set_subpixel(h, 0);
+        if (!same_result(r, on)) det_ok = false;
+    }
+    CHECK(bounded, "subpixel offset within +/-2 px of integer peak");
+    CHECK(score_same, "subpixel leaves score unchanged");
+    CHECK(det_ok, "subpixel finds are deterministic");
+    if (on.count > 0)
+        printf("  e.g. integer=(%.1f,%.1f) subpixel=(%.3f,%.3f)\n",
+               off.x[0], off.y[0], on.x[0], on.y[0]);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Edge cases / error codes (must never crash)
+// ---------------------------------------------------------------------------
+static void test_edge_cases(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[edge cases] error codes and robustness\n");
+    double d[4]; int32_t n;
+    CHECK(shm_find(nullptr, scene.data, scene.cols, scene.rows, 0, nullptr, 90, 4, 0.5f,
+                   d, d, d, d, d, &n) == SHM_ERR_INVALID_HANDLE, "null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_find(h, scene.data, scene.cols, scene.rows, 0, nullptr, 90, 4, 0.5f,
+                   d, d, d, d, d, &n) == SHM_ERR_NOT_TRAINED, "find before train -> NOT_TRAINED");
+    CHECK(shm_add_template(h, templ.data, 2, 2, 0, nullptr, 0, 0, 0, 0, 0, 0, 64, "x")
+              == SHM_ERR_INVALID_ARG, "tiny template -> INVALID_ARG");
+    CHECK(shm_add_template(h, nullptr, 100, 100, 0, nullptr, 0, 0, 0, 0, 0, 0, 64, "x")
+              == SHM_ERR_INVALID_ARG, "null image -> INVALID_ARG");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0, 0, 0, 0, 0, 0, 64, "") == SHM_ERR_INVALID_ARG, "empty class -> INVALID_ARG");
+    // null output buffers
+    CHECK(shm_find(h, scene.data, scene.cols, scene.rows, 0, nullptr, 90, 4, 0.5f,
+                   nullptr, d, d, d, d, &n) == SHM_ERR_INVALID_ARG, "null xs -> INVALID_ARG");
+    CHECK(shm_find(h, scene.data, scene.cols, scene.rows, 0, nullptr, 90, 4, 0.5f,
+                   d, d, d, d, d, nullptr) == SHM_ERR_INVALID_ARG, "null out_count -> INVALID_ARG");
+    // bad config args
+    CHECK(shm_set_config(h, 5) == SHM_ERR_INVALID_ARG, "bad pyramid depth -> INVALID_ARG");
+    shm_destroy(h);
+
+    // unknown class on a trained handle
+    h = shm_create();
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 30, 1, 0, 0, 0, 96, "a");
+    CHECK(shm_find(h, scene.data, scene.cols, scene.rows, 0, "nope", 90, 4, 0.5f,
+                   d, d, d, d, d, &n) == SHM_ERR_INVALID_ARG, "unknown class -> INVALID_ARG");
+    shm_destroy(h);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Buffer truncation + non-contiguous step
+// ---------------------------------------------------------------------------
+static void test_buffers(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    printf("\n[buffers] max_matches truncation and row-stride handling\n");
+    FindResult many = do_find(h, scene, cls, 80.f, 32, 0.5f);
+    FindResult few = do_find(h, scene, cls, 80.f, 1, 0.5f);
+    CHECK(few.count <= 1, "max_matches=1 returns at most 1");
+    CHECK(few.count <= many.count, "truncated count <= full count");
+    if (few.count >= 1 && many.count >= 1)
+        CHECK(few.x[0] == many.x[0] && few.score[0] == many.score[0],
+              "truncated result is the top of the full result");
+
+    // non-contiguous step: copy scene into a wider buffer with padding stride
+    cv::Mat padded(scene.rows, scene.cols + 32, CV_8UC1, cv::Scalar(0));
+    scene.copyTo(padded(cv::Rect(0, 0, scene.cols, scene.rows)));
+    double d[8]; int32_t n = 0;
+    std::vector<double> xs(8), ys(8), an(8), sc(8), so(8);
+    int rc = shm_find(h, padded.data, scene.cols, scene.rows, int(padded.step), cls,
+                      90.f, 8, 0.5f, xs.data(), ys.data(), an.data(), sc.data(), so.data(), &n);
+    CHECK(rc == SHM_OK, "find with padded row-stride succeeds");
+    FindResult packed = do_find(h, scene, cls, 90.f, 8, 0.5f);
+    CHECK(n == packed.count, "strided find matches packed find count");
+    bool same = (n == packed.count);
+    for (int i = 0; i < n && same; ++i) if (xs[i] != packed.x[i] || ys[i] != packed.y[i]) same = false;
+    CHECK(same, "strided find matches packed find positions");
+    (void)d;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Save/load round-trip equality (incl. subpixel + pyramid config)
+// ---------------------------------------------------------------------------
+static void test_save_load(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[save/load] round-trip reproduces results (config + subpixel)\n");
+    ShmHandle h = shm_create();
+    shm_set_config(h, 2);
+    shm_set_subpixel(h, 1);
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 5, 0, 0, 0, 128, "m");
+    FindResult a = do_find(h, scene, "m", 85.f, 16, 0.5f);
+    shm_save(h, "shm_stress_model.yml");
+    shm_destroy(h);
+
+    ShmHandle h2 = shm_create();
+    int rc = shm_load(h2, "shm_stress_model.yml");
+    CHECK(rc == SHM_OK, "load succeeds");
+    shm_set_subpixel(h2, 1); // subpixel is runtime, re-applied by caller
+    FindResult b = do_find(h2, scene, "m", 85.f, 16, 0.5f);
+    CHECK(same_result(a, b), "loaded model reproduces identical results");
+    shm_destroy(h2);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Memory stability: repeated finds should not leak
+// ---------------------------------------------------------------------------
+static void test_memory(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    printf("\n[memory] 200 sequential finds, working-set stability\n");
+    for (int i = 0; i < 30; ++i) do_find(h, scene, cls, 90.f, 16, 0.5f); // warm up
+    double m0 = working_set_mb();
+    for (int i = 0; i < 200; ++i) do_find(h, scene, cls, 90.f, 16, 0.5f);
+    double m1 = working_set_mb();
+    printf("  working set: %.0f MB -> %.0f MB\n", m0, m1);
+    CHECK(m1 - m0 < 40.0, "no runaway memory growth over 200 finds");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Noise fuzz: random images must not crash and must return valid codes
+// ---------------------------------------------------------------------------
+static void test_fuzz(ShmHandle h, const cv::Mat &templ)
+{
+    printf("\n[fuzz] random noise scenes (no crash, valid codes)\n");
+    std::mt19937 rng(12345);
+    std::uniform_int_distribution<int> szd(64, 512);
+    int bad = 0;
+    for (int i = 0; i < 40; ++i)
+    {
+        int w = szd(rng), hh = szd(rng);
+        cv::Mat scene(hh, w, CV_8UC1);
+        cv::randu(scene, 0, 255);
+        double x[4], y[4], a[4], s[4], so[4]; int32_t n = 0;
+        int rc = shm_find(h, scene.data, w, hh, 0, nullptr, 95.f, 4, 0.5f,
+                          x, y, a, s, so, &n);
+        if (rc != SHM_OK || n < 0 || n > 4) ++bad;
+    }
+    CHECK(bad == 0, "40 random scenes all returned valid codes/counts");
+    (void)templ;
+}
+
+// ---------------------------------------------------------------------------
+// 10. Multiple models in one call
+// ---------------------------------------------------------------------------
+static void test_multi_model(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[multi-model] 3 classes, per-class and all-model finds\n");
+    ShmHandle h = shm_create();
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 10, 0, 0, 0, 96, "c1");
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 10, 0.8f, 1.2f, 0.2f, 96, "c2");
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     45, 90, 15, 0, 0, 0, 96, "c3");
+    FindResult all = do_find(h, scene, nullptr, 80.f, 32, 0.5f);
+    FindResult c1 = do_find(h, scene, "c1", 80.f, 32, 0.5f);
+    FindResult c2 = do_find(h, scene, "c2", 80.f, 32, 0.5f);
+    printf("  all=%d c1=%d c2=%d\n", all.count, c1.count, c2.count);
+    CHECK(all.count >= c1.count && all.count >= c2.count, "all-model count >= per-class counts");
+    CHECK(c1.count >= 1, "c1 finds the object");
+    shm_destroy(h);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
+    std::string prefix = argc > 1 ? argv[1] : "test/";
+    cv::Mat train = cv::imread(prefix + "case1/train.png", cv::IMREAD_GRAYSCALE);
+    cv::Mat scene = cv::imread(prefix + "case1/test.png", cv::IMREAD_GRAYSCALE);
+    if (train.empty() || scene.empty())
+    {
+        printf("FATAL: cannot read %scase1/{train,test}.png\n", prefix.c_str());
+        return 1;
+    }
+    cv::Mat templ = train(cv::Rect(130, 110, 270, 270)).clone();
+    printf("scene %dx%d, template 270x270\n", scene.cols, scene.rows);
+
+    // shared handle for the read-only find tests
+    ShmHandle h = shm_create();
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0.f, 360.f, 1.f, 0.f, 0.f, 0.f, 128, "rot");
+
+    test_determinism(h, scene, "rot");
+    test_thread_determinism(h, scene, "rot");
+    test_subpixel_properties(h, scene, "rot");
+    test_buffers(h, scene, "rot");
+    test_memory(h, scene, "rot");
+    test_fuzz(h, templ);
+    shm_destroy(h);
+
+    test_subpixel_accuracy(templ);
+    test_edge_cases(scene, templ);
+    test_save_load(scene, templ);
+    test_multi_model(scene, templ);
+
+    printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
+           g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
+    return g_failures ? 2 : 0;
+}
