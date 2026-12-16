@@ -44,14 +44,22 @@ struct Config
     int32_t max_side = 320;      /* image long side downscaled to <= this (training size) */
     float prob_thresh = 0.50f;   /* probmap binarisation threshold */
     int32_t min_box_px = 6;      /* ignore boxes with a side below this (px) */
+    float box_thresh = 0.60f;    /* mean-prob filter on the box interior (PP-OCR style) */
+    float unclip = 1.6f;         /* rect growth d = unclip * area / perimeter */
 
     /* rec stage */
     std::string rec_file = "chiprec.onnx";
     std::string rec_input = "input";
     std::string rec_output = "logits";
+    bool rec_probs = false;      /* true = rec output is already softmax probs (PP-OCR) */
     int32_t rec_h = 48;
     int32_t rec_w_max = 320;
     std::string charset;         /* class i>=1 -> charset[i-1] */
+
+    /* optional B13 line-embedding stage (template OCV) */
+    std::string embed_file;      /* empty = embedding mode unavailable */
+    std::string embed_input = "input";
+    std::string embed_output = "embed";
 };
 
 class Engine
@@ -68,12 +76,24 @@ public:
      * Fills lines sorted top->bottom, left->right. Clears out first. */
     bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const;
 
+    /* Recognition stage only: perspective-crop quad (TL,TR,BR,BL px) to the
+     * rec input, run the CTC model, return raw logits [T*NC] with dims.
+     * Used by the B12 constrained verifier. Thread-safe like read(). */
+    bool rec_logits(const cv::Mat &bgr, const float quad[8], std::vector<float> &logits,
+                    int *T, int *NC, std::string *err) const;
+
+    /* B13 embedding stage: same crop, run the line-embedding model, return
+     * the L2-normalized vector. Requires embed_file in the package config. */
+    bool has_embed() const { return embed_ != nullptr; }
+    bool embed(const cv::Mat &bgr, const float quad[8], std::vector<float> &vec,
+               std::string *err) const;
+
     const Config &config() const { return cfg_; }
 
 private:
     Engine() = default;
     Config cfg_;
-    std::shared_ptr<const shm_ai::Model> det_, rec_;
+    std::shared_ptr<const shm_ai::Model> det_, rec_, embed_;
 };
 
 /* Process-wide engine cache: one Engine per (package dir + manifest sha256),

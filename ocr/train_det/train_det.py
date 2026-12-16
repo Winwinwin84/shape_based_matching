@@ -99,7 +99,7 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    torch.set_num_threads(os.cpu_count() or 4)
+    torch.set_num_threads(min(8, os.cpu_count() or 4))  # small model: more threads thrash
 
     train_rows = load_rows(os.path.join(args.train, "annotations.jsonl"))
     val_rows = load_rows(os.path.join(args.val, "annotations.jsonl"))
@@ -133,7 +133,7 @@ def main():
     dummy = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["probmap"],
                       opset_version=18, do_constant_folding=True,
-                      dynamic_axes={"input": {2: "h", 3: "w"}, "output": {2: "h4", 3: "w4"}})
+                      dynamic_axes={"input": {2: "h", 3: "w"}, "probmap": {2: "h4", 3: "w4"}})
     import onnx
     onnx.save(onnx.load(args.out), args.out)          # fold external data
     ext = args.out + ".data"

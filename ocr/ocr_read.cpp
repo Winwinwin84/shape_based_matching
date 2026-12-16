@@ -36,6 +36,30 @@ void order_quad(const float in[8], float out[8])
     }
 }
 
+/* Perspective-crop a quad (TL,TR,BR,BL px) to the rec input size; width is
+ * rounded up to a multiple of 8 and capped. Shared by rec_logits and embed. */
+bool crop_line(const cv::Mat &img, const Config &cfg, const float quad[8], cv::Mat &crop,
+               int *rw_out, std::string *err)
+{
+    const float *q = quad;
+    float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]), std::hypot(q[4] - q[6], q[5] - q[7]));
+    float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]), std::hypot(q[2] - q[4], q[3] - q[5]));
+    if (bh < 1.0f)
+    {
+        if (err)
+            *err = "rec: degenerate quad";
+        return false;
+    }
+    int rw_rec = (int) std::ceil(cfg.rec_h * bw / bh);
+    rw_rec = std::min(cfg.rec_w_max, std::max(8, (rw_rec + 7) / 8 * 8));
+    cv::Point2f src[4] {{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}};
+    cv::Point2f dst[4] {cv::Point2f(0, 0), cv::Point2f((float) rw_rec, 0),
+                        cv::Point2f((float) rw_rec, (float) cfg.rec_h), cv::Point2f(0, (float) cfg.rec_h)};
+    cv::Mat m = cv::getPerspectiveTransform(src, dst);
+    cv::warpPerspective(img, crop, m, cv::Size(rw_rec, cfg.rec_h));
+    *rw_out = rw_rec;
+    return true;
+}
 } // namespace
 
 std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
@@ -76,7 +100,9 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         bool ok = get_str("det_file", cfg.det_file) && get_str("det_input", cfg.det_input) &&
                   get_str("det_output", cfg.det_output) && get_str("rec_file", cfg.rec_file) &&
                   get_str("rec_input", cfg.rec_input) && get_str("rec_output", cfg.rec_output) &&
-                  get_str("charset", cfg.charset) && get_num("max_side", v);
+                  get_str("charset", cfg.charset) && get_str("embed_file", cfg.embed_file) &&
+                  get_str("embed_input", cfg.embed_input) && get_str("embed_output", cfg.embed_output) &&
+                  get_num("max_side", v);
         if (ok && v)
             cfg.max_side = (int32_t) v;
         v = 0;
@@ -95,6 +121,21 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         ok = ok && get_num("rec_w_max", v);
         if (ok && v)
             cfg.rec_w_max = (int32_t) v;
+        v = 0;
+        ok = ok && get_num("box_thresh", v);
+        if (ok && v)
+            cfg.box_thresh = (float) v;
+        v = 0;
+        ok = ok && get_num("unclip", v);
+        if (ok && v >= 0.0)
+            cfg.unclip = (float) v;
+        {
+            const shm_ai::Json *j = oc->find("rec_probs");
+            if (j && j->is_bool())
+                cfg.rec_probs = j->boolean;
+            else if (j && j->is_number())
+                cfg.rec_probs = j->number != 0;
+        }
         if (!ok)
             return fail("ocr config: bad type for a key");
     }
@@ -111,6 +152,15 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
     eng->rec_ = shm_ai::Model::get_or_load(pkg.resolve_file(cfg.rec_file), sp, &e);
     if (!eng->rec_)
         return fail("rec model: " + e);
+    if (!cfg.embed_file.empty())
+    {
+        const std::string path = pkg.resolve_file(cfg.embed_file);
+        if (path.empty())
+            return fail("embed_file not listed in the package manifest");
+        eng->embed_ = shm_ai::Model::get_or_load(path, sp, &e);
+        if (!eng->embed_)
+            return fail("embed model: " + e);
+    }
 
     return std::shared_ptr<const Engine>(std::move(eng));
 }
@@ -168,9 +218,24 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     {
         if (cnt.size() < 4)
             continue;
+        /* mean probmap value inside the contour (PP-OCR box score) */
+        cv::Mat cnt_mask = cv::Mat::zeros(prob.size(), CV_8U);
+        std::vector<std::vector<cv::Point>> one {cnt};
+        cv::fillPoly(cnt_mask, one, cv::Scalar(255));
+        const cv::Scalar mean_prob = cv::mean(prob, cnt_mask);
+        if (mean_prob[0] < cfg_.box_thresh)
+            continue;
         cv::RotatedRect rr = cv::minAreaRect(cnt);
         if (rr.size.width * sx < cfg_.min_box_px || rr.size.height * sy < cfg_.min_box_px)
             continue;
+        /* unclip: grow the rect by d = unclip * area / perimeter */
+        if (cfg_.unclip > 0.0f)
+        {
+            const double d = cfg_.unclip * (rr.size.width * rr.size.height) /
+                             (2.0 * (rr.size.width + rr.size.height));
+            rr.size.width += (float) (2 * d);
+            rr.size.height += (float) (2 * d);
+        }
         cv::Point2f pts[4];
         rr.points(pts);
         float raw[8];
@@ -192,38 +257,22 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     for (auto &entry : boxes)
     {
         const float *q = entry.second.data();
-        float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]), std::hypot(q[4] - q[6], q[5] - q[7]));
         float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]), std::hypot(q[2] - q[4], q[3] - q[5]));
         if (bh < 1.0f)
             continue;
-        int rw_rec = (int) std::ceil(cfg_.rec_h * bw / bh);
-        rw_rec = std::min(cfg_.rec_w_max, std::max(8, (rw_rec + 7) / 8 * 8));
-        cv::Point2f src[4] {{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}};
-        cv::Point2f dst[4] {cv::Point2f(0, 0), cv::Point2f((float) rw_rec, 0),
-                            cv::Point2f((float) rw_rec, (float) cfg_.rec_h), cv::Point2f(0, (float) cfg_.rec_h)};
-        cv::Mat m = cv::getPerspectiveTransform(src, dst), crop;
-        cv::warpPerspective(img, crop, m, cv::Size(rw_rec, cfg_.rec_h));
-
-        std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_rec);
-        for (int y = 0; y < cfg_.rec_h; y++)
-            for (int x = 0; x < rw_rec; x++)
+        std::vector<float> lg;
+        int T = 0, NC = 0;
+        std::string rerr;
+        if (!rec_logits(img, q, lg, &T, &NC, &rerr))
+        {
+            if (rerr != "rec: degenerate quad")
             {
-                const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
-                for (int c = 0; c < 3; c++)
-                    rblob[(size_t) c * cfg_.rec_h * rw_rec + (size_t) y * rw_rec + x] =
-                        (px[c] / 255.0f - 0.5f) / 0.5f;
+                if (err)
+                    *err = rerr;
+                return false;
             }
-        std::vector<shm_ai::Tensor> rins {
-            shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_rec}, rblob)};
-        std::vector<shm_ai::Tensor> routs;
-        if (!rec_->run(rins, routs, err))
-            return false;
-        if (routs.size() != 1 || routs[0].shape.size() != 3)
-            return fail("rec: unexpected output");
-        const int T = (int) routs[0].shape[1], NC = (int) routs[0].shape[2];
-        if (routs[0].bytes.size() != (size_t) T * NC * sizeof(float))
-            return fail("rec: output size mismatch");
-        const float *lg = reinterpret_cast<const float *>(routs[0].bytes.data());
+            continue;
+        }
 
         /* greedy CTC decode; conf = mean softmax prob of emitted chars */
         Line line;
@@ -231,7 +280,7 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
         int emitted = 0, prev = -1;
         for (int t = 0; t < T; t++)
         {
-            const float *row = lg + (size_t) t * NC;
+            const float *row = lg.data() + (size_t) t * NC;
             int best = 0;
             float bestv = row[0];
             for (int c = 1; c < NC; c++)
@@ -239,13 +288,18 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
                     bestv = row[c], best = c;
             if (best != prev && best != 0)
             {
-                double mx = -1e30;
-                for (int c = 0; c < NC; c++)
-                    mx = std::max(mx, (double) row[c]);
-                double sum = 0.0;
-                for (int c = 0; c < NC; c++)
-                    sum += std::exp(row[c] - mx);
-                conf_sum += std::exp(row[best] - mx) / sum;
+                if (cfg_.rec_probs)
+                    conf_sum += row[best];
+                else
+                {
+                    double mx = -1e30;
+                    for (int c = 0; c < NC; c++)
+                        mx = std::max(mx, (double) row[c]);
+                    double sum = 0.0;
+                    for (int c = 0; c < NC; c++)
+                        sum += std::exp(row[c] - mx);
+                    conf_sum += std::exp(row[best] - mx) / sum;
+                }
                 emitted++;
                 size_t ci = (size_t) best - 1;
                 if (ci < cfg_.charset.size())
@@ -259,6 +313,98 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
         std::memcpy(line.quad, q, sizeof(line.quad));
         out.push_back(std::move(line));
     }
+    return true;
+}
+
+bool Engine::rec_logits(const cv::Mat &bgr, const float quad[8], std::vector<float> &logits,
+                        int *T, int *NC, std::string *err) const
+{
+    auto fail = [&](const std::string &m) -> bool {
+        if (err)
+            *err = m;
+        return false;
+    };
+    cv::Mat img = bgr;
+    if (img.channels() == 1)
+        cv::cvtColor(img, img, cv::COLOR_GRAY2BGR);
+    if (img.channels() != 3)
+        return fail("rec: need 1- or 3-channel 8-bit image");
+    cv::Mat crop;
+    int rw_rec = 0;
+    if (!crop_line(img, cfg_, quad, crop, &rw_rec, err))
+        return false;
+
+    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_rec);
+    for (int y = 0; y < cfg_.rec_h; y++)
+        for (int x = 0; x < rw_rec; x++)
+        {
+            const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
+            for (int c = 0; c < 3; c++)
+                rblob[(size_t) c * cfg_.rec_h * rw_rec + (size_t) y * rw_rec + x] =
+                    (px[c] / 255.0f - 0.5f) / 0.5f;
+        }
+    std::vector<shm_ai::Tensor> rins {
+        shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_rec}, rblob)};
+    std::vector<shm_ai::Tensor> routs;
+    if (!rec_->run(rins, routs, err))
+        return false;
+    if (routs.size() != 1 || routs[0].shape.size() != 3)
+        return fail("rec: unexpected output");
+    const int t = (int) routs[0].shape[1], nc = (int) routs[0].shape[2];
+    if (routs[0].bytes.size() != (size_t) t * nc * sizeof(float))
+        return fail("rec: output size mismatch");
+    logits.resize((size_t) t * nc);
+    std::memcpy(logits.data(), routs[0].bytes.data(), routs[0].bytes.size());
+    *T = t;
+    *NC = nc;
+    return true;
+}
+
+bool Engine::embed(const cv::Mat &bgr, const float quad[8], std::vector<float> &vec,
+                   std::string *err) const
+{
+    auto fail = [&](const std::string &m) -> bool {
+        if (err)
+            *err = m;
+        return false;
+    };
+    if (!embed_)
+        return fail("embed: no embedding model in package");
+    cv::Mat img = bgr;
+    if (img.channels() == 1)
+        cv::cvtColor(img, img, cv::COLOR_GRAY2BGR);
+    if (img.channels() != 3)
+        return fail("embed: need 1- or 3-channel 8-bit image");
+    cv::Mat crop;
+    int rw_rec = 0;
+    if (!crop_line(img, cfg_, quad, crop, &rw_rec, err))
+        return false;
+    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_rec);
+    for (int y = 0; y < cfg_.rec_h; y++)
+        for (int x = 0; x < rw_rec; x++)
+        {
+            const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
+            for (int c = 0; c < 3; c++)
+                rblob[(size_t) c * cfg_.rec_h * rw_rec + (size_t) y * rw_rec + x] =
+                    (px[c] / 255.0f - 0.5f) / 0.5f;
+        }
+    std::vector<shm_ai::Tensor> rins {
+        shm_ai::Tensor::floats(cfg_.embed_input, {1, 3, cfg_.rec_h, rw_rec}, rblob)};
+    std::vector<shm_ai::Tensor> routs;
+    if (!embed_->run(rins, routs, err))
+        return false;
+    if (routs.size() != 1 || routs[0].bytes.size() % sizeof(float) != 0)
+        return fail("embed: unexpected output");
+    const float *v = reinterpret_cast<const float *>(routs[0].bytes.data());
+    const size_t n = routs[0].bytes.size() / sizeof(float);
+    vec.assign(v, v + n);
+    double norm = 0.0;
+    for (float f : vec)
+        norm += (double) f * f;
+    norm = std::sqrt(norm);
+    if (norm > 1e-9)
+        for (float &f : vec)
+            f = (float) (f / norm);
     return true;
 }
 

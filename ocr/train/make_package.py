@@ -31,11 +31,33 @@ def main():
     ap.add_argument("--prob-thresh", type=float, default=0.5)
     ap.add_argument("--max-side", type=int, default=320,
                     help="must match the detector training input (TextNet: 320)")
+    ap.add_argument("--embed", default=None,
+                    help="optional B13 line-embedding ONNX (chiprec_embed.onnx)")
+    # overrides to also package third-party baseline models (e.g. PP-OCRv5)
+    ap.add_argument("--det-input", default="input")
+    ap.add_argument("--det-output", default="probmap")
+    ap.add_argument("--rec-input", default="input")
+    ap.add_argument("--rec-output", default="logits")
+    ap.add_argument("--rec-h", type=int, default=48)
+    ap.add_argument("--charset", default=None,
+                    help="override charset; @file reads one character per line")
+    ap.add_argument("--rec-probs", action="store_true",
+                    help="rec output is softmax probabilities, not logits (PP-OCR)")
+    ap.add_argument("--box-thresh", type=float, default=0.60)
+    ap.add_argument("--unclip", type=float, default=1.6)
     args = ap.parse_args()
+
+    charset = CHARSET
+    if args.charset:
+        charset = open(args.charset[1:], encoding="latin-1").read().replace("\n", "") \
+            if args.charset.startswith("@") else args.charset
 
     os.makedirs(args.out, exist_ok=True)
     files = []
-    for src, dst_name in [(args.det, "textdet.onnx"), (args.rec, "chiprec.onnx")]:
+    copies = [(args.det, "textdet.onnx"), (args.rec, "chiprec.onnx")]
+    if args.embed:
+        copies.append((args.embed, "ocv_embed.onnx"))
+    for src, dst_name in copies:
         dst = os.path.join(args.out, dst_name)
         shutil.copyfile(src, dst)
         data = open(dst, "rb").read()
@@ -50,17 +72,21 @@ def main():
         "config": {
             "ocr": {
                 "det_file": "textdet.onnx",
-                "det_input": "input",
-                "det_output": "probmap",
+                "det_input": args.det_input,
+                "det_output": args.det_output,
                 "max_side": args.max_side,
                 "prob_thresh": args.prob_thresh,
                 "min_box_px": 6,
+                "box_thresh": args.box_thresh,
+                "unclip": args.unclip,
                 "rec_file": "chiprec.onnx",
-                "rec_input": "input",
-                "rec_output": "logits",
-                "rec_h": 48,
+                "rec_input": args.rec_input,
+                "rec_output": args.rec_output,
+                "rec_probs": args.rec_probs,
+                "rec_h": args.rec_h,
                 "rec_w_max": 320,
-                "charset": CHARSET,
+                "charset": charset,
+                "embed_file": "ocv_embed.onnx" if args.embed else "",
             }
         },
     }

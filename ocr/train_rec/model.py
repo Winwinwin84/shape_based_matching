@@ -60,6 +60,26 @@ def charset_maps():
     return {i + 1: ch for i, ch in enumerate(CHARSET)}
 
 
+class EmbedNet(nn.Module):
+    """B13: line-level glyph embedding from the trained rec conv trunk.
+
+    Same input contract as RecNet; output [N,256] L2-normalized vector.
+    Used for template enrollment + cosine-similarity OCV (embedding mode).
+    """
+
+    def __init__(self, rec: RecNet):
+        super().__init__()
+        self.rec = rec
+
+    def forward(self, x):
+        f = self.rec.conv(x)                       # [N,192,6,W/8]
+        n, c, h, w = f.shape
+        f = f.permute(0, 3, 1, 2).reshape(n, w, c * h)
+        f = self.rec.seq(f)                        # [N,W/8,256]
+        v = f.max(dim=1).values                    # [N,256]
+        return torch.nn.functional.normalize(v, dim=1)
+
+
 def greedy_decode(logits):
     """logits [T,NC] -> (text, mean peak prob)."""
     idx = logits.argmax(-1)

@@ -40,6 +40,8 @@ set(SHM_AI_SOURCES
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES
     ocr/ocr_read.cpp
+    ocr/pattern.cpp
+    ocr/ocr_verify.cpp
     ocr/ocr_api.cpp)
 
 add_library(shm SHARED
@@ -112,8 +114,9 @@ target_link_libraries(shm_stress PRIVATE shm)
 add_executable(shm_vision_stress shm_vision_stress.cpp)
 target_link_libraries(shm_vision_stress PRIVATE shm)
 
-# Track B OCR functional/robustness harness (B8/B9).
-add_executable(shm_ocr_test ocr/ocr_test.cpp)
+# Track B OCR functional/robustness harness (B8/B9). pattern.cpp is compiled
+# in directly (internal symbol, not exported from shm.dll).
+add_executable(shm_ocr_test ocr/ocr_test.cpp ocr/pattern.cpp)
 target_link_libraries(shm_ocr_test PRIVATE shm)
 
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.

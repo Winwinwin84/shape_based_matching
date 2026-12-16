@@ -1,0 +1,433 @@
+/* ocr/ocr_verify.cpp — B12 constrained verification implementation. */
+#include "ocr_verify.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace shm_ocr
+{
+namespace
+{
+struct State
+{
+    double score = 0.0;
+    int k = 0;                    /* pattern positions emitted */
+    int last = -1;                /* class emitted at previous timestep (0=blank) */
+    std::vector<int> chars;       /* class indices emitted per position */
+    std::vector<float> pos_prob;  /* softmax prob of that emission per position */
+};
+
+void softmax_row(const float *row, int nc, std::vector<float> &out, bool already_probs = false)
+{
+    out.resize((size_t) nc);
+    if (already_probs)
+    {
+        double sum = 0.0;
+        for (int c = 0; c < nc; c++)
+            sum += std::max(0.0, (double) row[c]);
+        if (sum < 1e-9)
+            sum = 1.0;
+        for (int c = 0; c < nc; c++)
+            out[(size_t) c] = (float) (std::max(0.0, (double) row[c]) / sum);
+        return;
+    }
+    float mx = row[0];
+    for (int c = 1; c < nc; c++)
+        mx = std::max(mx, row[c]);
+    double sum = 0.0;
+    for (int c = 0; c < nc; c++)
+    {
+        double e = std::exp(row[c] - mx);
+        out[(size_t) c] = (float) e;
+        sum += e;
+    }
+    for (int c = 0; c < nc; c++)
+        out[(size_t) c] /= (float) sum;
+}
+
+/* Constrained CTC beam: force emission of exactly the pattern characters.
+ * Returns true and fills text + mean per-position similarity when a full
+ * path exists (k == L). text is empty (true) when no path fits in T steps. */
+bool constrained_decode(const Engine &eng, const cv::Mat &bgr, const float quad[8],
+                        const Pattern &pat, const std::string &charset, int beam_width,
+                        std::string &text, float &mean_pos, std::string *err)
+{
+    std::vector<float> lg;
+    int T = 0, NC = 0;
+    if (!eng.rec_logits(bgr, quad, lg, &T, &NC, err))
+        return false;
+    const int L = (int) pat.elems.size();
+    text.clear();
+    mean_pos = 0.0f;
+    if (L == 0 || 2 * L > T) /* need >= 1 frame per char + blanks: rough bound */
+        return true;
+
+    std::vector<State> beam(1);
+    std::vector<float> probs;
+    for (int t = 0; t < T; t++)
+    {
+        softmax_row(lg.data() + (size_t) t * NC, NC, probs, eng.config().rec_probs);
+        std::vector<State> nxt;
+        nxt.reserve(beam.size() * 4);
+        for (const State &s : beam)
+        {
+            { /* blank branch */
+                State n;
+                n.score = s.score + std::log((double) probs[0] + 1e-12);
+                n.k = s.k;
+                n.last = 0;
+                n.chars = s.chars;
+                n.pos_prob = s.pos_prob;
+                nxt.push_back(std::move(n));
+            }
+            if (s.k < L)
+            {
+                const PatternElem &el = pat.elems[(size_t) s.k];
+                for (size_t ci = 0; ci < pat.charset.size(); ci++)
+                {
+                    if (!el.mask.test(ci))
+                        continue;
+                    const int c = (int) ci + 1; /* class = charset index + 1 */
+                    if (c >= NC || c == s.last)
+                        continue;
+                    const float p = probs[(size_t) c];
+                    if (p < 1e-7f)
+                        continue;
+                    State n;
+                    n.score = s.score + std::log((double) p);
+                    n.k = s.k + 1;
+                    n.last = c;
+                    n.chars = s.chars;
+                    n.chars.push_back(c);
+                    n.pos_prob = s.pos_prob;
+                    n.pos_prob.push_back(p);
+                    nxt.push_back(std::move(n));
+                }
+            }
+        }
+        std::sort(nxt.begin(), nxt.end(), [](const State &a, const State &b) {
+            return a.score > b.score;
+        });
+        /* dedupe by (k,last), keep best, cap width */
+        std::vector<State> keep;
+        keep.reserve((size_t) beam_width);
+        for (State &s : nxt)
+        {
+            bool dup = false;
+            for (const State &q : keep)
+                if (q.k == s.k && q.last == s.last)
+                {
+                    dup = true;
+                    break;
+                }
+            if (!dup)
+                keep.push_back(std::move(s));
+            if ((int) keep.size() >= beam_width)
+                break;
+        }
+        beam = std::move(keep);
+    }
+
+    const State *best = nullptr;
+    for (const State &s : beam)
+        if (s.k == L && (!best || s.score > best->score))
+            best = &s;
+    if (!best)
+        return true; /* no full path: image does not support the pattern */
+    for (int c : best->chars)
+        text.push_back(charset[(size_t) c - 1]);
+    double sum = 0.0;
+    for (float p : best->pos_prob)
+        sum += p;
+    mean_pos = (float) (sum / best->pos_prob.size());
+    return true;
+}
+
+void set_str(char *dst, size_t cap, const std::string &s)
+{
+    size_t n = s.size() < cap - 1 ? s.size() : cap - 1;
+    std::memcpy(dst, s.data(), n);
+    dst[n] = '\0';
+}
+} // namespace
+
+bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const VerifyOptions &opt,
+            ShmVerifyResult &out, std::string *err)
+{
+    std::memset(&out, 0, sizeof(out));
+    set_str(out.expected, sizeof(out.expected), pat.source);
+
+    std::vector<Line> lines;
+    if (!eng.read(bgr, lines, err))
+        return false;
+
+    auto pick_unconstrained = [&]() -> const Line * {
+        const Line *best = nullptr;
+        for (const Line &ln : lines)
+        {
+            const bool m = pattern_match(pat, ln.text);
+            if (!best || (m && !pattern_match(pat, best->text)) ||
+                (m == pattern_match(pat, best->text) && ln.conf > best->conf))
+                best = &ln;
+        }
+        return best;
+    };
+
+    const Line *best = pick_unconstrained();
+    if (!best)
+    {
+        out.state = SHM_VERIFY_REJECT; /* nothing readable */
+        out.score = 0.0f;
+        out.length = 0;
+        out.mismatch_count = 0;
+        out.first_mismatch = -1;
+        return true;
+    }
+
+    float u_conf = best->conf;
+    std::string u_text = best->text;
+    bool u_match = pattern_match(pat, u_text);
+
+    /* constrained evidence (fixed-length patterns only) */
+    float c_score = 0.0f;
+    bool have_c = false;
+    if (opt.constrained && pat.fixed_length() && !pat.elems.empty())
+    {
+        std::string c_text;
+        float mean_pos = 0.0f;
+        std::string cerr;
+        if (constrained_decode(eng, bgr, best->quad, pat, eng.config().charset, opt.beam_width, c_text,
+                               mean_pos, &cerr) &&
+            !c_text.empty())
+        {
+            c_score = mean_pos;
+            have_c = true;
+        }
+    }
+
+    const float evidence = std::max(u_conf, c_score);
+    set_str(out.actual, sizeof(out.actual), u_text);
+    out.length = (int32_t) (pat.fixed_length() ? pat.elems.size() : u_text.size());
+    out.score = evidence * 100.0f;
+
+    if (evidence < opt.reject_thresh)
+        out.state = SHM_VERIFY_REJECT; /* could not read with confidence */
+    else if (u_match || (have_c && c_score >= opt.pass_thresh))
+        out.state = evidence >= opt.pass_thresh ? SHM_VERIFY_PASS : SHM_VERIFY_REJECT;
+    else
+        out.state = SHM_VERIFY_FAIL; /* clearly read, does not match */
+
+    if (pat.fixed_length())
+    {
+        int cnt = 0, fst = -1;
+        pattern_diff(pat, u_text, &cnt, &fst);
+        if (out.state == SHM_VERIFY_PASS)
+            cnt = 0, fst = -1; /* PASS means consistent under policy */
+        out.mismatch_count = cnt;
+        out.first_mismatch = fst;
+    }
+    else
+    {
+        out.mismatch_count = u_match ? 0 : 1;
+        out.first_mismatch = u_match ? -1 : 0;
+    }
+    return true;
+}
+
+/* ---- B13 embedding store ---- */
+namespace
+{
+std::mutex g_embed_mu;
+std::map<std::string, std::vector<float>> g_embed_store; /* TEXT -> normalized vector */
+
+std::string upcase(const std::string &s)
+{
+    std::string r = s;
+    for (char &c : r)
+        c = (char) std::toupper((unsigned char) c);
+    return r;
+}
+
+size_t edit_dist(const std::string &a, const std::string &b)
+{
+    std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); j++)
+        prev[j] = j;
+    for (size_t i = 1; i <= a.size(); i++)
+    {
+        cur[0] = i;
+        for (size_t j = 1; j <= b.size(); j++)
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] != b[j - 1])});
+        prev = cur;
+    }
+    return prev[b.size()];
+}
+
+/* embed the detected line whose decoded text is closest to `text` */
+bool embed_best_line(const Engine &eng, const cv::Mat &bgr, const std::string &text,
+                     std::vector<float> &vec, float &line_conf, std::string *err)
+{
+    std::vector<Line> lines;
+    if (!eng.read(bgr, lines, err))
+        return false;
+    if (lines.empty())
+    {
+        if (err)
+            *err = "embed: no text line found";
+        return false;
+    }
+    const Line *best = nullptr;
+    size_t best_d = (size_t) -1;
+    for (const Line &ln : lines)
+    {
+        const size_t d = edit_dist(upcase(text), upcase(ln.text));
+        if (d < best_d)
+            best_d = d, best = &ln;
+    }
+    if (!eng.embed(bgr, best->quad, vec, err))
+        return false;
+    line_conf = best->conf;
+    return true;
+}
+} // namespace
+
+bool embed_enroll(const Engine &eng, const cv::Mat &bgr, const std::string &text, std::string *err)
+{
+    if (text.empty())
+    {
+        if (err)
+            *err = "embed: empty text";
+        return false;
+    }
+    std::vector<float> vec;
+    float conf = 0.0f;
+    if (!embed_best_line(eng, bgr, text, vec, conf, err))
+        return false;
+    std::lock_guard<std::mutex> lock(g_embed_mu);
+    g_embed_store[upcase(text)] = std::move(vec);
+    return true;
+}
+
+bool embed_verify(const Engine &eng, const cv::Mat &bgr, const std::string &text, float pass_thresh,
+                  float reject_thresh, ShmVerifyResult &out, std::string *err)
+{
+    std::memset(&out, 0, sizeof(out));
+    set_str(out.expected, sizeof(out.expected), text);
+    std::vector<float> ref;
+    {
+        std::lock_guard<std::mutex> lock(g_embed_mu);
+        auto it = g_embed_store.find(upcase(text));
+        if (it == g_embed_store.end())
+        {
+            if (err)
+                *err = "embed: text not enrolled";
+            return false;
+        }
+        ref = it->second;
+    }
+    std::vector<float> vec;
+    float conf = 0.0f;
+    if (!embed_best_line(eng, bgr, text, vec, conf, err))
+    {
+        if (err && err->find("no text line") != std::string::npos)
+        {
+            err->clear();
+            out.state = SHM_VERIFY_REJECT; /* nothing to compare -> reject */
+            return true;
+        }
+        return false;
+    }
+    double dot = 0.0;
+    for (size_t i = 0; i < vec.size() && i < ref.size(); i++)
+        dot += (double) vec[i] * ref[i];
+    const float sim = (float) std::max(0.0, std::min(1.0, dot));
+    out.score = sim * 100.0f;
+    out.length = (int32_t) text.size();
+    set_str(out.actual, sizeof(out.actual), std::to_string(sim).substr(0, 6));
+    if (sim >= pass_thresh)
+        out.state = SHM_VERIFY_PASS;
+    else if (sim < reject_thresh)
+        out.state = SHM_VERIFY_REJECT;
+    else
+        out.state = SHM_VERIFY_FAIL;
+    out.mismatch_count = out.state == SHM_VERIFY_PASS ? 0 : 1;
+    out.first_mismatch = out.state == SHM_VERIFY_PASS ? -1 : 0;
+    return true;
+}
+
+bool embed_save(const std::string &path, std::string *err)
+{
+    std::lock_guard<std::mutex> lock(g_embed_mu);
+    std::FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f)
+    {
+        if (err)
+            *err = "embed_save: cannot open " + path;
+        return false;
+    }
+    const char magic[8] = {'S', 'H', 'M', 'O', 'C', 'V', '1', '\0'};
+    std::fwrite(magic, 1, 8, f);
+    int32_t count = (int32_t) g_embed_store.size();
+    std::fwrite(&count, 4, 1, f);
+    for (const auto &kv : g_embed_store)
+    {
+        int32_t tl = (int32_t) kv.first.size();
+        std::fwrite(&tl, 4, 1, f);
+        std::fwrite(kv.first.data(), 1, (size_t) tl, f);
+        int32_t dim = (int32_t) kv.second.size();
+        std::fwrite(&dim, 4, 1, f);
+        std::fwrite(kv.second.data(), 4, (size_t) dim, f);
+    }
+    std::fclose(f);
+    return true;
+}
+
+bool embed_load(const std::string &path, std::string *err)
+{
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+    {
+        if (err)
+            *err = "embed_load: cannot open " + path;
+        return false;
+    }
+    char magic[8];
+    int32_t count = 0;
+    bool bad = std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, "SHMOCV1\0", 8) != 0 ||
+               std::fread(&count, 4, 1, f) != 1 || count < 0 || count > 100000;
+    std::map<std::string, std::vector<float>> store;
+    for (int32_t i = 0; i < count && !bad; i++)
+    {
+        int32_t tl = 0;
+        std::string text;
+        std::vector<float> vec;
+        int32_t dim = 0;
+        bad |= std::fread(&tl, 4, 1, f) != 1 || tl <= 0 || tl > 4096;
+        if (bad)
+            break;
+        text.resize((size_t) tl);
+        bad |= std::fread(&text[0], 1, (size_t) tl, f) != (size_t) tl;
+        bad |= std::fread(&dim, 4, 1, f) != 1 || dim <= 0 || dim > 4096;
+        if (bad)
+            break;
+        vec.resize((size_t) dim);
+        bad |= std::fread(vec.data(), 4, (size_t) dim, f) != (size_t) dim;
+        store[upcase(text)] = std::move(vec);
+    }
+    std::fclose(f);
+    if (bad)
+    {
+        if (err)
+            *err = "embed_load: corrupt file";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_embed_mu);
+    for (auto &kv : store)
+        g_embed_store[kv.first] = std::move(kv.second);
+    return true;
+}
+} // namespace shm_ocr

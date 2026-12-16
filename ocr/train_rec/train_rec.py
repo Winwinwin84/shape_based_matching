@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from dataset import StripDataset, collate, load_rows, bucket_w, to_blob, load_strip
-from model import RecNet, NC, greedy_decode
+from model import RecNet, NC, greedy_decode, EmbedNet
 
 
 def evaluate_strips(sess, root, rows, max_n=None):
@@ -55,6 +55,8 @@ def main():
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--out", default="chiprec.onnx")
+    ap.add_argument("--embed-out", default="chiprec_embed.onnx",
+                    help="B13 line-embedding model exported from the rec trunk")
     ap.add_argument("--report", default="rec_train_report.txt")
     ap.add_argument("--seed", type=int, default=13)
     args = ap.parse_args()
@@ -100,7 +102,7 @@ def main():
     dummy = torch.zeros(1, 3, 48, 128, dtype=torch.float32)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["logits"],
                       opset_version=18, do_constant_folding=True,
-                      dynamic_axes={"input": {0: "n", 3: "w"}, "output": {0: "n", 1: "t"}})
+                      dynamic_axes={"input": {0: "n", 3: "w"}, "logits": {0: "n", 1: "t"}})
     import onnx
     onnx.save(onnx.load(args.out), args.out)
     ext = args.out + ".data"
@@ -108,6 +110,17 @@ def main():
         os.remove(ext)
     size = os.path.getsize(args.out)
     sha = hashlib.sha256(open(args.out, "rb").read()).hexdigest()
+
+    # B13: line-embedding model from the same trained trunk
+    emb = EmbedNet(model).eval()
+    torch.onnx.export(emb, dummy, args.embed_out, input_names=["input"], output_names=["embed"],
+                      opset_version=18, do_constant_folding=True,
+                      dynamic_axes={"input": {0: "n", 3: "w"}})
+    onnx.save(onnx.load(args.embed_out), args.embed_out)
+    eext = args.embed_out + ".data"
+    if os.path.exists(eext):
+        os.remove(eext)
+    esha = hashlib.sha256(open(args.embed_out, "rb").read()).hexdigest()
 
     import onnxruntime as ort
     so = ort.SessionOptions()
@@ -120,6 +133,7 @@ def main():
         "B5 chip-marking recognizer training report",
         f"generated_by=ocr/train_rec/train_rec.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
         f"model={os.path.basename(args.out)} bytes={size} sha256={sha}",
+        f"embed_model={os.path.basename(args.embed_out)} sha256={esha}",
         f"strips: train={len(tr_rows)} val={vn} hold={hn} (hold uses a disjoint generator seed)",
         f"train_seconds={time.time() - t0:.0f}",
         f"val  CER={v_cer:.4f} exact-read={v_read:.3f}",
