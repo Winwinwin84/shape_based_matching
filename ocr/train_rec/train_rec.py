@@ -63,7 +63,7 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    torch.set_num_threads(os.cpu_count() or 4)
+    torch.set_num_threads(min(8, os.cpu_count() or 4))  # small model: more threads thrash
 
     tr_rows = load_rows(os.path.join(args.train, "labels.jsonl"))
     va_rows = load_rows(os.path.join(args.val, "labels.jsonl"))
