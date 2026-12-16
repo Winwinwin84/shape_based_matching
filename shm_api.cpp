@@ -154,9 +154,9 @@ SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth)
             set_error("shm_set_config: invalid handle");
             return SHM_ERR_INVALID_HANDLE;
         }
-        if (pyramid_depth != 2 && pyramid_depth != 3)
+        if (pyramid_depth != 0 && pyramid_depth != 2 && pyramid_depth != 3)
         {
-            set_error("shm_set_config: pyramid_depth must be 2 or 3");
+            set_error("shm_set_config: pyramid_depth must be 0 (auto), 2 or 3");
             return SHM_ERR_INVALID_ARG;
         }
         Instance *inst = sp.get();
@@ -167,7 +167,10 @@ SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth)
             return SHM_ERR_INVALID_ARG;
         }
         inst->pyramid_depth = pyramid_depth;
-        inst->det.setPyramidDepth(pyramid_depth);
+        if (pyramid_depth != 0)
+            inst->det.setPyramidDepth(pyramid_depth);
+        // 0 = auto: resolved from the first shm_add_template's template size
+        // (the detector keeps its default depth until then).
         return SHM_OK;
     }
     catch (const cv::Exception &e)
@@ -336,6 +339,17 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
             return SHM_ERR_INVALID_ARG;
         }
 
+        // Auto pyramid depth (shm_set_config 0): resolve once from the first
+        // template's size. A small template is down-sampled a lot before the
+        // coarse search, so the extra 1/16 level pays off; a large one already
+        // has enough coarse signal and the extra level only costs time. The
+        // resolved value is stored so shm_save / shm_clear see a concrete depth.
+        if (inst->pyramid_depth == 0)
+        {
+            inst->pyramid_depth = (width < 96 || height < 96) ? 3 : 2;
+            inst->det.setPyramidDepth(inst->pyramid_depth);
+        }
+
         cv::Mat img = wrap(gray, width, height, step);
 
         // Pad so rotated variants never clip the object (mirror of the manual
@@ -453,7 +467,7 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
             return SHM_ERR_IO;
         }
         fs << "shm_model" << 1
-           << "pyramid_depth" << inst->pyramid_depth
+           << "pyramid_depth" << (inst->pyramid_depth == 0 ? 2 : inst->pyramid_depth)
            << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
@@ -559,8 +573,11 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         std::unique_lock<std::shared_mutex> lk(inst->mtx);
         inst->det = line2Dup::Detector();
         // Re-apply instance-level config that the fresh detector lost
-        // (same as shm_load does after replacing the detector).
-        inst->det.setPyramidDepth(inst->pyramid_depth);
+        // (same as shm_load does after replacing the detector). Depth 0 = auto
+        // not yet resolved: leave the fresh detector's default; the next
+        // shm_add_template resolves it.
+        if (inst->pyramid_depth == 2 || inst->pyramid_depth == 3)
+            inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->classes.clear();

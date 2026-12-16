@@ -40,9 +40,12 @@ shm_set_num_threads(I32 n) -> I32
     Process-wide; call once at startup before any finds. n<=0 restores 4.
 
 shm_set_config(handle, I32 pyramid_depth) -> I32
-    pyramid_depth 2 (default) or 3. Depth 3 adds a 1/16-resolution pass that
-    only helps when the object is small relative to the scene; leave at 2 for
-    large templates. Call before shm_add_template / shm_load. Stored in the
+    pyramid_depth 2 (default), 3, or 0 (auto). Depth 3 adds a 1/16-resolution
+    pass that only helps when the object is small relative to the scene; leave
+    at 2 for large templates. With 0 (auto) the depth is chosen from the first
+    template's size at shm_add_template time: any side < 96 px -> depth 3,
+    otherwise depth 2; the model file always stores the resolved concrete depth
+    (2 or 3), never 0. Call before shm_add_template / shm_load. Stored in the
     model file and restored by shm_load.
 
 shm_set_subpixel(handle, I32 enable) -> I32

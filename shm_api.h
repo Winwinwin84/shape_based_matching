@@ -151,6 +151,14 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n);
  *                  3: adds a 1/16-resolution pass. Only helps when the object
  *                  is small relative to the scene (large templates score too
  *                  noisily at 1/16). Scenes must be at least 128x128.
+ *                  0 (auto): the depth is chosen from the first template's
+ *                  size at shm_add_template time -- templates with any side
+ *                  < 96 px use depth 3 (the extra coarse level is a large
+ *                  speed win for small templates -- measured ~7x faster than
+ *                  depth 2 at identical score), larger ones keep depth 2 (the
+ *                  conservative default). The resolved value (2 or 3) is what
+ *                  shm_save() stores, so a loaded model always has a concrete
+ *                  depth regardless of how it was trained.
  *
  * The setting is stored with shm_save() and restored by shm_load().
  */

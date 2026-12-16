@@ -6,6 +6,7 @@
 #include <map>
 
 #include "mipp.h"  // for SIMD in different platforms
+#include "scratch_pool.h"  // per-thread reusable buffers (match path)
 
 namespace line2Dup
 {
@@ -43,7 +44,8 @@ class ColorGradientPyramid
 public:
     ColorGradientPyramid(const cv::Mat &src, const cv::Mat &mask,
                                              float weak_threshold, size_t num_features,
-                                             float strong_threshold);
+                                             float strong_threshold,
+                                             GradScratch *gs = nullptr);
 
     void quantize(cv::Mat &dst) const;
 
@@ -79,6 +81,7 @@ public:
     float weak_threshold;
     size_t num_features;
     float strong_threshold;
+    GradScratch *gs_; // pooled buffers for update(); null = fresh allocations (training)
     static bool selectScatteredFeatures(const std::vector<Candidate> &candidates,
                                                                             std::vector<Feature> &features,
                                                                             size_t num_features, float distance);
@@ -99,9 +102,10 @@ public:
     void read(const cv::FileNode &fn);
     void write(cv::FileStorage &fs) const;
 
-    cv::Ptr<ColorGradientPyramid> process(const cv::Mat src, const cv::Mat &mask = cv::Mat()) const
+    cv::Ptr<ColorGradientPyramid> process(const cv::Mat src, const cv::Mat &mask = cv::Mat(),
+                                          GradScratch *gs = nullptr) const
     {
-        return cv::makePtr<ColorGradientPyramid>(src, mask, weak_threshold, num_features, strong_threshold);
+        return cv::makePtr<ColorGradientPyramid>(src, mask, weak_threshold, num_features, strong_threshold, gs);
     }
 };
 

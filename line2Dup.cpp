@@ -53,6 +53,15 @@ static void parallel_for_items(int items, Fn fn)
 
 namespace line2Dup
 {
+namespace
+{
+// Per-thread, per-pyramid-level scratch buffers for the match path (Task D).
+// One find() fills these once and reads them afterwards; the memory is kept
+// for the next find on the same thread instead of being churned through the
+// heap every frame. pyramid_levels <= 3 (setPyramidDepth enforces 2 or 3).
+thread_local LevelScratch g_level_scratch[3];
+} // namespace
+
 /**
  * \brief Get the label [0,8) of the single bit set in quantized.
  */
@@ -237,12 +246,15 @@ bool ColorGradientPyramid::selectScatteredFeatures(const std::vector<Candidate> 
 \****************************************************************************************/
 
 void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
-                        Mat &angle, float threshold)
+                        Mat &angle, float threshold, GradScratch *gs = nullptr)
 {
     // Quantize 360 degree range of orientations into 16 buckets, then mask into 8.
     // (Fused convertTo + bucket masking; convertTo rounds to nearest, which cvRound
     // reproduces exactly.)
-    Mat_<unsigned char> quantized_unfiltered(angle.rows, angle.cols);
+    // Fully overwritten by the bucket loop below, so a pooled (unzeroed) buffer
+    // is safe here.
+    Mat_<unsigned char> quantized_unfiltered =
+        scratchMat(gs ? &gs->qu : nullptr, angle.size(), CV_8U);
     for (int r = 0; r < angle.rows; ++r)
     {
         const float *ang_r = angle.ptr<float>(r);
@@ -263,7 +275,11 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
 
     // Filter the raw quantized image. Only accept pixels where the magnitude is above some
     // threshold, and there is local agreement on the quantization.
-    quantized_angle = Mat::zeros(angle.size(), CV_8U);
+    // create + setTo(0) == Mat::zeros, but create is a no-op when quantized_angle
+    // already references a pooled buffer of the right size (the outer ring stays
+    // zero exactly as Mat::zeros left it).
+    quantized_angle.create(angle.size(), CV_8U);
+    quantized_angle.setTo(0);
     parallel_for_items(angle.rows - 2, [&](int a, int b)
     {
         for (int r = a + 1; r <= b; ++r)
@@ -314,16 +330,21 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
 }
 
 static void quantizedOrientations(const Mat &src, Mat &magnitude,
-                                  Mat &angle, Mat& angle_ori, float threshold)
+                                  Mat &angle, Mat& angle_ori, float threshold,
+                                  GradScratch *gs = nullptr)
 {
-    Mat smoothed;
+    // GaussianBlur fully overwrites smoothed, so a pooled buffer is safe.
+    Mat smoothed = scratchMat(gs ? &gs->smoothed : nullptr, src.size(), CV_8U);
     // Compute horizontal and vertical image derivatives on all color channels separately
     static const int KERNEL_SIZE = 7;
     // For some reason cvSmooth/cv::GaussianBlur, cvSobel/cv::Sobel have different defaults for border handling...
     GaussianBlur(src, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
 
     if(src.channels() == 1){
-        Mat sobel_dx, sobel_dy, sobel_ag;
+        // Sobel / cv::phase fully overwrite their outputs: pool them.
+        Mat sobel_dx = scratchMat(gs ? &gs->dx : nullptr, src.size(), CV_32F),
+            sobel_dy = scratchMat(gs ? &gs->dy : nullptr, src.size(), CV_32F),
+            sobel_ag = scratchMat(gs ? &gs->ag : nullptr, src.size(), CV_32F);
         Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
         Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
         // magnitude = dx^2 + dy^2 in a single pass (same float ops as mul+add)
@@ -340,7 +361,7 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
             }
         });
         phase(sobel_dx, sobel_dy, sobel_ag, true);
-        hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold);
+        hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold, gs);
         angle_ori = sobel_ag;
 
     }else{
@@ -420,20 +441,29 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
 
 ColorGradientPyramid::ColorGradientPyramid(const Mat &_src, const Mat &_mask,
                                            float _weak_threshold, size_t _num_features,
-                                           float _strong_threshold)
+                                           float _strong_threshold, GradScratch *_gs)
     : src(_src),
       mask(_mask),
       pyramid_level(0),
       weak_threshold(_weak_threshold),
       num_features(_num_features),
-      strong_threshold(_strong_threshold)
+      strong_threshold(_strong_threshold),
+      gs_(_gs)
 {
     update();
 }
 
 void ColorGradientPyramid::update()
 {
-    quantizedOrientations(src, magnitude, angle, angle_ori, weak_threshold);
+    if (gs_)
+    {
+        // Pre-assign the pooled buffers; the create() calls inside
+        // quantizedOrientations/hysteresisGradient then no-op and every write
+        // lands in pooled memory. Values are identical to the fresh path.
+        magnitude = gs_->magnitude.get(src.size(), CV_32F);
+        angle = gs_->angle.get(src.size(), CV_8U);
+    }
+    quantizedOrientations(src, magnitude, angle, angle_ori, weak_threshold, gs_);
 }
 
 void ColorGradientPyramid::pyrDown()
@@ -464,7 +494,9 @@ void ColorGradientPyramid::quantize(Mat &dst) const
         angle.copyTo(dst);
     else
     {
-        dst = Mat::zeros(angle.size(), CV_8U);
+        // create + setTo(0) == Mat::zeros, but create no-ops on a pooled dst
+        dst.create(angle.size(), CV_8U);
+        dst.setTo(0);
         angle.copyTo(dst, mask);
     }
 }
@@ -637,8 +669,10 @@ static void orUnaligned8u(const uchar *src, const int src_stride,
 
 static void spread(const Mat &src, Mat &dst, int T)
 {
-    // Allocate and zero-initialize spread (OR'ed) image
-    dst = Mat::zeros(src.size(), CV_8U);
+    // Zero-initialize spread (OR'ed) image. create + setTo(0) == Mat::zeros,
+    // but create no-ops when dst already references the pooled buffer.
+    dst.create(src.size(), CV_8U);
+    dst.setTo(0);
 
     // Fill in spread gradient image (section 2.3)
     for (int r = 0; r < T; ++r)
@@ -656,17 +690,19 @@ static const unsigned char LUT3 = 3;
 CV_DECL_ALIGNED(16)
 static const unsigned char SIMILARITY_LUT[256] = {0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, 4, 4, 4, 4, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 4, 4, 4, 4, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, 4, 4, 4, 4, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 4, 4, 4, 4};
 
-static void computeResponseMaps(const Mat &src, std::vector<Mat> &response_maps)
+static void computeResponseMaps(const Mat &src, std::vector<Mat> &response_maps,
+                                LevelScratch *sc = nullptr)
 {
     CV_Assert((src.rows * src.cols) % 16 == 0);
 
-    // Allocate response maps
+    // Allocate response maps (pooled when scratch given; the LUT pass below
+    // fully overwrites every pixel, so no zeroing is needed)
     response_maps.resize(8);
     for (int i = 0; i < 8; ++i)
-        response_maps[i].create(src.size(), CV_8U);
+        response_maps[i] = scratchMat(sc ? &sc->resp[i] : nullptr, src.size(), CV_8U);
 
-    Mat lsb4(src.size(), CV_8U);
-    Mat msb4(src.size(), CV_8U);
+    Mat lsb4 = scratchMat(sc ? &sc->lsb4 : nullptr, src.size(), CV_8U);
+    Mat msb4 = scratchMat(sc ? &sc->msb4 : nullptr, src.size(), CV_8U);
 
     parallel_for_items(src.rows, [&](int a, int b)
     {
@@ -1110,12 +1146,19 @@ void Detector::setPyramidDepth(int depth)
 }
 
 // Build the 8 linear memories from a quantized orientation map.
-static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<Mat> &lm)
+// With sc, every buffer comes from the per-level scratch pool: the lm[j]
+// headers are pre-sized on the caller thread (so the chunk threads below
+// only write disjoint pixel data into already-allocated memory).
+static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<Mat> &lm,
+                                      LevelScratch *sc = nullptr)
 {
-    Mat spread_quantized;
+    Mat spread_quantized = scratchMat(sc ? &sc->spread : nullptr, quantized.size(), CV_8U);
     std::vector<Mat> response_maps;
     spread(quantized, spread_quantized, T);
-    computeResponseMaps(spread_quantized, response_maps);
+    computeResponseMaps(spread_quantized, response_maps, sc);
+    const int mem_cells = (quantized.cols / T) * (quantized.rows / T);
+    for (int j = 0; j < 8; ++j)
+        lm[j] = scratchMat(sc ? &sc->lm[j] : nullptr, Size(mem_cells, T * T), CV_8U);
     parallel_for_items(8, [&](int lo, int hi){
         for (int j = lo; j < hi; ++j)
             linearize(response_maps[j], lm[j], T);
@@ -1161,14 +1204,18 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         Mat lvl_src = source, lvl_mask = mask;
         for (int l = 1; l < pyramid_levels; ++l)
         {
+            LevelScratch &sc = g_level_scratch[l];
             Size sz(lvl_src.cols / 2, lvl_src.rows / 2);
-            cv::pyrDown(lvl_src, lvl_src, sz);
+            // pyrDown fully overwrites its output: pooled.
+            Mat &down = sc.pyr.get(sz, CV_8U);
+            cv::pyrDown(lvl_src, down, sz);
+            lvl_src = down;
             if (!mask.empty())
                 cv::resize(lvl_mask, lvl_mask, sz, 0.0, 0.0, INTER_NEAREST);
-            Ptr<ColorGradientPyramid> q = modality->process(lvl_src, lvl_mask);
-            Mat quantized;
+            Ptr<ColorGradientPyramid> q = modality->process(lvl_src, lvl_mask, &sc.grad);
+            Mat &quantized = sc.quantized.get(sz, CV_8U);
             q->quantize(quantized);
-            quantizedToLinearMemories(quantized, T_at_level[l], lm_pyramid[l][0]);
+            quantizedToLinearMemories(quantized, T_at_level[l], lm_pyramid[l][0], &sc);
             sizes[l] = quantized.size();
         }
     }
@@ -1258,8 +1305,9 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             Mat patch_mask;
             if (!mask.empty())
                 patch_mask = mask(Rect(tl0, psize0));
-            Ptr<ColorGradientPyramid> q0 = modality->process(patch, patch_mask);
-            Mat quantized;
+            LevelScratch &sc0 = g_level_scratch[0];
+            Ptr<ColorGradientPyramid> q0 = modality->process(patch, patch_mask, &sc0.grad);
+            Mat &quantized = sc0.quantized.get(psize0, CV_8U);
             q0->quantize(quantized);
             // hysteresisGradient() zeroes the outer ring of the full image; reproduce
             // that wherever the real image border falls inside this patch.
@@ -1267,14 +1315,15 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             if (tl0.y == 0) quantized.row(0) = 0;
             if (tl0.x + psize0.width == source.cols) quantized.col(psize0.width - 1) = 0;
             if (tl0.y + psize0.height == source.rows) quantized.row(psize0.height - 1) = 0;
-            quantizedToLinearMemories(quantized, T0, lm0[0]);
+            quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
         }
         else
         {
-            Ptr<ColorGradientPyramid> q0 = modality->process(source, mask);
-            Mat quantized;
+            LevelScratch &sc0 = g_level_scratch[0];
+            Ptr<ColorGradientPyramid> q0 = modality->process(source, mask, &sc0.grad);
+            Mat &quantized = sc0.quantized.get(source.size(), CV_8U);
             q0->quantize(quantized);
-            quantizedToLinearMemories(quantized, T0, lm0[0]);
+            quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
         }
     }
 

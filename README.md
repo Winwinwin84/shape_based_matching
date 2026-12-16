@@ -39,6 +39,10 @@ LabVIEW's Call Library Function Node. Highlights:
   (½-res) pyramid level only, so genuine objects whose context differs from
   the training crop are no longer dropped before level-0 refinement; the full
   `min_score` still applies at level 0. Default 1.0 = bit-identical.
+- `shm_set_config(handle, 0)` auto-selects the search pyramid depth from the
+  first template's size (any side < 96 px → depth 3, else 2); the model file
+  always stores the resolved concrete depth. The match path reuses per-thread
+  scratch buffers (no per-frame multi-MB heap churn); results are unchanged.
 - `shm_test.cpp` (acceptance) and `shm_stress.cpp` (determinism, threads,
   sub-pixel accuracy, edge cases, fuzz, memory) are built as console harnesses.
 - LabVIEW wiring: see [labview/README.md](labview/README.md).

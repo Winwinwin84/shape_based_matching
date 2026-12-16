@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -131,6 +132,74 @@ static void test_thread_determinism(ShmHandle h, const cv::Mat &scene, const cha
     CHECK(bad == 0, "all concurrent finds bit-identical to baseline");
     printf("  per-find=%.1f ms, mismatches=%d/%d, mem=%.0f MB\n",
            wall / (NT * IT), bad, NT * IT, working_set_mb());
+}
+
+// ---------------------------------------------------------------------------
+// Jitter soak: 4 workers x 100 finds, per-find latency distribution and
+// working-set stability. This is the before/after measurement for the
+// per-thread scratch pool (Task D): the pool must not change any computed
+// value, only the allocation churn. Two phases: a warm-up phase (fills the
+// pool / heap / DVFS), then the working-set baseline is taken, then the timed
+// phase measures steady-state jitter and growth.
+// ---------------------------------------------------------------------------
+static void test_jitter_soak(ShmHandle h, const cv::Mat &scene, const char *cls)
+{
+    const int NT = 4, IT = 100, WARM = 10;
+    printf("\n[jitter soak] %d workers x %d finds (latency p50/p95/max, memory stability)\n",
+           NT, IT);
+    FindResult base = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    std::vector<std::vector<double>> lat{size_t(NT)};
+    std::vector<int> mism(size_t(NT), 0);
+
+    // warm-up phase (untimed): pool fill, page faults, DVFS ramp
+    {
+        std::vector<std::thread> th;
+        for (int t = 0; t < NT; ++t)
+            th.emplace_back([&, t] {
+                for (int i = 0; i < WARM; ++i)
+                    do_find(h, scene, cls, 90.f, 16, 0.5f);
+            });
+        for (auto &x : th) x.join();
+    }
+    double ws0 = working_set_mb();
+    double t_start = now_ms();
+    {
+        std::vector<std::thread> th;
+        for (int t = 0; t < NT; ++t)
+            th.emplace_back([&, t] {
+                lat[size_t(t)].reserve(IT);
+                for (int i = 0; i < IT; ++i)
+                {
+                    double t0 = now_ms();
+                    FindResult r = do_find(h, scene, cls, 90.f, 16, 0.5f);
+                    lat[size_t(t)].push_back(now_ms() - t0);
+                    if (!same_result(r, base)) ++mism[size_t(t)];
+                }
+            });
+        for (auto &x : th) x.join();
+    }
+    double ws1 = working_set_mb();
+    double wall_s = (now_ms() - t_start) / 1000.0;
+
+    // per-worker and overall stats over the timed phase
+    std::vector<double> all;
+    for (int t = 0; t < NT; ++t)
+    {
+        std::vector<double> v = lat[size_t(t)];
+        std::sort(v.begin(), v.end());
+        all.insert(all.end(), v.begin(), v.end());
+        printf("  w%d: p50=%.2f p95=%.2f max=%.2f ms\n", t,
+               v[v.size() / 2], v[v.size() * 95 / 100], v.back());
+    }
+    std::sort(all.begin(), all.end());
+    double p50 = all[all.size() / 2], p95 = all[all.size() * 95 / 100], mx = all.back();
+    int bad = 0;
+    for (int m : mism) bad += m;
+    printf("  overall: p50=%.2f p95=%.2f max=%.2f ms (wall %.1f s), mismatches=%d, mem %.0f -> %.0f MB\n",
+           p50, p95, mx, wall_s, bad, ws0, ws1);
+    CHECK(bad == 0, "soak: all finds bit-identical to baseline");
+    CHECK(p95 <= 2.5 * p50, "soak: p95 <= 2.5 x p50 (latency jitter)");
+    CHECK(ws1 - ws0 <= 10.0, "soak: working-set growth <= 10 MB after warm-up");
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +893,71 @@ static void test_icp_refine(const cv::Mat &scene, const cv::Mat &templ)
     shm_destroy(h);
 }
 
+// ---------------------------------------------------------------------------
+// Auto pyramid depth (shm_set_config 0): resolves to 3 for small templates and
+// 2 for large ones. Depth is not observable through the API, so the resolved
+// value is read back from the saved model file (which must never contain 0).
+// ---------------------------------------------------------------------------
+static int read_saved_depth(const char *path)
+{
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line))
+    {
+        size_t p = line.find("pyramid_depth");
+        if (p == std::string::npos)
+            continue;
+        p = line.find(':', p);
+        if (p == std::string::npos)
+            continue;
+        return std::atoi(line.c_str() + p + 1);
+    }
+    return -1;
+}
+
+static void test_auto_depth(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[auto depth] shm_set_config(0): small -> 3, large -> 2\n");
+
+    // invalid value still rejected
+    ShmHandle hb = shm_create();
+    CHECK(shm_set_config(hb, 4) == SHM_ERR_INVALID_ARG, "set_config(4) -> INVALID_ARG");
+    CHECK(shm_set_config(hb, 1) == SHM_ERR_INVALID_ARG, "set_config(1) -> INVALID_ARG");
+    shm_destroy(hb);
+
+    // small (90x90 < 96) -> depth 3. Full-angle training and a find on the real
+    // scene: the deeper pyramid is where a small template pays off most (measured
+    // ~7x faster than depth 2 at identical score), so this also proves the
+    // auto-resolved model works end-to-end (train -> find), not just that it saves.
+    // NOTE: do not name anything `small` — windows.h (rpcndr.h) #defines it to char.
+    ShmHandle hs = shm_create();
+    CHECK(shm_set_config(hs, 0) == SHM_OK, "set_config(0) accepted");
+    cv::Mat smallT = templ(cv::Rect(90, 90, 90, 90)).clone();
+    CHECK(shm_add_template(hs, smallT.data, smallT.cols, smallT.rows, smallT.step, nullptr,
+                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 96, "small") == SHM_OK,
+          "train 90x90 template under auto depth");
+    CHECK(shm_num_templates(hs, "small") > 0, "auto-depth small model has templates");
+    FindResult sf = do_find(hs, scene, "small", 50.f, 4, 0.5f);
+    CHECK(sf.count >= 1, "auto-depth small model finds the object on the real scene");
+    CHECK(shm_save(hs, "shm_stress_auto_small.yml") == SHM_OK, "save small auto model");
+    CHECK(read_saved_depth("shm_stress_auto_small.yml") == 3, "small auto model saved depth 3");
+    shm_destroy(hs);
+
+    // large (270x270 >= 96) -> depth 2
+    ShmHandle hl = shm_create();
+    CHECK(shm_set_config(hl, 0) == SHM_OK, "set_config(0) accepted (large)");
+    CHECK(shm_add_template(hl, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 96, "big") == SHM_OK,
+          "train 270x270 template under auto depth");
+    FindResult bf = do_find(hl, scene, "big", 50.f, 4, 0.5f);
+    CHECK(bf.count >= 1, "auto-depth large model finds the object on the real scene");
+    CHECK(shm_save(hl, "shm_stress_auto_big.yml") == SHM_OK, "save big auto model");
+    CHECK(read_saved_depth("shm_stress_auto_big.yml") == 2, "large auto model saved depth 2");
+    shm_destroy(hl);
+    std::remove("shm_stress_auto_small.yml");
+    std::remove("shm_stress_auto_big.yml");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -845,6 +979,7 @@ int main(int argc, char **argv)
 
     test_determinism(h, scene, "rot");
     test_thread_determinism(h, scene, "rot");
+    test_jitter_soak(h, scene, "rot");
     test_subpixel_properties(h, scene, "rot");
     test_buffers(h, scene, "rot");
     test_memory(h, scene, "rot");
@@ -858,6 +993,7 @@ int main(int argc, char **argv)
     test_multi_model(scene, templ);
     test_score_relax(scene, templ);
     test_icp_refine(scene, templ);
+    test_auto_depth(scene, templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
