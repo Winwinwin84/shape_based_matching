@@ -442,6 +442,167 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_samples,
+                                               const uint8_t *gray_stack, int32_t width, int32_t height, int32_t step,
+                                               const uint8_t *mask_stack,
+                                               float angle_start, float angle_extent, float angle_step,
+                                               float scale_min, float scale_max, float scale_step,
+                                               int32_t num_features, float min_support, const char *class_id)
+{
+    Instance *inst = nullptr;
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_train_from_samples: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        inst = sp.get();
+
+        if (num_samples < 1)
+        {
+            set_error("shm_train_from_samples: num_samples must be >= 1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (width < 4 || height < 4)
+        {
+            set_error("shm_train_from_samples: image too small");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!gray_stack || !class_id || !class_id[0])
+        {
+            set_error("shm_train_from_samples: null image/class");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(min_support > 0.f) || min_support > 1.f)
+        {
+            set_error("shm_train_from_samples: min_support must be in (0,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+
+        if (inst->classes.count(class_id))
+        {
+            set_error(std::string("shm_train_from_samples: class '") + class_id + "' already trained");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        // Auto pyramid depth (mirrors shm_add_template).
+        if (inst->pyramid_depth == 0)
+        {
+            inst->pyramid_depth = (width < 96 || height < 96) ? 3 : 2;
+            inst->det.setPyramidDepth(inst->pyramid_depth);
+        }
+
+        const int N = static_cast<int>(num_samples);
+        const int K = std::max(1, std::min(N, static_cast<int>(std::lround(min_support * N))));
+        const size_t step_eff = step > 0 ? static_cast<size_t>(step) : static_cast<size_t>(width);
+        const size_t img_stride = static_cast<size_t>(height) * step_eff;
+
+        // Pad every sample with the same geometry (same size => same anchor), so the
+        // vote compares features in a common frame and the reported (x,y) matches
+        // shm_add_template's convention.
+        const int pad = static_cast<int>(std::ceil(
+            (std::sqrt(double(width) * width + double(height) * height) - std::min(width, height)) / 2.0)) + 1;
+        const int W = width + 2 * pad;
+        const int H = height + 2 * pad;
+        const cv::Point2f center(W / 2.0f, H / 2.0f);
+
+        std::vector<cv::Mat> padded_imgs(N), padded_masks(N);
+        for (int s = 0; s < N; ++s)
+        {
+            const uint8_t *base = gray_stack + static_cast<size_t>(s) * img_stride;
+            cv::Mat img = wrap(base, width, height, step);
+            cv::Mat pi = cv::Mat::zeros(H, W, CV_8UC1);
+            img.copyTo(pi(cv::Rect(pad, pad, width, height)));
+            padded_imgs[s] = pi;
+
+            cv::Mat pm = cv::Mat::ones(H, W, CV_8UC1) * 255;
+            if (mask_stack)
+            {
+                const uint8_t *mbase = mask_stack + static_cast<size_t>(s) * img_stride;
+                pm.setTo(0);
+                wrap(mbase, width, height, step).copyTo(pm(cv::Rect(pad, pad, width, height)));
+            }
+            padded_masks[s] = pm;
+        }
+
+        const std::vector<float> angles = make_angles(angle_start, angle_extent, angle_step);
+        const std::vector<float> scales = make_scales(scale_min, scale_max, scale_step);
+        ClassData &cd = inst->classes[class_id];
+
+        int trained = 0;
+        for (float scale : scales)
+        {
+            int base_id = -1;
+            float base_angle = 0.f;
+            for (float angle : angles)
+            {
+                int tid;
+                if (base_id < 0)
+                {
+                    // Warp every aligned sample to this (scale, angle) and vote.
+                    std::vector<cv::Mat> ws_samples(N), wm_samples(N);
+                    for (int s = 0; s < N; ++s)
+                    {
+                        ws_samples[s] = warp(padded_imgs[s], center, angle, scale);
+                        wm_samples[s] = warp(padded_masks[s], center, angle, scale) > 0;
+                    }
+                    if (N == 1)
+                        tid = inst->det.addTemplate(ws_samples[0], class_id, wm_samples[0], num_features);
+                    else
+                        tid = inst->det.addTemplateMulti(ws_samples, class_id, wm_samples, num_features, K);
+                    if (tid < 0)
+                        break; // no stable features at this scale, try next scale
+                    base_id = tid;
+                    base_angle = angle;
+                }
+                else
+                {
+                    tid = inst->det.addTemplate_rotate(class_id, base_id, angle - base_angle, center);
+                }
+
+                if (tid >= 0)
+                {
+                    cd.infos.resize(size_t(inst->det.numTemplates(class_id)));
+                    TemplateInfo ti;
+                    ti.angle = angle;
+                    ti.scale = scale;
+                    ti.anchor_x = center.x;
+                    ti.anchor_y = center.y;
+                    cd.infos[size_t(tid)] = ti;
+                    ++trained;
+                }
+            }
+        }
+
+        if (trained == 0)
+        {
+            inst->classes.erase(class_id);
+            set_error("shm_train_from_samples: no features survived the cross-sample vote");
+            return SHM_ERR_TRAIN_FAILED;
+        }
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_train_from_samples: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_train_from_samples: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_train_from_samples: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
 {
     try

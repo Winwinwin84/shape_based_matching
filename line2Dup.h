@@ -178,6 +178,17 @@ public:
     int addTemplate(const cv::Mat sources, const std::string &class_id,
                                     const cv::Mat &object_mask, int num_features = 0);
 
+    /**
+     * \brief Train one template from N aligned samples of the same object by voting
+     * the per-sample feature sets across samples (automatic contour pruning). A
+     * feature survives only if it appears in at least \p min_support of the N
+     * samples, so reflection/shadow/noise-driven features (which land on different
+     * pixels per sample) are dropped. Deterministic. \p sources are pre-aligned to a
+     * common frame; \p masks may be empty (whole object) or one mask per source.
+     */
+    int addTemplateMulti(const std::vector<cv::Mat> &sources, const std::string &class_id,
+                         const std::vector<cv::Mat> &masks, int num_features, int min_support);
+
     int addTemplate_rotate(const std::string &class_id, int zero_id, float theta, cv::Point2f center);
 
     const cv::Ptr<ColorGradient> &getModalities() const { return modality; }

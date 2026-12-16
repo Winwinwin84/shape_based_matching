@@ -124,6 +124,39 @@ shm_add_template(
 For IMAQ images: `IMAQ GetImagePixelPtr` (U8) + `IMAQ GetImageSize` (cols/rows)
 — zero copy into the DLL.
 
+## shm_train_from_samples (multi-sample training — optional, replaces shm_add_template for a class)
+
+Trains one class from several **pre-aligned** crops of the same object and keeps only
+the edge features that recur across them (automatic contour pruning): reflections,
+shadows and noise that hit the object in only some samples are dropped.
+
+```
+shm_train_from_samples(
+  handle            Pointer
+  num_samples       I32      >= 1 (1 == shm_add_template on that image)
+  gray_stack        Pointer  <- num_samples U8 images of width*height laid out back
+                                to back; image s starts at gray_stack + s*height*step
+  width  height     I32      cols, rows (same for every sample)
+  step              I32      0 = packed
+  mask_stack        Pointer  NULL if unused, else same stacked layout as gray_stack
+  angle_start       Single   e.g. 0
+  angle_extent      Single   e.g. 360 (0 = no rotation invariance)
+  angle_step        Single   e.g. 1  (<=0 -> 15)
+  scale_min         Single   0 = single scale 1.0
+  scale_max         Single   0
+  scale_step        Single   0
+  num_features      I32      0 = default; 128 recommended
+  min_support       Single   (0,1]; a feature is kept if it appears in at least
+                             round(min_support*num_samples) samples. 1.0 = every
+                             sample (strictest). Pruning bites for num_samples >= 3.
+  class_id          C string "part_a"
+) -> I32 error (0 = OK)
+```
+
+Samples must be the same size with the object at the same position/orientation/scale
+in each (this function does not register them). In LabVIEW, stack the per-sample U8
+arrays into one 1D byte array (or a 3D U8 array flattened) and pass its pointer.
+
 ## shm_find (run in every worker — thread-safe, any number of workers)
 
 ```

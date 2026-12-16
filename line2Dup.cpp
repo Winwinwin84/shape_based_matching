@@ -1637,6 +1637,170 @@ int Detector::addTemplate(const Mat source, const std::string &class_id,
     return template_id;
 }
 
+// Multi-sample training with cross-sample feature voting (Task E: automatic contour
+// pruning). `sources`/`masks` are N aligned crops of the same object in a common frame
+// (same size, object at the same pose). A feature is kept only if it appears (within a
+// small spatial cell) in at least `min_support` of the N samples: features driven by
+// reflections, shadows or noise land on different pixels in different samples and are
+// dropped, while stable object-boundary features survive. Fully deterministic — fixed
+// sort order, integer counts, no RNG — so training the same samples twice yields
+// byte-identical templates.
+int Detector::addTemplateMulti(const std::vector<cv::Mat> &sources,
+                               const std::string &class_id,
+                               const std::vector<cv::Mat> &masks,
+                               int num_features, int min_support)
+{
+    const int N = static_cast<int>(sources.size());
+    CV_Assert(N > 0);
+    CV_Assert(masks.empty() || static_cast<int>(masks.size()) == N);
+    const int K = std::max(1, std::min(N, min_support));
+
+    std::vector<TemplatePyramid> &template_pyramids = class_templates[class_id];
+    int template_id = static_cast<int>(template_pyramids.size());
+
+    TemplatePyramid tp;
+    tp.resize(pyramid_levels);
+
+    for (int l = 0; l < pyramid_levels; ++l)
+    {
+        // 1. Extract the scattered feature set each sample contributes at this level.
+        struct VF { int x, y, sample, label; float theta; };
+        std::vector<VF> all;
+        for (int s = 0; s < N; ++s)
+        {
+            cv::Mat m = masks.empty() ? cv::Mat() : masks[s];
+            Ptr<ColorGradientPyramid> qp = modality->process(sources[s], m);
+            for (int k = 0; k < l; ++k)
+                qp->pyrDown();
+            Template tmp;
+            if (!qp->extractTemplate(tmp))
+                continue; // this sample has no usable gradient here; contributes no votes
+            for (const Feature &f : tmp.features)
+                all.push_back(VF{ f.x, f.y, s, f.label, f.theta });
+        }
+
+        // 2. Fixed order so clustering and tie-breaks are deterministic.
+        std::sort(all.begin(), all.end(), [](const VF &a, const VF &b) {
+            if (a.y != b.y) return a.y < b.y;
+            if (a.x != b.x) return a.x < b.x;
+            return a.sample < b.sample;
+        });
+
+        // 3. Leader clustering within a d-pixel cell (Chebyshev). d grows with the
+        //    pyramid level so coarser levels tolerate coarser positional disagreement.
+        const int d = (1 << l);
+        struct Cluster {
+            int seed_x, seed_y, n;
+            long sx, sy;
+            std::vector<int> samples, labels;
+            std::vector<float> thetas;
+        };
+        std::vector<Cluster> clusters;
+        for (const VF &f : all)
+        {
+            bool joined = false;
+            for (Cluster &c : clusters)
+            {
+                if (std::abs(f.x - c.seed_x) <= d && std::abs(f.y - c.seed_y) <= d)
+                {
+                    c.n++; c.sx += f.x; c.sy += f.y;
+                    c.samples.push_back(f.sample);
+                    c.labels.push_back(f.label);
+                    c.thetas.push_back(f.theta);
+                    joined = true;
+                    break;
+                }
+            }
+            if (!joined)
+            {
+                Cluster c;
+                c.seed_x = f.x; c.seed_y = f.y; c.n = 1; c.sx = f.x; c.sy = f.y;
+                c.samples.push_back(f.sample);
+                c.labels.push_back(f.label);
+                c.thetas.push_back(f.theta);
+                clusters.push_back(c);
+            }
+        }
+
+        // 4. Keep clusters supported by >= K distinct samples; build the representative.
+        struct Kept { int x, y, label, support; float theta; };
+        std::vector<Kept> kept;
+        for (const Cluster &c : clusters)
+        {
+            std::vector<int> sm = c.samples;
+            std::sort(sm.begin(), sm.end());
+            sm.erase(std::unique(sm.begin(), sm.end()), sm.end());
+            const int support = static_cast<int>(sm.size());
+            if (support < K)
+                continue;
+
+            int hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int lab : c.labels)
+                hist[lab & 7]++;
+            int best_lab = 0;
+            for (int b = 1; b < 8; ++b)
+                if (hist[b] > hist[best_lab]) best_lab = b;
+
+            // Circular mean orientation over the members carrying the majority label.
+            double cs = 0.0, sn = 0.0;
+            int cnt = 0;
+            for (size_t i = 0; i < c.labels.size(); ++i)
+            {
+                if ((c.labels[i] & 7) == best_lab)
+                {
+                    const double rad = c.thetas[i] * CV_PI / 180.0;
+                    cs += std::cos(rad);
+                    sn += std::sin(rad);
+                    ++cnt;
+                }
+            }
+            float theta = 0.f;
+            if (cnt > 0)
+            {
+                theta = static_cast<float>(std::atan2(sn, cs) * 180.0 / CV_PI);
+                if (theta < 0.f) theta += 360.f;
+            }
+
+            Kept kf;
+            kf.x = static_cast<int>(c.sx / c.n + 0.5);
+            kf.y = static_cast<int>(c.sy / c.n + 0.5);
+            kf.label = best_lab;
+            kf.support = support;
+            kf.theta = theta;
+            kept.push_back(kf);
+        }
+
+        // 5. Prefer high-support features; cap at num_features.
+        std::sort(kept.begin(), kept.end(), [](const Kept &a, const Kept &b) {
+            if (a.support != b.support) return a.support > b.support;
+            if (a.y != b.y) return a.y < b.y;
+            return a.x < b.x;
+        });
+        Template &templ = tp[l];
+        const int take = num_features > 0
+                             ? std::min<int>(num_features, static_cast<int>(kept.size()))
+                             : static_cast<int>(kept.size());
+        for (int i = 0; i < take; ++i)
+        {
+            Feature f;
+            f.x = kept[i].x;
+            f.y = kept[i].y;
+            f.label = kept[i].label;
+            f.theta = kept[i].theta;
+            templ.features.push_back(f);
+        }
+        templ.width = templ.height = -1; // match extractTemplate's convention
+        templ.pyramid_level = l;
+    }
+
+    if (tp[0].features.empty())
+        return -1; // nothing stable at full resolution
+
+    cropTemplates(tp);
+    template_pyramids.push_back(tp);
+    return template_id;
+}
+
 static cv::Point2f rotate2d(const cv::Point2f inPoint, const double angRad)
 {
     cv::Point2f outPoint;

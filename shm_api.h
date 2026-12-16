@@ -89,6 +89,38 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
                                          int32_t num_features, const char* class_id);
 
 /*
+ * Train one model from several aligned samples of the same object, keeping only
+ * the edge features that recur across the samples (automatic contour pruning).
+ * Reflections, shadows and noise that hit the object in only some samples drive
+ * features at different pixels per sample and are dropped; stable object-boundary
+ * features survive.
+ *
+ * num_samples  : >= 1. With 1 this is equivalent to shm_add_template on that image.
+ * gray_stack   : num_samples grayscale images of width x height laid out back to
+ *                back; image s starts at gray_stack + s * height * step_eff, where
+ *                step_eff = (step > 0 ? step : width).
+ * mask_stack   : NULL (whole object) or the same stacked layout as gray_stack;
+ *                non-zero pixels mark the object region (as in shm_add_template).
+ * min_support  : fraction in (0,1]. A feature is kept only if it appears in at least
+ *                K = clamp(round(min_support * num_samples), 1, num_samples) samples.
+ *                1.0 = must appear in every sample (strictest pruning). Pruning only
+ *                bites for num_samples >= 3 (with N=2 and min_support<1, K rounds to
+ *                1 and nothing is dropped).
+ * angle/scale/num_features/class_id: identical meaning to shm_add_template.
+ *
+ * SAMPLES MUST BE PRE-ALIGNED: same size, object at the same position, orientation
+ * and scale in every sample. This function does not register/align samples.
+ *
+ * Returns SHM_OK, or SHM_ERR_TRAIN_FAILED if no feature survived the vote.
+ */
+SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_samples,
+                                               const uint8_t* gray_stack, int32_t width, int32_t height, int32_t step,
+                                               const uint8_t* mask_stack /* nullable */,
+                                               float angle_start, float angle_extent, float angle_step,
+                                               float scale_min, float scale_max, float scale_step,
+                                               int32_t num_features, float min_support, const char* class_id);
+
+/*
  * Serialize all trained models to a single YAML file, and load them back.
  * Loading replaces everything currently in the instance.
  */

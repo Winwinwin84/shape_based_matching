@@ -43,6 +43,11 @@ LabVIEW's Call Library Function Node. Highlights:
   first template's size (any side < 96 px → depth 3, else 2); the model file
   always stores the resolved concrete depth. The match path reuses per-thread
   scratch buffers (no per-frame multi-MB heap churn); results are unchanged.
+- `shm_train_from_samples(handle, N, ...)` trains one class from N pre-aligned
+  samples and keeps only the edge features that recur across them (automatic
+  contour pruning): reflections/shadows/noise present in only some samples are
+  dropped. `min_support` sets the required sample count; `N == 1` is identical to
+  `shm_add_template`. Produces standard templates (no file-format change).
 - `shm_test.cpp` (acceptance) and `shm_stress.cpp` (determinism, threads,
   sub-pixel accuracy, edge cases, fuzz, memory) are built as console harnesses.
 - LabVIEW wiring: see [labview/README.md](labview/README.md).

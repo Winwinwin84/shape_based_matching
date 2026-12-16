@@ -958,6 +958,106 @@ static void test_auto_depth(const cv::Mat &scene, const cv::Mat &templ)
     std::remove("shm_stress_auto_big.yml");
 }
 
+// ---------------------------------------------------------------------------
+// Multi-sample training + auto contour pruning (Task E). Synthetic A/B: build N
+// aligned samples of the object, each with a bright reflection blob at a
+// DIFFERENT seeded location. A single-sample model bakes its variant's blob into
+// the template; the cross-sample vote (min_support=1.0 => a feature must appear
+// in every sample) drops the per-sample blob features and keeps only stable
+// object-boundary features. Production A/B is deferred to the user's images
+// (Task C); this proves the mechanism deterministically on synthetic variation.
+// ---------------------------------------------------------------------------
+static cv::Mat place_object(const cv::Mat &obj, int cx, int cy, int S, uchar bg = 128)
+{
+    cv::Mat scene(S, S, CV_8UC1, cv::Scalar(bg));
+    obj.copyTo(scene(cv::Rect(cx - obj.cols / 2, cy - obj.rows / 2, obj.cols, obj.rows)));
+    return scene;
+}
+
+static void add_blob(cv::Mat &img, int bx, int by, int sz = 44)
+{
+    cv::rectangle(img, cv::Point(bx, by), cv::Point(bx + sz, by + sz), cv::Scalar(255), cv::FILLED);
+}
+
+static void test_multi_sample(const cv::Mat &templ)
+{
+    printf("\n[multi-sample] cross-sample vote prunes per-sample reflection features\n");
+    const int S = 640, CX = 320, CY = 320, N = 5;
+
+    // clean object + (N-1) variants, each with a blob at a distinct seeded spot
+    std::mt19937 rng(20260516);
+    std::uniform_int_distribution<int> pos(48, 190);
+    std::vector<cv::Mat> samples;
+    samples.push_back(templ.clone());
+    for (int k = 1; k < N; ++k)
+    {
+        cv::Mat v = templ.clone();
+        add_blob(v, pos(rng), pos(rng));
+        samples.push_back(v);
+    }
+    std::vector<uint8_t> stack(size_t(N) * templ.rows * templ.cols);
+    for (int s = 0; s < N; ++s)
+        std::memcpy(stack.data() + size_t(s) * templ.rows * templ.cols,
+                    samples[s].data, size_t(templ.rows) * templ.cols);
+
+    ShmHandle hm = shm_create();
+    int rc = shm_train_from_samples(hm, N, stack.data(), templ.cols, templ.rows, templ.cols,
+                                    nullptr, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, 1.0f, "multi");
+    CHECK(rc == SHM_OK && shm_num_templates(hm, "multi") > 0, "multi-sample model trains");
+
+    // single-sample model trained on variant 1 (carries blob-1 features)
+    ShmHandle hs = shm_create();
+    shm_add_template(hs, samples[1].data, samples[1].cols, samples[1].rows, samples[1].step,
+                     nullptr, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, "single");
+
+    cv::Mat clean_scene = place_object(templ, CX, CY, S);
+    FindResult sm = do_find(hm, clean_scene, "multi", 0.f, 4, 0.5f);
+    FindResult ss = do_find(hs, clean_scene, "single", 0.f, 4, 0.5f);
+    CHECK(sm.count >= 1 && ss.count >= 1, "both models find the clean object");
+    printf("  clean object: score single=%.1f multi=%.1f\n",
+           ss.count ? ss.score[0] : 0.0, sm.count ? sm.score[0] : 0.0);
+    CHECK(sm.count >= 1 && ss.count >= 1 && sm.score[0] > ss.score[0],
+          "multi-sample scores higher on clean object (blob features pruned)");
+
+    // distractor: object + a fresh blob no sample saw
+    cv::Mat dist_scene = place_object(templ, CX, CY, S);
+    add_blob(dist_scene, CX + 20, CY + 18);
+    FindResult dm = do_find(hm, dist_scene, "multi", 0.f, 4, 0.5f);
+    printf("  distractor blob: multi score=%.1f at (%.0f,%.0f)\n",
+           dm.count ? dm.score[0] : 0.0, dm.count ? dm.x[0] : 0.0, dm.count ? dm.y[0] : 0.0);
+    CHECK(dm.count >= 1 && dm.score[0] >= 80.0, "multi-sample still scores >=80 with a new blob");
+    CHECK(dm.count >= 1 && std::abs(dm.x[0] - CX) <= 6 && std::abs(dm.y[0] - CY) <= 6,
+          "multi-sample localizes the real object despite the distractor");
+
+    // determinism: train twice, identical finds
+    ShmHandle hm2 = shm_create();
+    shm_train_from_samples(hm2, N, stack.data(), templ.cols, templ.rows, templ.cols,
+                           nullptr, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, 1.0f, "multi");
+    FindResult dm2 = do_find(hm2, clean_scene, "multi", 0.f, 4, 0.5f);
+    CHECK(same_result(sm, dm2), "multi-sample training is deterministic");
+
+    // N==1 equivalence to shm_add_template
+    ShmHandle h1 = shm_create(), h1s = shm_create();
+    shm_train_from_samples(h1, 1, templ.data, templ.cols, templ.rows, templ.cols,
+                           nullptr, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, 1.0f, "n1");
+    shm_add_template(h1s, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, "n1s");
+    FindResult f1 = do_find(h1, clean_scene, "n1", 0.f, 4, 0.5f);
+    FindResult f1s = do_find(h1s, clean_scene, "n1s", 0.f, 4, 0.5f);
+    CHECK(same_result(f1, f1s), "num_samples==1 equals shm_add_template");
+
+    // load-compat: a pruned model round-trips through the standard file format
+    CHECK(shm_save(hm, "shm_stress_multi.yml") == SHM_OK, "save multi-sample model");
+    ShmHandle hl = shm_create();
+    CHECK(shm_load(hl, "shm_stress_multi.yml") == SHM_OK, "load multi-sample model");
+    FindResult dl = do_find(hl, clean_scene, "multi", 0.f, 4, 0.5f);
+    CHECK(same_result(sm, dl), "multi-sample model round-trips save/load bit-identically");
+    std::remove("shm_stress_multi.yml");
+
+    shm_destroy(hm); shm_destroy(hs); shm_destroy(hm2);
+    shm_destroy(h1); shm_destroy(h1s); shm_destroy(hl);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -994,6 +1094,7 @@ int main(int argc, char **argv)
     test_score_relax(scene, templ);
     test_icp_refine(scene, templ);
     test_auto_depth(scene, templ);
+    test_multi_sample(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
