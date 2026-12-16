@@ -145,11 +145,11 @@ one-shot error cluster. Codes: -1 bad handle, -2 bad args, -3 training failed
 The decode / grading / OCR / OCV functions are additive to `shm.dll`; existing
 matching functions and their behaviour are unchanged. Function prefixes:
 
-| Prefix | Module | Calls (as implemented) |
+| Prefix | Module | Calls |
 |---|---|---|
-| `shm_runtime_*` | CORE shared | runtime probe, device selection |
-| `shm_code_*` | Track A | `shm_code_decode`, `shm_code_grade`, `shm_code_verify` |
-| `shm_ocr_*` | Track B | `shm_ocr_read`, `shm_ocr_verify` |
+| `shm_runtime_*` | CORE shared | runtime probe, device selection, model packages |
+| `shm_code_*` | Track A | `shm_code_decode` ✅ and `shm_code_verify` ✅ (documented below); `shm_code_grade` planned (A9+) |
+| `shm_ocr_*` | Track B | `shm_ocr_read`, `shm_ocr_verify` — planned, not in this build |
 
 All follow the same CLFN conventions as above: `__stdcall`, reentrant, U8 gray
 image pointer + `width/height/step` (step 0 = packed), caller-allocated output
@@ -165,7 +165,8 @@ arrays, negative return = error, `shm_last_error()` text.
 | -10 `SHM_ERR_BUFFER_TOO_SMALL` | caller output buffer too small |
 
 A decode/read that finds nothing is **not** an error: returns `0` with
-`out_count = 0`. Returned results are sorted by confidence descending.
+`out_count = 0`. Results come back in decoder order (the order the underlying
+decoder found them) — there is no confidence value and no confidence sorting.
 
 ## String output buffers (`SHM_TEXT_STRIDE` = 512 bytes)
 
@@ -196,6 +197,140 @@ In LabVIEW: either mirror this as a flattened cluster (five numeric fields +
 two 512-byte U8 arrays, no padding) or allocate a 1044-byte buffer and read
 fields by offset. `state` is the primary production result — keep FAIL
 (wrong marking) and REJECT (could not read) distinct in station logic.
+
+## Track A — 2D code decode (`shm_code_decode`, A3/A4)
+
+```
+shm_code_decode(
+  handle                        Pointer
+  gray                          Pointer  <- U8 2D array or IMAQ pixel ptr
+  width  height                 I32
+  step                          I32      <- 0 = packed
+  flags                         I32      <- 0 = defaults (see flag table)
+  roi_x  roi_y  roi_w  roi_h    I32      <- all 0 = whole image
+  max_results                   I32      <- 1..255
+  text_buf                      Pointer  <- U8 array, max_results * 512 bytes
+  quad_xs                       Pointer  <- DBL array, max_results * 4
+  quad_ys                       Pointer  <- DBL array, max_results * 4
+  info                          Pointer  <- U8 array, max_results * 128 bytes
+  out_count                     I32*     <- pointer to an I32
+) -> I32 error (0 = OK)
+```
+
+`max_results` is **both** the capacity of every output array and the maximum
+number of symbols the decoder returns: size all four buffers from the same
+number. `out_count` receives the actual count (may be less, and 0 when the image
+holds no readable code — that is `0` OK, not an error).
+
+Wiring notes:
+
+- Allocate the outputs as **pre-sized arrays** and pass their data pointers
+  ("Array Data Pointer" after `Initialize Array`). Text slots are 512 bytes
+  each (see *String output buffers* above); if any payload needs more, the call
+  returns `-10` with `out_count = 0` and writes nothing at all.
+- `info` slot `i` starts at `info + i*128`; read it with the `ShmCodeInfo`
+  offsets below (`Str[N]` = NUL-terminated, remainder zero-filled).
+- Quads: `quad_xs[i*4 + k]` / `quad_ys[i*4 + k]`, `k = 0..3`, in order
+  **TL, TR, BR, BL**, in source-image pixel coordinates (0-based). With an ROI
+  the quads are already translated back to source coordinates, so they can be
+  drawn straight over the full image.
+- ROI: when used, `roi_width`/`roi_height` must be > 0 and the rectangle must
+  lie fully inside the image, otherwise `-2`. Cropping is real — the decoder
+  only sees the ROI, so codes outside it are never returned.
+- Thread-safe: N LabVIEW workers may call `shm_code_decode` on one shared handle
+  at the same time (verified 8 threads × 50 calls, all results correct).
+- Every payload is ECC/Reed–Solomon validated by the decoder before it is
+  returned; a returned string is never a "best guess".
+- Measured on the dev station (CPU, `shm_code_baseline --synthetic`,
+  `code2d/classical_baseline.txt`): overall p50 **0.307 ms**, mean 0.363 ms over
+  144 frames; clean symbols 0.242 ms p50; the largest QR (v7-H) stays under
+  ~1.6 ms even rotated 45°.
+
+### `shm_code_decode` flag bits (`flags`, I32)
+
+| Bit | Value | Name | Effect (default = bit clear) |
+|---|---|---|---|
+| 0 | 1 | `SHM_CODE_FLAG_NO_ROTATE` | Skip the rotated-symbol search |
+| 1 | 2 | `SHM_CODE_FLAG_NO_INVERT` | Do not look for white-on-black symbols |
+| 2 | 4 | `SHM_CODE_FLAG_NO_DOWNSCALE` | Do not try downscaled copies of large images |
+| 3 | 8 | `SHM_CODE_FLAG_FAST` | Disable "try harder" effort (faster, lower read rate) |
+| 4 | 16 | `SHM_CODE_FLAG_PURE` | Image is exactly one clean symbol, nothing else |
+| 8..14 | 0x7F00 | format mask | Symbologies to look for; `0` = QR + DataMatrix |
+
+Format mask bits (shifted left by 8 when combined into `flags`): QR `1<<0`,
+DataMatrix `1<<1`, Micro QR `1<<2`, rMQR `1<<3`, Aztec `1<<4`, PDF417 `1<<5`,
+MaxiCode `1<<6`. Example — QR only: `flags = 1 << 8` = `256`. Any bit outside
+these positions returns `-2`.
+
+Defaults (`flags = 0`) are the highest-read-rate setting: try-harder, rotate,
+invert and downscale all on, QR + DataMatrix. Set bits only to save time.
+
+### `ShmCodeInfo` layout (128 bytes per result, no padding)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | I32 | `format` | 0 unknown, 1 QR, 2 DataMatrix, 3 Micro QR, 4 rMQR, 5 Aztec, 6 PDF417, 7 MaxiCode |
+| 4 | I32 | `orientation` | degrees, −180..180 |
+| 8 | U32 | `flags` | bit0 inverted, bit1 mirrored, bit2 has-ECI, bit3 reader-init, bit4 structured-append |
+| 12 | I32 | `sequence_index` | structured-append index, −1 if none |
+| 16 | I32 | `sequence_size` | structured-append count, −1 if none |
+| 20 | I32 | `reserved` | 0 |
+| 24 | Str[8] | `ec_level` | QR `"L"`/`"M"`/`"Q"`/`"H"`; DataMatrix `""` |
+| 32 | Str[8] | `version` | symbol version, e.g. QR `"7"`, DM `"3"` |
+| 40 | Str[8] | `symbology_identifier` | e.g. `"]Q1"` (QR), `"]d1"` (DM) |
+| 48 | Str[16] | `content_type` | `"Text"`, `"Binary"`, `"GS1"`, … |
+| 64 | Str[64] | `sequence_id` | structured-append id, `""` if none |
+
+### `shm_code_verify` — decode + content check in one call (A7)
+
+```
+shm_code_verify(
+  handle                        Pointer
+  gray                          Pointer
+  width  height                 I32
+  step                          I32
+  flags                         I32      <- same bits as shm_code_decode
+  roi_x  roi_y  roi_w  roi_h    I32
+  max_results                   I32      <- 1..255
+  expected                      C string <- pattern, < 512 bytes
+  out                           Pointer  <- ShmVerifyResult, 1044 bytes
+) -> I32 error (0 = OK)
+```
+
+Image, `flags`, ROI and `max_results` behave exactly as in `shm_code_decode`
+(one shared parser, so the two entry points cannot drift apart). The decoder
+runs with `max_results` symbols and the pattern is compared against every
+payload found:
+
+| Situation | `state` | `actual` |
+|---|---|---|
+| any payload matches the pattern | `0` PASS | the matching payload |
+| symbols decoded, none match | `1` FAIL | the closest payload (fewest mismatches) |
+| nothing decoded | `2` REJECT | `""` |
+
+Pattern language (byte-oriented, case-sensitive): a literal byte must equal the
+same byte, `?` matches exactly one byte, `*` matches any sequence (including
+empty). Example: `SN-2026-????` requires exactly four more bytes, `LOT-*` only
+checks the prefix. The pattern must be shorter than 512 bytes (`-2` otherwise).
+
+Station wiring:
+
+- `state` is the production verdict. Keep **FAIL** (part present, wrong marking
+  → scrap/record) and **REJECT** (could not read → re-shoot / reposition) as
+  separate branches; collapsing them into one "NG" hides feed and optics
+  problems.
+- `score` is `100·(length − mismatch_count)/length` (100 on PASS, 0 on REJECT);
+  `first_mismatch` is the 0-based position of the first difference, `-1` when
+  there is none — use it to highlight the offending character on the HMI.
+- `out` is zeroed on entry and on every error return, so a stale PASS from the
+  previous frame cannot survive an error.
+- A decoded payload longer than 511 bytes returns `-10`
+  (`SHM_ERR_BUFFER_TOO_SMALL`).
+- Cost: verification adds no measurable time — measured p50 **0.331 ms** for
+  `shm_code_verify` vs **0.351 ms** for `shm_code_decode` on the same 144
+  frames (`shm_code_baseline --verify-bench`, `code2d/verify_benchmark.txt`),
+  with verdicts tracking the decoder exactly (142 PASS / 0 FAIL / 2 REJECT, the
+  2 REJECTs being the frames the classical decoder cannot read).
 
 ## Device selection modes
 
