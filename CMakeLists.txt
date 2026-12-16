@@ -104,15 +104,23 @@ target_link_libraries(shm_test PRIVATE shm)
 add_executable(shm_stress shm_stress.cpp)
 target_link_libraries(shm_stress PRIVATE shm)
 
+# Vision pipeline benchmark / stress harness (CORE C10 skeleton). Runs the
+# shared runtime/device/match stages and emits a baseline log; Track A/B
+# stages plug in here as their APIs land.
+add_executable(shm_vision_stress shm_vision_stress.cpp)
+target_link_libraries(shm_vision_stress PRIVATE shm)
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        add_custom_command(TARGET shm_test POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:shm_test>)
+        foreach(_tgt shm_test shm_vision_stress)
+            add_custom_command(TARGET ${_tgt} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)
+        endforeach()
     else()
         message(WARNING "opencv_world*.dll not found next to OpenCV_DIR; copy it next to shm.dll manually")
     endif()

@@ -533,3 +533,114 @@ corruption) is in `shm_last_error()`.
 
 `Str[N]` = NUL-terminated UTF-8, remaining bytes zero-filled.
 
+## `shm_vision_stress` — end-to-end vision pipeline stress harness (C10)
+
+`shm_vision_stress.exe` is the CORE C10 harness skeleton: it runs the shared
+vision/AI foundation in one process and writes a machine-readable baseline
+report (a copy of the printed report). It is a standalone console utility for
+benchmarking/diagnostics, not an API the LabVIEW application needs to call.
+
+```
+shm_vision_stress [--frames N] [--warmup N] [--workers W]
+                  [--device auto|cpu|gpu[:index]]
+                  [--scene WxH] [--log PATH]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--frames N` | 60 | measured calls per worker in the `match_find` stage (and minimum runtime-probe samples; at least 30 are always taken) |
+| `--warmup N` | 5 | unmeasured `shm_find` calls before timing (must succeed and find the synthetic part) |
+| `--workers W` | 1 | concurrent worker threads sharing one handle; total calls = `frames × workers` |
+| `--device auto\|cpu\|gpu[:idx]` | `auto` | `shm_set_device` mode: `auto`/`cpu` never fail for missing GPU; `gpu` or `gpu:N` explicitly requires GPU (strict) |
+| `--scene WxH` | `1024x768` | synthetic scene size, each side 256..8192 (the 128×128 template is pasted inside) |
+| `--log PATH` | none | write the report lines to PATH in addition to stdout |
+| `--help`, `-h` | — | print usage and exit 0 |
+
+Exit code: `0` all active stages passed, `1` any stage failed (or log file
+could not be written), `2` invalid arguments.
+
+### Synthetic scene (deterministic, no external images)
+
+The shape-matching stage generates its data in memory, so the harness can run
+from any working directory on any station:
+
+- **Template:** 128×128 8-bit synthetic part — gray base with anti-aliased
+  circle/rectangle/line marks and short sharp line texture so the default
+  64-feature selection stays inside the object. Trained with
+  `shm_add_template(..., angle_start=0, extent=0, step=15, scale=1.0,
+  features=64, "stress_part")`.
+- **Scene:** the template border-replicated to `W×H`, with the template
+  pasted verbatim (no resampling) at a 16-px-aligned location
+  (`max(16, W/3) & ~15`, same for Y). The coarse-gate relaxation
+  `shm_set_score_relax(0.5)` is enabled because the synthetic template has
+  fewer coarse-level edges than a real textured part; final `shm_find` still
+  uses the full `min_score = 30.0` (level-0 score of the synthetic match is
+  ~75.4, peak ~1 px from the pasted center). Each call checks `rc == SHM_OK`,
+  `out_count >= 1`, and a match within 8 px of the expected center.
+
+### Stages and report format
+
+Each output line is `key=value` tokens (single quotes around strings that may
+contain spaces):
+
+1. `stage=runtime_probe status=pass|fail samples=... errors=... p50_ms=...
+   p90_ms=... p99_ms=... mean_ms=...` + `runtime_info has_nvidia_gpu=...
+   gpu_count=... gpu_inference_available=... active_device=...
+   active_gpu_index=... active_ep=... driver=... reason='...'` — latency of
+   `shm_runtime_info()` and the first probe result (C4/C8/C9).
+2. `stage=device_select status=pass|fail requested=... rc=... warm_ms=...
+   error='...'` — result/latency of `shm_set_device()`; `auto`/`cpu` pass even
+   when `shm_set_device` returns `SHM_OK` with CPU fallback, explicit
+   `gpu[:idx]` fails the stage unless GPU warm-up succeeds (`rc == 0`).
+3. `stage=match_find status=pass|fail workers=... calls=... errors=...
+   warmup_errors=... wall_ms=... throughput_fps=... p50_ms=... p90_ms=...
+   p99_ms=... mean_ms=... min_ms=... max_ms=... matches=... scene=WxH
+   template=128x128 error='...'` — concurrent `shm_find` stress on one handle;
+   shape matching always runs on CPU regardless of device selection.
+4. `stage=code_decode status=skipped reason="Track A shm_code_decode not
+   available in this build"` and `stage=ocr_read status=skipped reason="Track B
+   shm_ocr_read not available in this build"` — registered placeholders; the
+   report format stays the same when Track A/B add their stages.
+5. `memory working_set_mb=...`, `gpu has_nvidia_gpu=...
+   gpu_inference_available=... free_vram_mb=... active_ep=...`, and
+   `result=PASS|FAIL stages_pass=... stages_fail=...`.
+
+### Baseline log
+
+`vision_stress_baseline.txt` (repository root) is the committed baseline from
+the CPU-only station (RTX 4060 Laptop present, CPU-only bundled
+`onnxruntime.dll`; `--frames 60 --warmup 5 --workers 1 --device auto`):
+
+- `runtime_probe`: pass, 60 samples, p50 ~8.2 ms, p90 ~9.6 ms, p99 ~777 ms
+  (single cold-call outlier included), mean ~39.7 ms, `gpu_inference_available=0`,
+  `active_ep=cpu` with fallback reason
+  `bundled onnxruntime.dll is CPU-only (no CUDA provider; deploy GPU ORT 1.32.0)`.
+- `device_select`: pass, `requested=auto rc=0`, warm ~8.5 ms.
+- `match_find`: pass, 60 calls, 0 errors, 37.98 FPS, p50 ~25.8 ms,
+  p90 ~27.9 ms, p99 ~33.9 ms, mean ~26.3 ms, `matches=2`, working set
+  ~66.5 MB. Repeated runs on the same station vary with machine load
+  (observed 38–45 FPS, p50 ~21.7–25.8 ms); the committed log is the
+  canonical snapshot.
+- On a GPU station (ORT GPU DLLs + `cuda\` pack staged), `--device gpu:0`
+  passes with `runtime_info active_ep=cuda`, `gpu_inference_available=1`,
+  `shm_set_device` warm-up and CPU `match_find` stage pass; on a CPU-only
+  station explicit `--device gpu:0` correctly fails `device_select` with
+  `rc=-9` (`bundled onnxruntime.dll is CPU-only ...`) while `match_find`
+  still passes, yielding `result=FAIL stages_fail=1` (strict contract).
+- Concurrent workers were sanity-checked with `--frames 20 --workers 4`
+  (`calls=80`, 0 errors, 105.80 FPS in an ad hoc run on the same station);
+  see the committed baseline log for the canonical 1-worker numbers.
+
+### C10 GPU backend bake-off decision
+
+A temporary bake-off compared ncnn Vulkan against ONNX Runtime CUDA on the
+same synthetic two-conv model (RTX 4060 Laptop, driver 595.79): ncnn Vulkan
+was slightly faster in steady state (mean 0.79–0.83 ms vs ORT CUDA
+0.86–1.05 ms) and used less VRAM per held process (39 MB vs 108 MB), but
+showed fp16 checksum drift, vendor-dependent Vulkan adapter enumeration
+(AMD iGPU at index 0, NVIDIA at index 1) and a prebuilt-library teardown
+access violation on GPU exit. **Decision: keep ONNX Runtime CUDA as the only
+supported GPU backend; ncnn Vulkan is deferred** (see
+`labview/VULKAN_DECISION.md` for the full measured tables, method, rationale
+and revisit criteria).
+
