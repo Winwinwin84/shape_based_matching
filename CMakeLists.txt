@@ -17,10 +17,31 @@ endif()
 
 find_package(OpenCV 4 REQUIRED)
 
-add_library(shm SHARED line2Dup.cpp shm_api.cpp nms.cpp)
+# Module layout (CODE_OCR_ROADMAP.md):
+#   core      — existing shape matching (untouched behaviour)
+#   ai/       — shared AI runtime layer (CORE, C4-C10)
+#   code2d/   — Track A: QR/DataMatrix decode + AI enhance + grading (A1-A22)
+#   ocr/      — Track B: IC-chip OCR + OCV (B1-B15)
+# Tracks add their sources to their own list; shared files stay append-only.
+set(SHM_CORE_SOURCES
+    line2Dup.cpp
+    shm_api.cpp
+    nms.cpp)
+set(SHM_AI_SOURCES)
+set(SHM_CODE2D_SOURCES)
+set(SHM_OCR_SOURCES)
+
+add_library(shm SHARED
+    ${SHM_CORE_SOURCES}
+    ${SHM_AI_SOURCES}
+    ${SHM_CODE2D_SOURCES}
+    ${SHM_OCR_SOURCES})
 target_include_directories(shm PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/MIPP
+    ${CMAKE_CURRENT_SOURCE_DIR}/ai
+    ${CMAKE_CURRENT_SOURCE_DIR}/code2d
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocr
     ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
 
