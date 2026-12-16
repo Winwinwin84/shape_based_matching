@@ -691,7 +691,7 @@ shm_ocr_verify(handle Pointer, gray Array (U8, 1-D flattened), width I32,
 - Pattern language (one element per expected character): literals from the
   model charset, `?` = any single character, `[A-Z0-9#-]` = character class
   (ranges over the charset), `*` = zero or more characters. Specs are
-  upper-cased; characters outside the model charset return `-3`
+  upper-cased; characters outside the model charset return `-2`
   (SHM_ERR_INVALID_ARG).
 - `flags`: `0` = defaults (constrained CTC beam on, confusable policy off);
   `1` (`SHM_OCV_FLAG_TEXT_ONLY`) skips the constrained beam (text match
@@ -731,5 +731,5 @@ shm_ocr_ocv_load  (handle, path String) -> I32
   returns `-7`. Thresholds `<= 0` select 0.90 / 0.60.
 - Enrollments are process-wide (shared by all handles). `save` / `load`
   persist them to a binary file (`SHMOCV1` format); `load` merges into the
-  current store. `save`/`load` failures return `-6` (SHM_ERR_IO).
+  current store. `save`/`load` failures return `-4` (SHM_ERR_IO).
 
