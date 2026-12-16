@@ -60,7 +60,24 @@ Implemented files:
   writes a machine-readable pass/fail + latency baseline
   (`code2d/synthetic_matrix_baseline.txt`).
 - `code_synth.h/.cpp` — shared deterministic synthetic generator used by the
-  A5 matrix and A6 baseline runner.
+  A5 matrix, A6 baseline runner and the A10 dataset tool.  `kConditions` (the
+  A5/A6 set) is frozen — the committed baselines were recorded from it — and the
+  harder A10 degradations (laser speckle, glare, dot-matrix, low-res pixelation,
+  defocus, motion blur, strong perspective, print bleed, speckle+glare) live in
+  `kA10Conditions`.  `Variant::symbol`/`modules` plus `render_frame()` carry the
+  symbol quad ground truth through the geometric degradations.
+- `code_data.cpp` -> `shm_code_data` (A10): quad annotation + dataset tooling.
+  `--gen` renders the deterministic set (A5 and/or A10 conditions + clutter
+  negatives) to PNGs with `annotations.tsv` (payload, class, condition, TL/TR/
+  BR/BL quad, and whether the classical decoder read the frame) and
+  `dataset.json`; `--export yolo|coco` emits detector training labels;
+  `--overlay` draws quads for visual review; `--validate` checks a manifest
+  (readable files, quad inside bounds, convex, non-zero area, known class, no
+  duplicates); `--template` writes the hand-annotation schema for real camera
+  images; `--selftest` runs 15 geometry/round-trip checks.  Committed
+  `a10_dataset_report.txt` records the measured classical read rate per
+  condition (320 frames, 259 read; the hard conditions are speckle 12%,
+  low_res_x3 38%, speckle_glare 31%, dot_matrix 62%, perspective/glare 88%).
 - `code_baseline.cpp` -> `shm_code_baseline` (A6/A7): runs a labelled user sample
   manifest (`image<TAB>payload<TAB>condition`, see
   `samples_manifest.example.tsv`) or a deterministic synthetic fallback and
