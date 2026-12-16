@@ -325,10 +325,108 @@ SHM_EXPORT int SHM_CALL shm_runtime_info(ShmRuntimeInfo* out_info);
  */
 SHM_EXPORT int SHM_CALL shm_set_device(ShmHandle handle, int32_t mode, int32_t device_index);
 
+/* ---- Versioned model package loader (CORE C7) -------------------------- */
+/*
+ * Shared by Track A (code2d) and Track B (ocr). A model package is a
+ * directory containing "manifest.json" plus the files it lists:
+ *
+ *   <model_dir>/manifest.json
+ *   <model_dir>/<file listed in manifest.json> ...
+ *
+ * Manifest schema 1 (UTF-8 JSON object):
+ *   {
+ *     "schema": 1,                  required integer (current schema = 1)
+ *     "kind": "code2d" | "ocr",     required string (SHM_MODEL_KIND_*)
+ *     "name": "chip-ocr-v1",        required non-empty, <= 63 bytes
+ *     "version": "1.0.0",           required non-empty, <= 31 bytes
+ *     "min_runtime": 1,             optional integer >= 1 (default 1; must be
+ *                                   <= SHM_MODEL_RUNTIME_VERSION)
+ *     "files": [                    required non-empty array
+ *       { "path": "rec.onnx",       required relative path (no .., no drive)
+ *         "sha256": "<64 hex>",     required SHA-256 of the file
+ *         "size": 123456 }          required exact byte size
+ *     ],
+ *     "config": { ... }             optional object, free-form model config
+ *   }
+ * Unknown top-level keys are ignored for forward compatibility. Validation
+ * checks the manifest, every listed file's presence, size and SHA-256, and
+ * that config/name/version are well-formed.
+ *
+ * Default package location (when model_dir is NULL or ""):
+ *   <directory of shm.dll>/models/code2d   or   .../models/ocr
+ *
+ * Errors: SHM_ERR_MODEL for missing/invalid manifest, wrong kind, missing
+ * file, size/checksum mismatch, bad paths; SHM_ERR_UNSUPPORTED when the
+ * manifest schema or min_runtime is newer than this build supports;
+ * SHM_ERR_INVALID_ARG / SHM_ERR_INVALID_HANDLE for bad arguments.
+ * Human-readable reason is always available from shm_last_error().
+ */
+
+#define SHM_MODEL_KIND_ANY 0     /* validate/expected-kind wildcard only */
+#define SHM_MODEL_KIND_CODE2D 1
+#define SHM_MODEL_KIND_OCR 2
+
+#define SHM_MODEL_SCHEMA_VERSION 1  /* manifest schema this build understands */
+#define SHM_MODEL_RUNTIME_VERSION 1 /* min_runtime ceiling of this build */
+
+#define SHM_MODEL_NAME_LEN 64
+#define SHM_MODEL_VERSION_LEN 32
+#define SHM_MODEL_PATH_LEN 512
+#define SHM_MODEL_SHA256_LEN 65 /* 64 hex chars + NUL */
+
+typedef struct ShmModelInfo
+{
+    int32_t kind;                               /* offset 0: SHM_MODEL_KIND_* */
+    int32_t schema_version;                     /* offset 4: manifest schema */
+    int32_t file_count;                         /* offset 8: verified files */
+    int32_t reserved;                           /* offset 12: 0 */
+    char name[SHM_MODEL_NAME_LEN];              /* offset 16: manifest name */
+    char version[SHM_MODEL_VERSION_LEN];        /* offset 80: manifest version */
+    char dir[SHM_MODEL_PATH_LEN];               /* offset 112: canonical dir */
+    char manifest_sha256[SHM_MODEL_SHA256_LEN]; /* offset 624: manifest.json digest */
+} ShmModelInfo;
+
+/*
+ * Validate a model package without a handle (startup / diagnostics).
+ * model_dir: package directory (NULL or "" = default location for
+ *            expected_kind; not allowed when expected_kind is ANY).
+ * expected_kind: SHM_MODEL_KIND_ANY (0), SHM_MODEL_KIND_CODE2D (1) or
+ *            SHM_MODEL_KIND_OCR (2). A mismatch with manifest kind is
+ *            SHM_ERR_MODEL. Fills *out_info on success (zeroed on failure).
+ * Returns SHM_OK or a negative error code; reason in shm_last_error().
+ * Thread-safe; may be called before shm_create().
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_validate_model(const char* model_dir,
+                                                   int32_t expected_kind,
+                                                   ShmModelInfo* out_info);
+
+/*
+ * Validate and register a model package for AI modules on this handle.
+ * kind: SHM_MODEL_KIND_CODE2D or SHM_MODEL_KIND_OCR (ANY is rejected).
+ * model_dir: package directory; NULL or "" selects the default location
+ *            (<shm.dll dir>/models/<kind>).
+ * On success the previous package of the same kind is replaced; packages of
+ * the other kind are untouched. On failure the previous package stays.
+ * The registration persists across shm_load()/shm_clear() (shape matching
+ * model files do not affect AI model packages). Thread-safe.
+ * Returns SHM_OK or a negative error code; reason in shm_last_error().
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_load_model(ShmHandle handle, int32_t kind,
+                                               const char* model_dir);
+
+/*
+ * Query the model package currently registered on this handle for kind.
+ * Fills *out_info (zeroed if none). Returns SHM_OK, SHM_ERR_MODEL when no
+ * package of that kind is registered, or invalid handle/arg/kind errors.
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
+                                              ShmModelInfo* out_info);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
 static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed");
+static_assert(sizeof(ShmModelInfo) == 692, "ShmModelInfo ABI layout changed");
 }
 #endif
 

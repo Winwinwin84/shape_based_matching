@@ -1,6 +1,7 @@
 #define SHM_BUILDING_DLL
 #include "shm_api.h"
 #include "shm_internal.h"
+#include "model_loader.h"
 #include "line2Dup.h"
 #include "nms.h"
 
@@ -47,6 +48,9 @@ struct Instance
     int32_t device_mode = SHM_DEVICE_AUTO;
     int32_t device_gpu_index = 0;
     bool device_gpu_active = false;
+    /* C7 validated model packages keyed by SHM_MODEL_KIND_* (not touched by
+     * shape matching train/load/clear). */
+    std::map<int32_t, std::shared_ptr<const shm_ai::ModelPackage>> ai_models;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -746,5 +750,38 @@ bool get_device_state(ShmHandle handle, DeviceState *out)
     out->gpu_index = inst->device_gpu_index;
     out->gpu_active = inst->device_gpu_active;
     return true;
+}
+
+bool is_valid_handle(ShmHandle handle)
+{
+    return static_cast<bool>(lookup(handle));
+}
+
+bool set_model_package(ShmHandle handle, int32_t kind,
+                       std::shared_ptr<const shm_ai::ModelPackage> pkg)
+{
+    auto sp = lookup(handle);
+    if (!sp)
+        return false;
+    Instance *inst = sp.get();
+    std::unique_lock<std::shared_mutex> lk(inst->mtx);
+    if (pkg)
+        inst->ai_models[kind] = std::move(pkg);
+    else
+        inst->ai_models.erase(kind);
+    return true;
+}
+
+std::shared_ptr<const shm_ai::ModelPackage> get_model_package(ShmHandle handle, int32_t kind)
+{
+    auto sp = lookup(handle);
+    if (!sp)
+        return nullptr;
+    Instance *inst = sp.get();
+    std::shared_lock<std::shared_mutex> lk(inst->mtx);
+    auto it = inst->ai_models.find(kind);
+    if (it == inst->ai_models.end())
+        return nullptr;
+    return it->second;
 }
 }

@@ -3,9 +3,16 @@
 
 #include "shm_api.h"
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 
 /* Private helpers shared between shm_api.cpp and the ai/ module.
  * NOT part of the public DLL ABI. */
+namespace shm_ai
+{
+struct ModelPackage;
+}
+
 namespace shm_internal
 {
 void set_last_error(const char *msg);
@@ -27,6 +34,16 @@ bool get_device_state(ShmHandle handle, DeviceState *out);
  *   mode SHM_DEVICE_GPU  : requires usable GPU at index; SHM_ERR_DEVICE + why on failure
  * Returns SHM_OK, SHM_ERR_DEVICE or SHM_ERR_INVALID_ARG. */
 int resolve_device(int32_t mode, int32_t index, bool *gpu_active, char *why, size_t why_cap);
+
+/* Per-handle validated model packages (C7). set_model_package replaces the
+ * package for `kind` (code2d / ocr) or clears it when pkg is null. Returns
+ * false on invalid handle. get_model_package returns null when none loaded. */
+bool set_model_package(ShmHandle handle, int32_t kind,
+                       std::shared_ptr<const shm_ai::ModelPackage> pkg);
+std::shared_ptr<const shm_ai::ModelPackage> get_model_package(ShmHandle handle, int32_t kind);
+
+/* True when handle refers to a live instance. */
+bool is_valid_handle(ShmHandle handle);
 } // namespace shm_internal
 
 #endif

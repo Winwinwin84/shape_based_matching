@@ -30,7 +30,10 @@ set(SHM_CORE_SOURCES
 set(SHM_AI_SOURCES
     ai/runtime_info.cpp
     ai/device.cpp
-    ai/ort_runtime.cpp)
+    ai/ort_runtime.cpp
+    ai/sha256.cpp
+    ai/json.cpp
+    ai/model_loader.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 

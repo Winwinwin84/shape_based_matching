@@ -275,3 +275,120 @@ per frame, so expect a one-time startup delay on GPU stations. `device_index`
 is ignored unless mode is `SHM_DEVICE_GPU`. Check `shm_runtime_info()` first
 to log whether a GPU is available; on stations with an RTX card but no GPU
 inference runtime yet, AUTO runs CPU and explicit GPU selection returns `-9`.
+
+## Model packages — versioned model/config loader (AI modules)
+
+Both AI tracks (2D decode/OCR) load their ONNX models and settings from a
+**model package directory**. Standard deployment next to `shm.dll`:
+
+```
+shm.dll
+onnxruntime.dll
+onnxruntime_providers_shared.dll
+models\
+  code2d\                <- package for Track A (kind "code2d")
+    manifest.json
+    ...model files...
+  ocr\                   <- package for Track B (kind "ocr")
+    manifest.json
+    ...model files...
+```
+
+A package is self-describing: `manifest.json` lists every file with its exact
+byte size and SHA-256, plus a free-form `config` JSON object. Validation checks
+the manifest schema, target kind, runtime compatibility, and every file's
+presence/size/SHA-256 — corrupt or modified model files are rejected with
+`SHM_ERR_MODEL` instead of producing wrong results.
+
+### `manifest.json` schema 1
+
+```json
+{
+  "schema": 1,
+  "kind": "ocr",
+  "name": "chip-ocr-v1",
+  "version": "1.0.0",
+  "min_runtime": 1,
+  "files": [
+    { "path": "det.onnx", "sha256": "<64 hex chars>", "size": 123456 },
+    { "path": "rec.onnx", "sha256": "<64 hex chars>", "size": 789012 }
+  ],
+  "config": {
+    "charset": "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ",
+    "rec_height": 48,
+    "min_confidence": 0.6
+  }
+}
+```
+
+| Field | Required | Rules |
+|---|---|---|
+| `schema` | yes | integer, must be `1` (this build). Larger → `-8` (`SHM_ERR_UNSUPPORTED`). |
+| `kind` | yes | `"code2d"` or `"ocr"`; must match the API kind parameter. |
+| `name` | yes | non-empty string, max 63 bytes, no control characters. |
+| `version` | yes | non-empty string, max 31 bytes, no control characters. |
+| `min_runtime` | no | integer ≥ 1 (default 1). Larger than this build → `-8`. |
+| `files` | yes | non-empty array of `{path, sha256, size}`. `path` is relative with `/`, no `..`, no `./`, no drive/colon, no leading slash, no Windows reserved names (e.g. `CON`); duplicate paths rejected. `sha256` is 64 hex chars (case-insensitive); `size` is the exact byte size. |
+| `config` | no | JSON object (any content), passed to the module; defaults to `{}`. |
+
+Unknown top-level keys are ignored for forward compatibility. The manifest
+itself is limited to 4 MiB. Validation hashes every listed file: expect roughly
+150 ms per 20 MB on first load per handle (measured ~126 MB/s on the dev
+machine); ORT session caching still shares loaded networks process-wide.
+
+### `shm_runtime_validate_model` — check a package (no handle)
+
+```
+shm_runtime_validate_model(model_dir String, expected_kind I32, out_info ShmModelInfo) -> I32
+```
+
+Validates a package without creating a handle (useful at startup / service
+diagnostics). `model_dir` NULL/`""` uses the default location for
+`expected_kind` (not allowed with `expected_kind = 0`). `expected_kind`:
+`SHM_MODEL_KIND_ANY` = 0, `SHM_MODEL_KIND_CODE2D` = 1, `SHM_MODEL_KIND_OCR` = 2.
+`out_info` is zeroed first and filled on success. Thread-safe.
+
+### `shm_runtime_load_model` — load a package onto a handle
+
+```
+shm_runtime_load_model(handle Pointer, kind I32, model_dir String) -> I32
+```
+
+Validates and registers a package for `kind` (`1` code2d or `2` ocr; `0` is
+rejected) on this handle. `model_dir` NULL/`""` selects the default location
+`<folder of shm.dll>\models\<code2d|ocr>`. On success the previous package of
+the same kind is replaced; the other kind and the previous package on failure
+are left untouched. Registration survives `shm_load()` / `shm_clear()` (shape
+matching model files do not affect AI packages) and is thread-safe.
+
+### `shm_runtime_get_model` — query the registered package
+
+```
+shm_runtime_get_model(handle Pointer, kind I32, out_info ShmModelInfo) -> I32
+```
+
+Fills `ShmModelInfo` for the package registered on this handle; returns `-7`
+(`SHM_ERR_MODEL`) with `out_info` zeroed if no package of that kind is loaded.
+
+Errors from all three: `-7` `SHM_ERR_MODEL` (missing/invalid manifest, kind
+mismatch, missing file, size/checksum mismatch, bad path), `-8`
+`SHM_ERR_UNSUPPORTED` (manifest schema or `min_runtime` newer than this build),
+`-2` `SHM_ERR_INVALID_ARG`, `-1` `SHM_ERR_INVALID_HANDLE`. The detailed reason
+(with file name, line/column for JSON syntax errors, expected/actual digest for
+corruption) is in `shm_last_error()`.
+
+### `ShmModelInfo` layout (692 bytes, offset-based for LabVIEW)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | I32 | `kind` | 1 = code2d, 2 = ocr |
+| 4 | I32 | `schema_version` | manifest schema (1) |
+| 8 | I32 | `file_count` | number of verified files |
+| 12 | I32 | `reserved` | 0 |
+| 16 | Str[64] | `name` | manifest `name` |
+| 80 | Str[32] | `version` | manifest `version` |
+| 112 | Str[512] | `dir` | canonical absolute package directory (UTF-8, truncated if > 511 bytes) |
+| 624 | Str[65] | `manifest_sha256` | SHA-256 of `manifest.json` (64 hex + NUL), identifies exact package revision |
+
+`Str[N]` = NUL-terminated UTF-8, remaining bytes zero-filled.
+
