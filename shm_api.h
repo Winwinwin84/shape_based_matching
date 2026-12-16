@@ -455,8 +455,9 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *                               localises candidate symbols, each candidate is
  *                               perspective-rectified and decoded, and quads
  *                               are mapped back to source coordinates.
- *                               Requires a code2d model package (shm_set_model);
- *                               without one the call fails with SHM_ERR_MODEL
+ *                               Requires a code2d model package
+ *                               (shm_runtime_load_model); without one the
+ *                               call fails with SHM_ERR_MODEL
  *                               (-7) — there is no silent fallback.  Results
  *                               produced through this stage carry
  *                               SHM_CODE_INFO_AI_LOCALISED.
@@ -609,12 +610,90 @@ SHM_EXPORT int SHM_CALL shm_code_verify(ShmHandle handle,
                                         const char* expected,
                                         ShmVerifyResult* out);
 
+/* ---- A22: symbol quality grading --------------------------------------- */
+
+/* Grading standard selector (shm_code_grade `standard` parameter). */
+#define SHM_GRADE_STANDARD_15415 0 /* ISO/IEC 15415 (print, e.g. labels)    */
+#define SHM_GRADE_STANDARD_29158 1 /* ISO/IEC 29158 (DPM, direct part mark) */
+
+/* Parameter array indices (param_grade / param_value / param_letter). */
+#define SHM_GRADE_PARAM_SC  0 /* symbol contrast          (0..1)           */
+#define SHM_GRADE_PARAM_MOD 1 /* modulation               (0..1)           */
+#define SHM_GRADE_PARAM_FPD 2 /* fixed pattern damage     (0..1)           */
+#define SHM_GRADE_PARAM_DEC 3 /* decode                   (1 ok / 0 fail)  */
+#define SHM_GRADE_PARAM_PG  4 /* print growth             (modules)        */
+#define SHM_GRADE_PARAM_UDC 5 /* undecoded codewords      (fraction)       */
+#define SHM_GRADE_PARAM_NUI 6 /* non-uniform illumination (0..1)           */
+#define SHM_GRADE_PARAM_DIS 7 /* discolouration           (never measured) */
+#define SHM_GRADE_PARAM_DMG 8 /* damage                   (0..1)           */
+#define SHM_GRADE_PARAM_COUNT 9
+
+/*
+ * One grading result.  Grades: 4=A 3=B 2=C 1=D 0=F; -1 / "--" = not measured.
+ *
+ * DISCLAIMER: these are PROCESS CONTROL quality estimates computed from the
+ * camera image with the published ISO/IEC 15415 / ISO/IEC 29158 grade
+ * thresholds — NOT a certified ISO verification.  UDC and error_margin are
+ * estimates (the decoder does not expose corrected-codeword counts); DIS
+ * needs colour input and is never measured from grayscale.
+ */
+typedef struct ShmCodeGrade_
+{
+    int32_t standard;              /* SHM_GRADE_STANDARD_* used            */
+    int32_t overall;               /* worst measured parameter; -1 none   */
+    char overall_letter[4];        /* "A".."F" or "--"                    */
+    int32_t param_grade[9];        /* per SHM_GRADE_PARAM_* indices       */
+    float param_value[9];          /* measured values; -1 = not measured  */
+    char param_letter[9][4];       /* per-parameter letters               */
+    int32_t modules_x;             /* symbol module grid size             */
+    int32_t modules_y;
+    int32_t format;                /* SHM_CODE_FORMAT_* of graded symbol  */
+    float error_margin;            /* fraction of RS correctable capacity */
+                                   /* remaining (estimate); -1 unknown    */
+    char error_margin_letter[4];   /* derived diagnostic, not an ISO item */
+    float reflectance_min;         /* module reflectance range (0..255)   */
+    float reflectance_max;
+    int32_t module_mismatches;     /* sampled-vs-decoded disagreements    */
+    int32_t rs_capacity;           /* correctable symbol errors t; -1     */
+    char version[8];               /* QR version / DM grid size           */
+    char ec_level[8];              /* "L"/"M"/"Q"/"H" (QR); empty else    */
+    char note[128];                /* measurement caveats (UTF-8)         */
+} ShmCodeGrade;
+
+/*
+ * Decode one frame and grade the first ECC-valid symbol found, in the style
+ * of ISO/IEC 15415 (standard 0) or ISO/IEC 29158 (standard 1).
+ *
+ *   shm_code_grade(handle, gray, width, height, step, flags,
+ *                  roi_x, roi_y, roi_width, roi_height, standard, &grade);
+ *
+ * `flags` are the same decode flag bits as shm_code_decode (including the AI
+ * stage bits; AI without a loaded code2d model package returns SHM_ERR_MODEL,
+ * no silent fallback).  max_results is fixed at 1: the first decoded symbol
+ * is graded.  A frame with no readable symbol is NOT an error: it returns
+ * SHM_OK with DEC = 0 (grade F) and every other parameter not measured.
+ * Grading requires the decoded module matrix, so only QR / MicroQR / square
+ * DataMatrix symbols are fully graded; other cases report DEC only.
+ *
+ * Returns SHM_OK, SHM_ERR_INVALID_HANDLE, SHM_ERR_INVALID_ARG (bad pointer /
+ * dimensions / flags / standard), SHM_ERR_MODEL (AI flag, no package) or
+ * SHM_ERR_INTERNAL.  Error detail via shm_last_error().  Thread-safe on a
+ * shared handle; no C++ exception crosses the DLL boundary.
+ */
+SHM_EXPORT int SHM_CALL shm_code_grade(ShmHandle handle,
+                                       const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                       int32_t flags,
+                                       int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                       int32_t standard,
+                                       ShmCodeGrade* out_grade);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
 static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed");
 static_assert(sizeof(ShmModelInfo) == 692, "ShmModelInfo ABI layout changed");
 static_assert(sizeof(ShmCodeInfo) == 128, "ShmCodeInfo ABI layout changed");
+static_assert(sizeof(ShmCodeGrade) == 300, "ShmCodeGrade ABI layout changed");
 }
 #endif
 

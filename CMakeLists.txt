@@ -41,7 +41,9 @@ set(SHM_CODE2D_SOURCES
     code2d/code_decode.cpp
     code2d/code_api.cpp
     code2d/code_verify.cpp
-    code2d/code_pipeline.cpp)
+    code2d/code_pipeline.cpp
+    code2d/code_grade.cpp
+    code2d/code_grade_api.cpp)
 set(SHM_OCR_SOURCES)
 
 add_library(shm SHARED
@@ -179,13 +181,27 @@ endif()
 add_executable(shm_code_ab code2d/code_ab.cpp code2d/code_synth.cpp)
 target_link_libraries(shm_code_ab PRIVATE shm ${OpenCV_LIBS})
 
+# Track A grading engine tests (A16-A22): compiles the grading + decode
+# translation units directly (internal engine checks) and links shm for the
+# public shm_code_grade entry point.
+add_executable(shm_code_grade_test
+    code2d/code_grade_test.cpp
+    code2d/code_grade.cpp
+    code2d/code_decode.cpp
+    code2d/code_synth.cpp)
+target_include_directories(shm_code_grade_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/code2d
+    ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(shm_code_grade_test PRIVATE shm ZXing ${OpenCV_LIBS})
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test shm_code_ab)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test shm_code_ab shm_code_grade_test)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)

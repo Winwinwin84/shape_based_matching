@@ -1,0 +1,12 @@
+# A16-A21 grading validation matrix (deterministic synthetic set, ISO 15415)
+# grades: 4=A 3=B 2=C 1=D 0=F -1=not measured; values are means over frames
+condition=clean              frames=16 decoded=16 sampled=16 overall[A,B,C,D,F]=16,0,0,0,0 SC=1.000 MOD=1.000 FPD=1.000 PG=0.078 NUI=0.000 DMG=0.000 UDC=0.000 margin=1.00
+condition=speckle            frames=16 decoded= 2 sampled= 2 overall[A,B,C,D,F]=0,0,0,0,2 SC=0.884 MOD=0.049 FPD=0.177 PG=0.389 NUI=0.017 DMG=0.019 UDC=0.028 margin=0.91
+condition=glare              frames=16 decoded=15 sampled=15 overall[A,B,C,D,F]=0,0,0,0,15 SC=0.891 MOD=0.075 FPD=0.311 PG=0.318 NUI=0.118 DMG=0.024 UDC=0.050 margin=0.77
+condition=dot_matrix         frames=16 decoded=10 sampled=10 overall[A,B,C,D,F]=0,10,0,0,0 SC=0.930 MOD=0.801 FPD=0.820 PG=0.244 NUI=0.064 DMG=0.000 UDC=0.000 margin=1.00
+condition=low_res_x3         frames=16 decoded= 6 sampled= 6 overall[A,B,C,D,F]=0,0,1,3,2 SC=0.660 MOD=0.356 FPD=0.500 PG=0.387 NUI=0.026 DMG=0.003 UDC=0.006 margin=0.97
+condition=defocus_7          frames=16 decoded=16 sampled=16 overall[A,B,C,D,F]=0,12,2,2,0 SC=0.751 MOD=0.675 FPD=0.805 PG=0.148 NUI=0.033 DMG=0.000 UDC=0.000 margin=1.00
+condition=motion_blur_9      frames=16 decoded=16 sampled=16 overall[A,B,C,D,F]=0,0,11,3,2 SC=0.651 MOD=0.530 FPD=0.697 PG=0.232 NUI=0.056 DMG=0.000 UDC=0.000 margin=1.00
+condition=perspective_strong frames=16 decoded=16 sampled=16 overall[A,B,C,D,F]=4,10,2,0,0 SC=0.943 MOD=0.788 FPD=0.867 PG=0.209 NUI=0.008 DMG=0.000 UDC=0.000 margin=1.00
+condition=print_bleed        frames=16 decoded=16 sampled=16 overall[A,B,C,D,F]=0,0,6,3,7 SC=0.773 MOD=0.642 FPD=0.644 PG=0.319 NUI=0.042 DMG=0.000 UDC=0.000 margin=1.00
+condition=speckle_glare      frames=16 decoded= 6 sampled= 6 overall[A,B,C,D,F]=0,0,0,0,6 SC=0.841 MOD=0.121 FPD=0.287 PG=0.342 NUI=0.115 DMG=0.020 UDC=0.064 margin=0.69

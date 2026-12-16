@@ -248,6 +248,27 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
             r.is_inverted = bc.isInverted();
             r.reader_init = bc.readerInit();
 
+            /* Decoded module matrix for grading (A16).  Only 2D formats
+             * decoded via a detector result carry it; the ImageView is a
+             * packed-per-byte 0/1 grid with stride == width. */
+            if (r.format == CODE_FMT_QR || r.format == CODE_FMT_MICRO_QR ||
+                r.format == CODE_FMT_RMQR || r.format == CODE_FMT_DATAMATRIX ||
+                r.format == CODE_FMT_AZTEC)
+            {
+                const ZXing::ImageView sym = bc.symbol();
+                if (sym.width() > 0 && sym.height() > 0 && sym.width() <= 200 &&
+                    sym.height() <= 200)
+                {
+                    r.modules_x = sym.width();
+                    r.modules_y = sym.height();
+                    r.modules.assign(static_cast<size_t>(sym.width()) * sym.height(), 0);
+                    for (int y = 0; y < sym.height(); ++y)
+                        for (int x = 0; x < sym.width(); ++x)
+                            r.modules[static_cast<size_t>(y) * sym.width() + x] =
+                                (*sym.data(x, y)) ? 1 : 0;
+                }
+            }
+
             results.push_back(std::move(r));
         }
 

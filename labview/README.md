@@ -255,7 +255,7 @@ Wiring notes:
 | 2 | 4 | `SHM_CODE_FLAG_NO_DOWNSCALE` | Do not try downscaled copies of large images |
 | 3 | 8 | `SHM_CODE_FLAG_FAST` | Disable "try harder" effort (faster, lower read rate) |
 | 4 | 16 | `SHM_CODE_FLAG_PURE` | Image is exactly one clean symbol, nothing else |
-| 5 | 32 | `SHM_CODE_FLAG_AI` | If the classical full-frame read finds nothing, run the code2d model's detector → rectify → decode stage (requires `shm_set_model`; without a package the call returns `-7`, it never silently falls back) |
+| 5 | 32 | `SHM_CODE_FLAG_AI` | If the classical full-frame read finds nothing, run the code2d model's detector → rectify → decode stage (requires `shm_runtime_load_model`; without a package the call returns `-7`, it never silently falls back) |
 | 6 | 64 | `SHM_CODE_FLAG_AI_ONLY` | AI stage only, skip the classical full-frame attempt (implies bit 5) |
 | 8..14 | 0x7F00 | format mask | Symbologies to look for; `0` = QR + DataMatrix |
 
@@ -333,6 +333,85 @@ Station wiring:
   frames (`shm_code_baseline --verify-bench`, `code2d/verify_benchmark.txt`),
   with verdicts tracking the decoder exactly (142 PASS / 0 FAIL / 2 REJECT, the
   2 REJECTs being the frames the classical decoder cannot read).
+
+## `shm_code_grade` — symbol quality grading (A16–A22)
+
+```
+shm_code_grade(
+  handle                        pointer (ShmHandle)
+  gray                          pointer -> U8 image
+  width / height / step         I32, I32, I32   (step 0 = packed)
+  flags                         I32  <- same bits as shm_code_decode (incl. AI bits)
+  roi_x / roi_y / roi_w / roi_h I32  (all 0 = whole image)
+  standard                      I32  <- 0 = ISO 15415 (print), 1 = ISO 29158 (DPM)
+  out_grade                     Pointer -> ShmCodeGrade, 300 bytes
+) -> I32 error (0 = OK)
+```
+
+Decodes one frame (internally `max_results = 1`) and grades the first
+ECC-valid symbol in the style of ISO/IEC 15415 (print) or ISO/IEC 29158
+(direct part marking). **These are process-control quality estimates computed
+from the camera image — NOT a certified ISO verification.** UDC and error
+margin are estimates (the decoder does not expose corrected-codeword counts);
+DIS (discolouration) needs colour and is never measured from grayscale input.
+
+A frame with no readable symbol is **not** an error: `SHM_OK` with `DEC = 0`
+(grade F) and every other parameter not measured (`-1` / `"--"`). Grades:
+`4=A 3=B 2=C 1=D 0=F`, `-1`/`"--"` = not measured; `overall` = worst measured
+parameter (a failed decode is always F).
+
+Parameter arrays (`param_grade` / `param_value` / `param_letter`, index =
+parameter):
+
+| Idx | Param | `param_value` meaning | Direction |
+|---|---|---|---|
+| 0 | SC — symbol contrast | (light−dark)/255 | higher better |
+| 1 | MOD — modulation | min adjacent light-dark pair / SC | higher better |
+| 2 | FPD — fixed pattern damage | 1 − worst module deviation / SC | higher better |
+| 3 | DEC — decode | 1 read / 0 failed | pass/fail |
+| 4 | PG — print growth | worst edge deviation, module units | lower better |
+| 5 | UDC — undecoded codewords | estimated corrected fraction (see note) | lower better |
+| 6 | NUI — non-uniform illumination | quadrant offset spread / SC | lower better |
+| 7 | DIS — discolouration | never measured from grayscale (`"--"`) | — |
+| 8 | DMG — damage | fraction of optically anomalous modules | lower better |
+
+UDC / error-margin note: zxing exposes the *detected* (binarised) module
+matrix, not the ECC-corrected codeword count, so UDC is estimated from
+optically anomalous modules (8 modules ≈ 1 codeword) and `error_margin` is
+the remaining fraction of the Reed–Solomon correctable capacity `t = ec/2`
+(QR/DM capacity tables generated from the vendored zxing sources). Damage
+that binarises cleanly (solid ink) is invisible to this estimate; partial
+degradation (speckle, blur, low contrast, smudges) is reflected.
+
+### `ShmCodeGrade` layout (300 bytes, no padding)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | I32 | `standard` | selector echoed back (0/1) |
+| 4 | I32 | `overall` | worst measured grade, −1 none |
+| 8 | Str[4] | `overall_letter` | `"A"`..`"F"`, `"--"` |
+| 12 | I32[9] | `param_grade` | per table above, −1 = not measured |
+| 48 | SGL[9] | `param_value` | measured values, −1 = not measured |
+| 84 | Str[4][9] | `param_letter` | per-parameter letters |
+| 120 | I32 | `modules_x` | symbol grid size |
+| 124 | I32 | `modules_y` | |
+| 128 | I32 | `format` | same values as `ShmCodeInfo.format` |
+| 132 | SGL | `error_margin` | RS capacity remaining (estimate), −1 unknown |
+| 136 | Str[4] | `error_margin_letter` | derived diagnostic, not an ISO item |
+| 140 | SGL | `reflectance_min` | module reflectance range 0..255 |
+| 144 | SGL | `reflectance_max` | |
+| 148 | I32 | `module_mismatches` | sampled-vs-detected grid disagreements |
+| 152 | I32 | `rs_capacity` | correctable symbol errors `t`, −1 unknown |
+| 156 | Str[8] | `version` | QR `"1".."40"`, DM `"1".."24"` |
+| 164 | Str[8] | `ec_level` | QR `"L"/"M"/"Q"/"H"`, else `""` |
+| 172 | Str[128] | `note` | measurement caveats (e.g. DIS not measured) |
+
+Errors: `-1` invalid handle, `-2` bad pointer/dimensions/flags/standard,
+`-7` AI flag without a loaded code2d model package (no silent fallback),
+`-6` internal. `out_grade` is zeroed on entry and on every error return.
+Grading fully measures QR / MicroQR / square DataMatrix; other symbologies
+report DEC only. Validation: `shm_code_grade_test` 30/30 and the per-condition
+grade matrix in `code2d/grade_validation.txt`.
 
 ## Device selection modes
 

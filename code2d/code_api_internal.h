@@ -6,8 +6,11 @@
  */
 
 #include "code_decode.h"
+#include "code_pipeline.h"
 
 #include <cstdint>
+#include <memory>
+#include <string>
 
 namespace shm_code2d
 {
@@ -21,6 +24,17 @@ namespace shm_code2d
  */
 bool parse_decode_flags(int32_t flags, int32_t max_results, DecodeOptions *opts,
                         const char **error, bool *ai = nullptr, bool *ai_only = nullptr);
+
+/*
+ * Build the A12 AI stage for one public API call (shm_code_decode /
+ * shm_code_grade): resolve the handle's code2d model package, its detector
+ * config and ONNX file, and the shared cached ORT session.  Returns SHM_OK or
+ * SHM_ERR_MODEL (explicit failure — an AI request never silently falls back).
+ * Defined in code_api.cpp.
+ */
+int make_ai_pipeline(ShmHandle handle, const DecodeOptions &decode_opts, bool ai_only,
+                     std::unique_ptr<shm_code2d_pipeline::IDetector> *detector,
+                     shm_code2d_pipeline::PipelineOptions *popts, std::string *msg);
 
 } // namespace shm_code2d
 

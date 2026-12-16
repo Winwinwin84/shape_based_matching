@@ -62,6 +62,11 @@ int fail(const char *msg, int code) noexcept
     return code;
 }
 
+} // namespace
+
+namespace shm_code2d
+{
+
 /* Build the A12 AI stage for one shm_code_decode call: resolve the handle's
  * code2d model package, its detector config and ONNX file, and the shared
  * cached ORT session.  Returns SHM_OK or SHM_ERR_MODEL (explicit failure —
@@ -73,7 +78,8 @@ int make_ai_pipeline(ShmHandle handle, const shm_code2d::DecodeOptions &decode_o
     auto pkg = shm_internal::get_model_package(handle, SHM_MODEL_KIND_CODE2D);
     if (!pkg)
     {
-        *msg = "AI flag set but no code2d model package is loaded (call shm_set_model first)";
+        *msg = "AI flag set but no code2d model package is loaded (call shm_runtime_load_model "
+               "first)";
         return SHM_ERR_MODEL;
     }
     const shm_ai::Json *dcfg = pkg->config.find("detector");
@@ -151,7 +157,7 @@ int make_ai_pipeline(ShmHandle handle, const shm_code2d::DecodeOptions &decode_o
     return SHM_OK;
 }
 
-} // namespace
+} // namespace shm_code2d
 
 namespace shm_code2d
 {
@@ -276,7 +282,8 @@ SHM_EXPORT int SHM_CALL shm_code_decode(ShmHandle handle,
             std::unique_ptr<shm_code2d_pipeline::IDetector> detector;
             shm_code2d_pipeline::PipelineOptions popts;
             std::string amsg;
-            rc = make_ai_pipeline(handle, opts, want_ai_only, &detector, &popts, &amsg);
+            rc = shm_code2d::make_ai_pipeline(handle, opts, want_ai_only, &detector, &popts,
+                                             &amsg);
             if (rc != SHM_OK)
                 return fail(("shm_code_decode: " + amsg).c_str(), rc);
 

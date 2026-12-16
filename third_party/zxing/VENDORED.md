@@ -7,6 +7,10 @@
 - **License:** Apache License 2.0 (see `LICENSE` in this directory; every
   vendored source file keeps its upstream copyright/SPDX header)
 - **Local patches:** none — source files are unmodified upstream `v2.3.0`.
+- **Build configuration:** the parent project sets `ZXING_EXPERIMENTAL_API=ON`
+  before `add_subdirectory` so `Barcode::symbol()` (the detected module matrix)
+  is exposed for the code2d grading engine (A16–A18); it is a PUBLIC flag in
+  the vendored CMake, so library and consumers share one ABI. No source edits.
 
 ## Why v2.3.0 (not v3.x)
 

@@ -75,6 +75,14 @@ struct DecodeResult
     bool is_mirrored = false;
     bool is_inverted = false;
     bool reader_init = false;
+
+    /* Decoded module matrix (A16 grading input): modules_y rows x modules_x
+     * columns, 1 = dark module, in the decoder's canonical orientation.
+     * Empty when the symbology does not expose a matrix (zxing only provides
+     * it for 2D codes decoded through a detector result). */
+    std::vector<uint8_t> modules;
+    int32_t modules_x = 0;
+    int32_t modules_y = 0;
 };
 
 /* Decoder options.  Defaults match zxing-cpp's default reader behaviour

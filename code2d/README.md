@@ -118,9 +118,22 @@ Implemented files:
 - `DETECTOR_BAKEOFF.md` (A9): OSS detector license audit + measured numbers,
   base-architecture decision. `RESTORATION_DECISION.md` + `restoration_sweep.txt`
   (A13): pre-filter/SR evaluation and the no-SR decision.
+- `code_grade.h/.cpp` -> `shm_code2d_grade` (A16–A21): ISO 15415 / 29158-style
+  grading engine — rectify quad to module grid + sub-pixel sampling (A16),
+  SC/MOD/FPD (A17), DEC + estimated UDC/error-margin via the generated RS
+  capacity tables `code_grade_tables.h` (A18, regenerate with
+  `tools/gen_grade_tables.py`), threshold tables + overall grade (A19),
+  PG/NUI/DIS/DMG (A20), standard selector (A21). Process-control estimate,
+  not certified ISO (see header disclaimer).
+- `code_grade_api.cpp` (A22): public `shm_code_grade` + `ShmCodeGrade`
+  (300-byte POD, documented in `labview/README.md`).
+- `code_grade_test.cpp` -> `shm_code_grade_test` (A16–A22 validation, 30
+  checks: threshold-table boundaries both standards, clean-set grid
+  reconstruction 16/16 exact + rotation search, known-defect directionality
+  (SC/MOD/NUI/DMG/UDC), public API incl. F-on-no-read + repeatability;
+  `--report` writes the per-condition grade matrix `grade_validation.txt`).
 
-Planned files: `code_grade.h/.cpp` (A16–A22 grading engine), plus
-test/harness extensions.
+Planned files: none outstanding for Track A grading (A16–A22 complete).
 
 Depends on `ai/` (runtime probe, device select, ORT session manager, model loader);
 vendor decoder lives in `third_party/zxing/` (A1, v2.3.0 readers core).
