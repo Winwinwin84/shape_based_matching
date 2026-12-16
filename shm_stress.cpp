@@ -617,6 +617,10 @@ static void test_icp_refine(const cv::Mat &scene, const cv::Mat &templ)
     CHECK(shm_set_refine(h, 3) == SHM_ERR_INVALID_ARG, "mode 3 -> INVALID_ARG");
     CHECK(shm_set_refine(h, -1) == SHM_ERR_INVALID_ARG, "mode -1 -> INVALID_ARG");
     CHECK(shm_set_refine(nullptr, 1) == SHM_ERR_INVALID_HANDLE, "null handle -> INVALID_HANDLE");
+    CHECK(shm_set_max_deformation(h, 0.4f) == SHM_ERR_INVALID_ARG, "max_deformation 0.4 -> INVALID_ARG");
+    CHECK(shm_set_max_deformation(h, 8.5f) == SHM_ERR_INVALID_ARG, "max_deformation 8.5 -> INVALID_ARG");
+    CHECK(shm_set_max_deformation(nullptr, 3.0f) == SHM_ERR_INVALID_HANDLE,
+          "max_deformation null handle -> INVALID_HANDLE");
 
     // --- mode aliasing: mode 0 == plain integer, set_subpixel(1) == set_refine(1) ---
     cv::Mat comp = composite_rot(templ, 320.375, 311.625, S, 4.5);
@@ -723,6 +727,32 @@ static void test_icp_refine(const cv::Mat &scene, const cv::Mat &templ)
         if (!same_result(do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f), d0)) det_ok = false;
     CHECK(det_ok, "5 mode-2 repeats bit-identical");
 
+    // --- max_deformation: default bit-identity + widened cap stays sane ---
+    // Explicit 3.0 must equal the default (bit-identical to d0). A 6 px cap
+    // widens the correspondence window (rad 2 -> 6). Measured on this clean
+    // composite the wider cap DEGRADES the fit (a=2.000 vs ground truth 4.5:
+    // distant parallel edges win the correspondence test and the residual
+    // guard then rejects -> unrefined pose) — the knob trades accuracy for
+    // deformation tolerance, exactly like HALCON's max_deformation. So the
+    // checks are: still found, result differs from default (the parameter is
+    // provably live), and the result stays within 2x the per-call correction
+    // cap of the default (each pose is within +/-3 px / +/-3 deg of the same
+    // parabolic seed, so any two refinements differ by at most 6).
+    shm_set_max_deformation(h, 3.0f);
+    CHECK(same_result(do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f), d0),
+          "explicit max_deformation 3.0 == default (bit-identical)");
+    shm_set_max_deformation(h, 6.0f);
+    FindResult md6 = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f);
+    printf("  max_deformation: default a=%.3f  cap6 a=%.3f\n",
+           d0.count >= 1 ? d0.angle[0] : -1.0, md6.count >= 1 ? md6.angle[0] : -1.0);
+    CHECK(md6.count >= 1, "max_deformation 6.0 still finds composite");
+    CHECK(!same_result(md6, d0), "max_deformation 6.0 changes the fit (knob is live)");
+    CHECK(md6.count >= 1 && d0.count >= 1 &&
+          std::fabs(md6.x[0] - d0.x[0]) <= 6.0 && std::fabs(md6.y[0] - d0.y[0]) <= 6.0 &&
+          std::fabs(wrap90(md6.angle[0] - d0.angle[0])) <= 6.0,
+          "max_deformation 6.0 result bounded vs default (<= 2x correction cap)");
+    shm_set_max_deformation(h, 3.0f); // restore default for the sections below
+
     // The 6-worker thread-determinism routine again, now with mode 2 active
     // on the real scene (same min_score/relax as the default-mode run above).
     test_thread_determinism(h, scene, "rot");
@@ -732,24 +762,36 @@ static void test_icp_refine(const cv::Mat &scene, const cv::Mat &templ)
     // refinement cost per returned match; the coarse-relax candidate grind
     // (inherited from the composite tests) only inflates both timings and
     // their noise without changing what is being compared.
+    // Min over 3 alternating rounds: single-round averages proved flaky
+    // (same code measured -0.8 ... +1.4 ms/match across runs — scheduler
+    // noise on a laptop CPU), while the worst-case ICP call is ~0.4 ms.
+    // Alternating rounds spread thermal/frequency drift evenly over both
+    // modes; the min of each is the interference-free time.
     shm_set_score_relax(h, 1.0f);
     const int N = 20;
+    const int ROUNDS = 3;
     shm_set_refine(h, 0);
     for (int k = 0; k < 5; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f); // warm-up
-    double t0 = now_ms();
-    for (int k = 0; k < N; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f);
-    double t_off = (now_ms() - t0) / N;
     shm_set_refine(h, 2);
     for (int k = 0; k < 5; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f); // warm-up
+    double t_off = 1e18, t_on = 1e18;
     int nmatch = 0;
-    t0 = now_ms();
-    for (int k = 0; k < N; ++k) nmatch += do_find(h, scene, "rot", 90.f, 16, 0.5f).count;
-    double t_on = (now_ms() - t0) / N;
-    double avg_n = double(nmatch) / N;
+    for (int rd = 0; rd < ROUNDS; ++rd)
+    {
+        shm_set_refine(h, 0);
+        double t0 = now_ms();
+        for (int k = 0; k < N; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f);
+        t_off = std::min(t_off, (now_ms() - t0) / N);
+        shm_set_refine(h, 2);
+        t0 = now_ms();
+        for (int k = 0; k < N; ++k) nmatch += do_find(h, scene, "rot", 90.f, 16, 0.5f).count;
+        t_on = std::min(t_on, (now_ms() - t0) / N);
+    }
+    double avg_n = double(nmatch) / (N * ROUNDS);
     double per_match = avg_n > 0.0 ? (t_on - t_off) / avg_n : (t_on - t_off);
-    printf("  per-find real scene: mode0=%.2f ms  mode2=%.2f ms"
+    printf("  per-find real scene (min of %d rounds): mode0=%.2f ms  mode2=%.2f ms"
            "  (avg %.2f matches -> %+.3f ms/match)\n",
-           t_off, t_on, avg_n, per_match);
+           ROUNDS, t_off, t_on, avg_n, per_match);
     CHECK(per_match <= 1.0, "mode-2 runtime delta <= +1 ms per returned match");
 
     // --- config survives shm_clear and shm_load ---

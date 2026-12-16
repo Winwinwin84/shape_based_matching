@@ -43,6 +43,7 @@ struct Instance
     int pyramid_depth = 2;
     int refine_mode = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float score_relax = 1.0f;
+    float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -228,6 +229,34 @@ SHM_EXPORT int SHM_CALL shm_set_refine(ShmHandle handle, int32_t mode)
     catch (...)
     {
         set_error("shm_set_refine: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_max_deformation(ShmHandle handle, float px)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_max_deformation: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        // negated form also rejects NaN
+        if (!(px >= 0.5f && px <= 8.0f))
+        {
+            set_error("shm_set_max_deformation: px must be in [0.5, 8.0]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->max_deformation = px;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_max_deformation: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -697,6 +726,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         // to the un-refined (parabolic) result (dangle stays 0).
         if (inst->det.refineMode() == 2)
         {
+            line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
+            ip.max_corr_dist = inst->max_deformation;
             for (int32_t i = 0; i < n; ++i)
             {
                 Result &r = results[size_t(keep[size_t(i)])];
@@ -709,7 +740,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                 float dX = static_cast<float>(m.x) + m.dx;
                 float dY = static_cast<float>(m.y) + m.dy;
                 float dA = 0.f;
-                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA))
+                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip))
                 {
                     m.dx = dX - static_cast<float>(m.x);
                     m.dy = dY - static_cast<float>(m.y);

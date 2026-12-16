@@ -70,6 +70,20 @@ shm_set_refine(handle, I32 mode) -> I32
     automatically after shm_load / shm_clear; per-instance; callable any
     time (does not invalidate templates).
 
+shm_set_max_deformation(handle, Single px) -> I32
+    Correspondence distance cap in pixels for the ICP refinement (mode 2
+    only). Default 3.0 = current behaviour, bit-identical. Each template
+    edge point may only pair with a scene gradient pixel within px of its
+    predicted position, so this bounds how far local deformation can pull
+    the fit: smaller = stricter (clean edges, resists clutter), larger =
+    more tolerant of deformed parts (values > 3 widen the correspondence
+    search window and cost proportionally more time). On clean parts a
+    larger cap can REDUCE accuracy (distant parallel edges can win the
+    correspondence test -> pulled-off or rejected fit); raise it only for
+    genuinely deformed parts. px in [0.5, 8.0];
+    outside -> SHM_ERR_INVALID_ARG. Last call wins; not stored in the model
+    file; per-instance; callable any time.
+
 shm_set_score_relax(handle, Single factor) -> I32
     factor 0.3..1.0, default 1.0 = current behavior (full min_score at every
     pyramid level). Coarse-level (1/8-res) scores are systematically lower

@@ -144,6 +144,10 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     double X = X0, Y = Y0, th = th0;
 
     const double maxDist = p.max_corr_dist;
+    // Correspondence window half-size: stays 2 (5x5, bit-identical default)
+    // unless the caller raised max_deformation above its 3 px default, in
+    // which case the window must grow or the cap would never bind.
+    const int rad = maxDist > 3.0 ? static_cast<int>(std::ceil(maxDist)) : 2;
     const double minMag2 = double(p.min_grad_mag) * double(p.min_grad_mag);
     const double cos2Max = 0.75; // cos^2(30 deg): |dpsi| <= 30 deg gate
     const size_t minCorr = std::max<size_t>(16, static_cast<size_t>(0.3 * n));
@@ -173,8 +177,12 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
             double qx = cth * rx + sth * ry + X + cx;
             double qy = -sth * rx + cth * ry + Y + cy;
 
-            // Correspondence: 5x5 window around round(q_i), row-major;
-            // maximise mag*cos^2(psi - phi'); first pixel wins ties.
+            // Correspondence: (2*rad+1)^2 window around round(q_i),
+            // row-major; maximise mag*cos^2(psi - phi'); first pixel wins
+            // ties. rad = 2 for the default cap (3 px) so the default search
+            // is bit-identical; a larger max_deformation widens the window so
+            // the cap actually has candidates to reject. The circular
+            // maxDist check below is what bounds the correspondence distance.
             // Image rotated by S(th) shifts gradient angles by -th.
             const double phiI = phi[i] - th;
             const double cs = std::cos(phiI), sn = std::sin(phiI);
@@ -182,7 +190,7 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
             const int qj = static_cast<int>(std::lround(qy));
             double bestScore = -1.0;
             int bx = -1, by = -1;
-            for (int dj = -2; dj <= 2; ++dj)
+            for (int dj = -rad; dj <= rad; ++dj)
             {
                 const int sy = qj + dj;
                 if (sy < 1 || sy > ymax) continue;
@@ -190,7 +198,7 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
                 const uchar *md = scene.ptr<uchar>(sy);
                 const uchar *dn = scene.ptr<uchar>(sy + 1);
                 const double ddy = sy - qy;
-                for (int di = -2; di <= 2; ++di)
+                for (int di = -rad; di <= rad; ++di)
                 {
                     const int sx = qi + di;
                     if (sx < 1 || sx > xmax) continue;

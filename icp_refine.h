@@ -13,7 +13,8 @@ namespace line2Dup
 struct IcpParams
 {
     int   max_iters = 8;
-    float max_corr_dist = 3.0f;   // px; future max_deformation hook
+    float max_corr_dist = 3.0f;   // px; correspondence cap (shm_set_max_deformation).
+                                  // > 3.0 also widens the search window (see icp_refine.cpp)
     float min_grad_mag = 15.0f;
     float huber_delta = 1.5f;     // px
     float max_angle_corr = 3.0f;  // deg; bounded-correction guard

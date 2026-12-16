@@ -33,6 +33,8 @@ LabVIEW's Call Library Function Node. Highlights:
   0.09°, position RMS 0.76 px → 0.08 px); corrections bounded ±3°/±3 px and
   silently rejected on untrustworthy fits; ≤ 1 ms per returned match. Modes:
   0 off (default, bit-identical), 1 = `shm_set_subpixel(1)`, 2 = ICP.
+  `shm_set_max_deformation(handle, px)` sets the ICP correspondence cap
+  (default 3.0 px = bit-identical; larger tolerates deformed parts).
 - `shm_set_score_relax(handle, 0.7)` relaxes the score gate at the coarse
   (½-res) pyramid level only, so genuine objects whose context differs from
   the training crop are no longer dropped before level-0 refinement; the full

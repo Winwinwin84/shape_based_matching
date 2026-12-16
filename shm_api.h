@@ -185,6 +185,22 @@ SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable);
 SHM_EXPORT int SHM_CALL shm_set_refine(ShmHandle handle, int32_t mode);
 
 /*
+ * Set the ICP correspondence distance cap in pixels (refine mode 2 only;
+ * default 3.0 = current behaviour, bit-identical). A correspondence may not
+ * sit further than px from its model point, so this bounds how far local
+ * deformation can pull the fit: smaller = stricter (better on clean edges),
+ * larger = more tolerant of deformed/cluttered parts (values > 3 widen the
+ * correspondence search window and cost proportionally more time).
+ * Caveat measured on clean parts: a larger cap can REDUCE accuracy — distant
+ * parallel edges can win the correspondence test, and the fit is then either
+ * pulled off or rejected (un-refined fallback). Raise it only when parts are
+ * actually deformed; 3.0 is the tuned default.
+ * px: 0.5..8.0 inclusive. Last call wins; per-instance, not stored in the
+ * model file; callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_max_deformation(ShmHandle handle, float px);
+
+/*
  * Relax the score gate at the lowest (coarse) pyramid level only (opt-in).
  * factor: 0.3..1.0 inclusive, default 1.0 = full min_score at every level
  * (current behaviour). Coarse-level scores are systematically lower than
