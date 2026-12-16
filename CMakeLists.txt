@@ -38,7 +38,9 @@ set(SHM_AI_SOURCES
     ai/cuda_pack.cpp
     ai/gpu_guard.cpp)
 set(SHM_CODE2D_SOURCES)
-set(SHM_OCR_SOURCES)
+set(SHM_OCR_SOURCES
+    ocr/ocr_read.cpp
+    ocr/ocr_api.cpp)
 
 add_library(shm SHARED
     ${SHM_CORE_SOURCES}
@@ -110,13 +112,17 @@ target_link_libraries(shm_stress PRIVATE shm)
 add_executable(shm_vision_stress shm_vision_stress.cpp)
 target_link_libraries(shm_vision_stress PRIVATE shm)
 
+# Track B OCR functional/robustness harness (B8/B9).
+add_executable(shm_ocr_test ocr/ocr_test.cpp)
+target_link_libraries(shm_ocr_test PRIVATE shm)
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress)
+        foreach(_tgt shm_test shm_vision_stress shm_ocr_test)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)

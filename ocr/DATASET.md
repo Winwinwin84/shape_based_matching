@@ -15,7 +15,7 @@ Three synthetic product lines model the observed patterns:
 | DISCRETE | JEDEC-style part / 4-digit batch | `2N3845`, `MC210`, `7057` |
 | SENSOR | `#`-prefixed part / `LOT X#-##` / `X.#` | `#H4191`, `LOT N2-92`, `R1G17` |
 
-**Charset (union):** `A–Z 0–9 - . / #` (39 chars). Lowercase deliberately excluded
+**Charset (union):** `A–Z 0–9 - . / #` plus space (40 chars). Lowercase deliberately excluded
 (rare on IC marks; keeps the CTC label space small for the fine-tuned recognizer).
 
 ## Font inventory (offline synthesis only, nothing redistributed)

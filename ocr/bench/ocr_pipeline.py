@@ -61,9 +61,16 @@ def det_boxes(sess, img, limit=960):
     return [b for b, _ in out]
 
 
+def order_quad(pts):
+    """Canonical corner order TL,TR,BR,BL (cv2.boxPoints order is arbitrary)."""
+    p = np.asarray(pts, np.float32).reshape(4, 2)
+    s, d = p.sum(1), (p[:, 0] - p[:, 1])
+    return np.array([p[np.argmin(s)], p[np.argmax(d)], p[np.argmax(s)], p[np.argmin(d)]], np.float32)
+
+
 def rec_text(sess, img, quad, charset):
     """Perspective-crop quad -> rec -> greedy CTC. Returns (text, conf)."""
-    pts = np.asarray(quad, np.float32)
+    pts = order_quad(quad)
     bw = max(np.linalg.norm(pts[1] - pts[0]), np.linalg.norm(pts[2] - pts[3]))
     bh = max(np.linalg.norm(pts[3] - pts[0]), np.linalg.norm(pts[2] - pts[1]))
     rw = int(np.clip(np.ceil(REC_H * bw / max(1.0, bh)), 16, REC_W_MAX))
