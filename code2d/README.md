@@ -103,8 +103,24 @@ Implemented files:
   post-processing, config parsing, pre-filters, oracle end-to-end + measured
   oracle lift on the A10 set; `--onnx MODEL [--probmap|--boxes]` measures a
   real detector).
+- `code_ab.cpp` -> `shm_code_ab` (A14/A15): public-API A/B benchmark
+  (`--ab --package PKG` read-rate + latency classical vs AI vs AI_ONLY,
+  `ab_pipeline_baseline.txt`) and fallback/tolerance tests (`--tolerance`:
+  −7 policy, forced-CPU, bit-identical repeats + concurrency, GPU
+  skipped-with-reason; `tolerance_report.txt`).
+- `train/` (A11): `QuadNet` detector training — `model.py` (probmap U-Net),
+  `dataset.py` (A10 manifest + augmentation with exact quad transform),
+  `train.py` (held-out-variant split, ONNX export matching the C++ tensor
+  contract), `eval_detect.py` (localisation recall/IoU mirroring the C++
+  post-processing), `make_package.py` (builds the `shm_runtime_load_model`
+  package). Trained model + manifest in `train/model/`, numbers in
+  `train/train_report.txt`.
+- `DETECTOR_BAKEOFF.md` (A9): OSS detector license audit + measured numbers,
+  base-architecture decision. `RESTORATION_DECISION.md` + `restoration_sweep.txt`
+  (A13): pre-filter/SR evaluation and the no-SR decision.
 
-Planned files: `code_grade.h/.cpp`, plus test/harness extensions.
+Planned files: `code_grade.h/.cpp` (A16–A22 grading engine), plus
+test/harness extensions.
 
 Depends on `ai/` (runtime probe, device select, ORT session manager, model loader);
 vendor decoder lives in `third_party/zxing/` (A1, v2.3.0 readers core).

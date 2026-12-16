@@ -58,40 +58,29 @@ bool quad_sane(const Quad &q, double min_area)
 
 Quad order_quad(const cv::Point2f pts[4])
 {
-    int tl = 0, tr = 0, br = 0, bl = 0;
-    float s_min = pts[0].x + pts[0].y, s_max = s_min;
-    float d_min = pts[0].x - pts[0].y, d_max = d_min;
-    for (int i = 1; i < 4; ++i)
-    {
-        const float s = pts[i].x + pts[i].y;
-        const float d = pts[i].x - pts[i].y;
-        if (s < s_min)
-        {
-            s_min = s;
-            tl = i;
-        }
-        if (s > s_max)
-        {
-            s_max = s;
-            br = i;
-        }
-        if (d > d_max)
-        {
-            d_max = d;
-            tr = i;
-        }
-        if (d < d_min)
-        {
-            d_min = d;
-            bl = i;
-        }
-    }
-    const int order[4] = {tl, tr, br, bl};
+    /* Robust cyclic ordering: sort corners by polar angle about the centroid
+     * (image coords, y down -> ascending angle is clockwise), then rotate the
+     * cycle so the top-left-most corner is first.  The usual sum/difference
+     * corner heuristic degenerates on a 45-degree diamond (tied sums produce
+     * a repeated corner and a bow-tie quad), which is a real symbol pose here,
+     * so it is not used. */
+    const float cx = 0.25f * (pts[0].x + pts[1].x + pts[2].x + pts[3].x);
+    const float cy = 0.25f * (pts[0].y + pts[1].y + pts[2].y + pts[3].y);
+    int idx[4] = {0, 1, 2, 3};
+    std::sort(idx, idx + 4, [&](int a, int b) {
+        return std::atan2(pts[a].y - cy, pts[a].x - cx) <
+               std::atan2(pts[b].y - cy, pts[b].x - cx);
+    });
+    int start = 0;
+    for (int k = 1; k < 4; ++k)
+        if (pts[idx[k]].x + pts[idx[k]].y < pts[idx[start]].x + pts[idx[start]].y)
+            start = k;
     Quad q;
     for (int k = 0; k < 4; ++k)
     {
-        q.x[k] = pts[order[k]].x;
-        q.y[k] = pts[order[k]].y;
+        const cv::Point2f &p = pts[idx[(start + k) % 4]];
+        q.x[k] = p.x;
+        q.y[k] = p.y;
     }
     return q;
 }
