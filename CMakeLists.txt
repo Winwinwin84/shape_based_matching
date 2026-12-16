@@ -35,7 +35,8 @@ set(SHM_AI_SOURCES
     ai/json.cpp
     ai/module_dir.cpp
     ai/model_loader.cpp
-    ai/cuda_pack.cpp)
+    ai/cuda_pack.cpp
+    ai/gpu_guard.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 

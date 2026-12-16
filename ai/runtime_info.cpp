@@ -10,6 +10,7 @@
 #include "shm_internal.h"
 #include "ort_runtime.h"
 #include "cuda_pack.h"
+#include "gpu_guard.h"
 
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,15 @@ bool probe_gpu_inference(const ShmRuntimeInfo *info, char *why, size_t why_cap)
         if (detail.empty())
             detail = "NVIDIA driver version not supported";
         copy_str(why, why_cap, detail.c_str());
+        return false;
+    }
+    /* C9: refuse the GPU inference path when free VRAM is unknown or below
+     * the configured reserve (refuses before any CUDA context/session). */
+    const uint64_t free_mb = (info && info->gpu_count > 0) ? info->gpus[0].free_vram_mb : 0;
+    std::string guard_detail;
+    if (!shm_ai::check_free_vram_guard(free_mb, &guard_detail))
+    {
+        copy_str(why, why_cap, guard_detail.c_str());
         return false;
     }
     return true;

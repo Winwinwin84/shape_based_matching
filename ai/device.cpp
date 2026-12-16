@@ -8,6 +8,7 @@
  */
 #define SHM_BUILDING_DLL
 #include "shm_internal.h"
+#include "gpu_guard.h"
 #include "ort_runtime.h"
 
 #include <cstdio>
@@ -102,6 +103,16 @@ int resolve_device(int32_t mode, int32_t index, bool *gpu_active, char *why, siz
         copy_why(why, why_cap,
                  info.fallback_reason[0] ? info.fallback_reason : "GPU inference runtime unavailable");
         return SHM_ERR_DEVICE;
+    }
+    /* C9: per-index free-VRAM guard (the probe above checks GPU 0; explicit
+     * index > 0 must also satisfy the reserve before warm-up). */
+    {
+        std::string guard_detail;
+        if (!shm_ai::check_free_vram_guard(info.gpus[index].free_vram_mb, &guard_detail))
+        {
+            copy_why(why, why_cap, guard_detail.c_str());
+            return SHM_ERR_DEVICE;
+        }
     }
     if (!warmup_gpu(index, why, why_cap))
         return SHM_ERR_DEVICE;

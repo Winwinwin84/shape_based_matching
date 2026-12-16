@@ -220,7 +220,7 @@ NVIDIA driver (no CUDA toolkit), never creates a CUDA context.
 |---|---|---|---|
 | 0 | I32 | `has_nvidia_gpu` | 1 if nvcuda.dll usable and >= 1 CUDA device |
 | 4 | I32 | `gpu_count` | 0..8 reported in `gpus[]` |
-| 8 | I32 | `gpu_inference_available` | 1 if a GPU inference runtime is usable right now (bundled ORT has CUDA provider + complete pack + driver >= 576.02) |
+| 8 | I32 | `gpu_inference_available` | 1 if a GPU inference runtime is usable right now (bundled ORT has CUDA provider + complete pack + driver >= 576.02 + free VRAM >= threshold) |
 | 12 | I32 | `active_device` | CPU(1) or GPU(2) — what AUTO would pick |
 | 16 | I32 | `active_gpu_index` | -1 when active device is CPU |
 | 20 | Str[32] | `driver_version` | NVIDIA driver version, e.g. "551.86" |
@@ -306,7 +306,8 @@ Runtime requirements (checked, never bypassed):
 
 `shm_runtime_info()` reports `gpu_inference_available = 1`, `active_ep =
 "cuda"` only when the bundled ORT exposes `CUDAExecutionProvider`, every file
-above is present, and the driver meets the minimum. The probe only checks
+above is present, the driver meets the minimum, and free VRAM is above the
+safety threshold (see GPU ownership + guardrails below). The probe only checks
 these facts — it loads no CUDA/provider DLL and creates no CUDA context. Any
 missing file is named in `fallback_reason` (e.g.
 `GPU pack incomplete: missing cuda\cudart64_12.dll`). On such a station AUTO
@@ -328,6 +329,61 @@ The CUDA session cache key includes `use_cuda`, device id, and `gpu_mem_limit`
 so CPU and GPU sessions (or different limits) never alias. `SessionParams`
 exposes `use_cuda`, `cuda_device_id`, `gpu_mem_limit_bytes` plus the defaults
 above for internal callers.
+
+### GPU ownership + guardrails (C9)
+
+**Single GPU-owning process rule (station operating rule).** Run GPU AI
+inference in **one process per GPU/station** — normally the single LabVIEW
+application instance. All handles, LabVIEW workers and threads inside that
+process share the one process-wide ONNX Runtime CUDA runtime and the shared
+session cache (one CUDA context, one session per model/params). Avoid running
+multiple independent processes that each do GPU inference on the same GPU
+unless the VRAM budget accounts for per-process context overhead and model
+arenas: each process creates its own CUDA context.
+
+Measured multi-instance memory on the dev station (RTX 4060 Laptop, 8187 MB
+total, 7452 MB free baseline, driver 595.79), each child process warmed up via
+`shm_set_device(GPU, 0)`:
+
+| GPU-owning processes | Free VRAM while holding | Total VRAM used | Per process |
+|---|---|---|---|
+| 0 | 7452 MB | 0 | — |
+| 1 | 7365 MB | 87 MB | 87 MB |
+| 2 | 7278 MB | 174 MB | 87 MB |
+| 4 | 7105 MB | 347 MB | ~87 MB |
+
+A tiny CUDA session (`add.onnx`, 1 GiB arena cap) totals ~95 MB in that
+process — only ~8 MB over the context baseline, because `kSameAsRequested`
+allocates on demand under the bounded arena cap rather than reserving the full
+1 GiB. Budget roughly **~87 MB VRAM per GPU-using process** plus each loaded
+model session's actual arena footprint.
+
+Guardrails:
+
+- **Free-VRAM threshold.** Default reserve **1024 MiB**
+  (`kGpuMinFreeVramMb`). The GPU path is refused (before any CUDA context or
+  session) when free VRAM is below the reserve, or when free VRAM is unknown
+  (NVML query failed → `free_vram_mb = 0`). `fallback_reason` reports
+  `free VRAM <n> MB below required <m> MB (...)` or `free VRAM unavailable ...`.
+  `shm_runtime_info()` then reports `gpu_inference_available = 0`, AUTO
+  silently runs CPU, and explicit `SHM_DEVICE_GPU` returns `-9`. Operator
+  override: environment variable `SHM_GPU_MIN_FREE_MB` (decimal MiB; `0`
+  disables the guard; unparsable/negative values fall back to the default).
+  It is read on each probe/`shm_set_device` call.
+- **Per-index check.** `shm_set_device(GPU, device_index)` also checks the
+  selected GPU's free VRAM against the threshold before warm-up.
+- **Bounded arena + no unbounded growth.** See bounded CUDA session profile
+  above (1 GiB default cap, `kSameAsRequested`, heuristic algo search, no CUDA
+  graph, lazy module loading). CPU and GPU sessions never alias in the cache.
+- **Fail-safe degradation.** Missing DLL / provider / pack, driver too old,
+  driver `cuInit` failure, no CUDA device, low free VRAM, warm-up failure or
+  out-of-memory during a CUDA session all fail cleanly as error codes/messages
+  (never a crash or exception across the DLL boundary). AUTO always falls back
+  to CPU; explicit `SHM_DEVICE_GPU` returns `-9` and keeps the previous
+  selection. Simulated `cuInit` failure (`cuInit failed (CUDA error 999)`),
+  missing `nvcuda.dll` (`nvcuda.dll not found (no NVIDIA CUDA driver)`), no
+  devices (`no CUDA devices found`) and CUDA OOM (1-byte arena cap) were tested
+  end-to-end.
 
 ## shm_set_device — device for AI modules (decode / OCR / OCV)
 

@@ -11,6 +11,7 @@ Contents (added by CORE phases):
 - `model_loader.h/.cpp` + `json.h/.cpp` + `sha256.h/.cpp` — versioned model package loader: `manifest.json` schema/kind/runtime checks, file size + SHA-256 verification, JSON config, `shm_runtime_validate_model` / `shm_runtime_load_model` / `shm_runtime_get_model` and handle-scoped package storage (C7)
 - `module_dir.h/.cpp` — shared directory resolution of the current module (`shm.dll` or test exe) for bundled resources (C7/C8)
 - `cuda_pack.h/.cpp` — optional CUDA inference pack: file-presence probe (no DLL loads/context), lazy preload of 14 pinned CUDA/cuDNN DLLs from `<module dir>\cuda` with `CUDA_MODULE_LOADING=LAZY`, driver minimum check (`>= 576.02`, or CUDA driver API `>= 12.9`) (C8)
+- `gpu_guard.h/.cpp` — free-VRAM threshold guard (`kGpuMinFreeVramMb` 1024 MiB default, env override `SHM_GPU_MIN_FREE_MB`, `0` disables, unknown free VRAM refuses GPU); applied in `shm_runtime_info` readiness and per-index in `shm_set_device` before warm-up (C9)
 
 Rules:
 - CPU-only default; GPU strictly opt-in auto-detected, silent fallback to CPU.
