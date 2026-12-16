@@ -49,6 +49,10 @@ typedef void* ShmHandle;
 #define SHM_ERR_IO (-4)             /* save/load failure */
 #define SHM_ERR_NOT_TRAINED (-5)    /* find() called on a handle with no templates */
 #define SHM_ERR_INTERNAL (-6)       /* unexpected internal error (see shm_last_error) */
+#define SHM_ERR_MODEL (-7)          /* model/config missing, invalid or version mismatch */
+#define SHM_ERR_UNSUPPORTED (-8)    /* option or format not supported by this build */
+#define SHM_ERR_DEVICE (-9)         /* requested device unavailable or init failed */
+#define SHM_ERR_BUFFER_TOO_SMALL (-10) /* caller-provided output buffer too small */
 
 /*
  * Create an empty matcher instance.
@@ -179,7 +183,88 @@ SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable);
  */
 SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
 
+/* ======================================================================
+ * Vision module conventions (code2d + OCR/OCV)  — CODE_OCR_ROADMAP.md
+ * ======================================================================
+ * Function namespaces (all __stdcall, flat C, no exceptions across DLL):
+ *   shm_runtime_*  shared CORE: runtime probe, device selection (both tracks)
+ *   shm_code_*     Track A: shm_code_decode, shm_code_grade, shm_code_verify
+ *   shm_ocr_*      Track B: shm_ocr_read, shm_ocr_verify
+ * Existing shm_* (matching) functions are unchanged.
+ *
+ * Common rules:
+ *   - Images are 8-bit grayscale, row-major, as for shm_find (IMAQ mono8
+ *     pixel pointer or packed U8 array). step = 0 means tightly packed.
+ *   - A decode/read call that finds nothing is NOT an error: it returns
+ *     SHM_OK with *out_count == 0. Negative returns are reserved for real
+ *     failures (bad args, model load, buffer too small, internal, ...).
+ *   - Output arrays + counts follow shm_find: caller pre-allocates capacity
+ *     max_results, library writes <= max_results entries sorted by confidence
+ *     descending, *out_count receives the number written.
+ *
+ * String-buffer contract (variable-length text outputs):
+ *   Caller provides a contiguous byte buffer of
+ *       max_results * SHM_TEXT_STRIDE  bytes
+ *   The library writes each result as a NUL-terminated string at slot
+ *       text_buf + i * SHM_TEXT_STRIDE   (i = 0 .. out_count-1)
+ *   and zero-fills the remainder of each slot. Text is ASCII/UTF-8.
+ *   If any output string (including its NUL terminator) does not fit in
+ *   SHM_TEXT_STRIDE bytes, the call returns SHM_ERR_BUFFER_TOO_SMALL and
+ *   *out_count is 0 (caller may then retry with a larger stride if the API
+ *   accepts one, or the payload is rejected as out of contract).
+ *   LabVIEW: allocate a pre-sized U8 array of max_results * SHM_TEXT_STRIDE
+ *   bytes and pass its data pointer ("Array Data Pointer" / Initialize Array).
+ *
+ * Unified verification result (shared by shm_code_verify and shm_ocr_verify):
+ *   state         SHM_VERIFY_PASS   read and matches the expected pattern
+ *                 SHM_VERIFY_FAIL   read clearly, does NOT match the pattern
+ *                 SHM_VERIFY_REJECT could not read with confidence (quality)
+ *   score         0..100 similarity/match score of the best match
+ *   length        number of characters compared (0 if unreadable)
+ *   mismatch_count / first_mismatch  positional differences vs pattern
+ *                 (first_mismatch is 0-based, -1 when none)
+ *   expected/actual  NUL-terminated strings (actual is the read text; may be
+ *                 empty on REJECT)
+ *   'expected' stores the pattern that was verified against; '*' and '?'
+ *   wildcards are expanded against 'actual' before comparison so per-position
+ *   mismatch indices refer to the compared string positions.
+ *   Layout is fixed and naturally aligned (no compiler padding; see
+ *   static_assert in this header). 1044 bytes. LabVIEW reads it via a
+ *   flattened top-level cluster or a byte buffer + field offsets.
+ *
+ * Device selection modes (shm_runtime_*):
+ *   SHM_DEVICE_AUTO  auto-detect: GPU if usable, else CPU (default)
+ *   SHM_DEVICE_CPU   force CPU (bit-reproducible on every machine)
+ *   SHM_DEVICE_GPU   use GPU index selected via API device_index parameter
+ *                    (valid only when shm_runtime_info reports it usable;
+ *                    open failure returns SHM_ERR_DEVICE instead of silently
+ *                    falling back when explicitly requested)
+ * ====================================================================== */
+
+#define SHM_TEXT_STRIDE 512
+#define SHM_VERSION_STRING "shm vision-core 1" /* bumped only when conventions change */
+
+#define SHM_DEVICE_AUTO 0
+#define SHM_DEVICE_CPU 1
+#define SHM_DEVICE_GPU 2
+
+#define SHM_VERIFY_PASS 0
+#define SHM_VERIFY_FAIL 1
+#define SHM_VERIFY_REJECT 2
+
+typedef struct ShmVerifyResult
+{
+    int32_t state;          /* SHM_VERIFY_* (offset 0) */
+    float score;            /* 0..100 match confidence (offset 4) */
+    int32_t length;         /* characters compared (offset 8) */
+    int32_t mismatch_count; /* positional differences (offset 12) */
+    int32_t first_mismatch; /* 0-based position, -1 if none (offset 16) */
+    char expected[SHM_TEXT_STRIDE]; /* pattern / expected payload (offset 20) */
+    char actual[SHM_TEXT_STRIDE];   /* read / decoded text (offset 532) */
+} ShmVerifyResult;
+
 #ifdef __cplusplus
+static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 }
 #endif
 

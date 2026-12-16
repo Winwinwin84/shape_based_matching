@@ -137,3 +137,69 @@ one-shot error cluster. Codes: -1 bad handle, -2 bad args, -3 training failed
   usage. Each call allocates ~20–30 MB at 1024×1024; budget RAM per worker.
 - Batch all models into ONE `shm_find` call per image (response maps are
   shared across models within a call).
+
+---
+
+# Vision modules — conventions (code2d, OCR/OCV)
+
+The decode / grading / OCR / OCV functions are additive to `shm.dll`; existing
+matching functions and their behaviour are unchanged. Function prefixes:
+
+| Prefix | Module | Calls (as implemented) |
+|---|---|---|
+| `shm_runtime_*` | CORE shared | runtime probe, device selection |
+| `shm_code_*` | Track A | `shm_code_decode`, `shm_code_grade`, `shm_code_verify` |
+| `shm_ocr_*` | Track B | `shm_ocr_read`, `shm_ocr_verify` |
+
+All follow the same CLFN conventions as above: `__stdcall`, reentrant, U8 gray
+image pointer + `width/height/step` (step 0 = packed), caller-allocated output
+arrays, negative return = error, `shm_last_error()` text.
+
+## Extended error codes
+
+| Code | Meaning |
+|---|---|
+| -7 `SHM_ERR_MODEL` | model/config missing, invalid, or version mismatch |
+| -8 `SHM_ERR_UNSUPPORTED` | option/format not supported by this build |
+| -9 `SHM_ERR_DEVICE` | requested device unavailable/init failed |
+| -10 `SHM_ERR_BUFFER_TOO_SMALL` | caller output buffer too small |
+
+A decode/read that finds nothing is **not** an error: returns `0` with
+`out_count = 0`. Returned results are sorted by confidence descending.
+
+## String output buffers (`SHM_TEXT_STRIDE` = 512 bytes)
+
+Variable-length text results use fixed-stride slots:
+
+- Caller allocates `max_results * 512` bytes (in LabVIEW: pre-sized U8 array,
+  pass data pointer).
+- Slot `i` starts at `text_buf + i*512`; the library writes a NUL-terminated
+  ASCII/UTF-8 string and zero-fills the rest of the slot.
+- If any result does not fit in 512 bytes incl. NUL, the call returns
+  `-10` (`SHM_ERR_BUFFER_TOO_SMALL`) and `out_count = 0`.
+
+## Unified verify result (`ShmVerifyResult`, 1044 bytes)
+
+Shared by `shm_code_verify` and `shm_ocr_verify`. Fixed layout, no padding:
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | I32 | `state` | 0 = PASS, 1 = FAIL (clear mismatch), 2 = REJECT (unreadable/low confidence) |
+| 4 | SGL | `score` | 0..100 match score |
+| 8 | I32 | `length` | characters compared (0 if unreadable) |
+| 12 | I32 | `mismatch_count` | positional differences vs pattern |
+| 16 | I32 | `first_mismatch` | 0-based position, -1 if none |
+| 20 | U8[512] | `expected` | NUL-terminated pattern / expected payload |
+| 532 | U8[512] | `actual` | NUL-terminated read / decoded text (may be empty on REJECT) |
+
+In LabVIEW: either mirror this as a flattened cluster (five numeric fields +
+two 512-byte U8 arrays, no padding) or allocate a 1044-byte buffer and read
+fields by offset. `state` is the primary production result — keep FAIL
+(wrong marking) and REJECT (could not read) distinct in station logic.
+
+## Device selection modes
+
+`SHM_DEVICE_AUTO` = 0 (default: GPU if usable, else CPU), `SHM_DEVICE_CPU` = 1
+(force CPU, bit-reproducible), `SHM_DEVICE_GPU` = 2 (explicit GPU index).
+Explicit GPU selection never silently falls back: if unusable it returns
+`SHM_ERR_DEVICE` and `shm_last_error()` explains why.
