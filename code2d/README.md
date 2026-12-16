@@ -37,6 +37,14 @@ Implemented files:
   32×32) under clean/rotation/perspective/blur/noise/low-contrast conditions;
   writes a machine-readable pass/fail + latency baseline
   (`code2d/synthetic_matrix_baseline.txt`).
+- `code_synth.h/.cpp` — shared deterministic synthetic generator used by the
+  A5 matrix and A6 baseline runner.
+- `code_baseline.cpp` -> `shm_code_baseline` (A6): runs a labelled user sample
+  manifest (`image<TAB>payload<TAB>condition`, see
+  `samples_manifest.example.tsv`) or a deterministic synthetic fallback and
+  writes per-condition read-rate + latency tables.  Committed
+  `classical_baseline.txt` is a provisional synthetic freeze because no user
+  failing DM/QR images are available yet.
 
 Planned files: `code_grade.h/.cpp`, `code_verify.h/.cpp`, `code_pipeline.h/.cpp`
 (AI stages), plus test/harness extensions.

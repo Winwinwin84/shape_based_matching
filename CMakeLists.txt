@@ -132,8 +132,12 @@ add_executable(shm_code_api_test code2d/code_api_test.cpp)
 target_link_libraries(shm_code_api_test PRIVATE shm ${OpenCV_LIBS})
 
 # Track A synthetic stress matrix (A5): QR/DM variants x degradation conditions.
-add_executable(shm_code_matrix code2d/code_matrix.cpp)
+add_executable(shm_code_matrix code2d/code_matrix.cpp code2d/code_synth.cpp)
 target_link_libraries(shm_code_matrix PRIVATE shm ${OpenCV_LIBS})
+
+# Track A classical baseline runner (A6): user sample manifest or synthetic freeze.
+add_executable(shm_code_baseline code2d/code_baseline.cpp code2d/code_synth.cpp)
+target_link_libraries(shm_code_baseline PRIVATE shm ${OpenCV_LIBS})
 
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
@@ -141,7 +145,7 @@ if(MSVC)
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)
