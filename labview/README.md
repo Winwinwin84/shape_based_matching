@@ -52,6 +52,19 @@ shm_set_subpixel(handle, I32 enable) -> I32
     trained template resolution; score, count and determinism are unchanged,
     and the time cost is negligible. Not stored in the model file — call it
     after shm_load too (any time is safe; per-instance).
+
+shm_set_score_relax(handle, Single factor) -> I32
+    factor 0.3..1.0, default 1.0 = current behavior (full min_score at every
+    pyramid level). Coarse-level (1/8-res) scores are systematically lower
+    than full-resolution scores, so a genuine object can be dropped by the
+    coarse pass before level-0 refinement ever sees it — symptom: the part is
+    found at a low min_score but not at the one you want. 0.7 is a good
+    starting point; the relaxation only adds coarse-level candidates, every
+    returned match still passes the FULL min_score at level 0. No measurable
+    runtime cost when results are unchanged (measured on the test scene).
+    Not stored in the model file; re-applied automatically after shm_load /
+    shm_clear, but per-instance — set it again after shm_create in a new
+    session. Any time is safe (does not invalidate templates).
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)

@@ -41,6 +41,7 @@ struct Instance
     std::map<std::string, ClassData> classes;
     int pyramid_depth = 2;
     bool subpixel = false;
+    float score_relax = 1.0f;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -189,6 +190,34 @@ SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable)
     catch (...)
     {
         set_error("shm_set_subpixel: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_score_relax: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!(factor >= 0.3f && factor <= 1.0f))
+        {
+            set_error("shm_set_score_relax: factor must be in [0.3, 1.0]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->score_relax = factor;
+        inst->det.setCoarseScoreFactor(inst->score_relax);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_score_relax: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -416,6 +445,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
             inst->pyramid_depth = 2;
         inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setSubpixel(inst->subpixel);
+        inst->det.setCoarseScoreFactor(inst->score_relax);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -465,6 +495,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         // (same as shm_load does after replacing the detector).
         inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setSubpixel(inst->subpixel);
+        inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->classes.clear();
         return SHM_OK;
     }

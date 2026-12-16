@@ -198,6 +198,14 @@ public:
     void setSubpixel(bool enable) { subpixel_ = enable; }
     bool subpixel() const { return subpixel_; }
 
+    /**
+     * \brief Relax the score gate of the coarse search at the lowest pyramid
+     * level only (opt-in, default 1.0 = full threshold everywhere). The
+     * relaxation can only ADD candidates early; every returned match still
+     * passes the full threshold at level 0.
+     */
+    void setCoarseScoreFactor(float f) { coarse_score_factor_ = f; }
+
     const std::vector<Template> &getTemplates(const std::string &class_id, int template_id) const;
 
     int numTemplates() const;
@@ -221,6 +229,7 @@ protected:
     int pyramid_levels;
     std::vector<int> T_at_level;
     bool subpixel_ = false;
+    float coarse_score_factor_ = 1.0f;
 
     typedef std::vector<Template> TemplatePyramid;
     typedef std::map<std::string, std::vector<TemplatePyramid>> TemplatesMap;

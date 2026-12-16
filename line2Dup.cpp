@@ -1124,6 +1124,10 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     CV_Assert(mask.empty() || mask.size() == source.size());
     const int lowest = pyramid_levels - 1;
     const int T0 = T_at_level[0];
+    // Optional relaxation of the coarse-level gate only (default 1.0 = bit-exact
+    // upstream behaviour). Intermediate levels and the final MatchPredicate keep
+    // the full threshold.
+    const float coarse_threshold = threshold * coarse_score_factor_;
 
     // Classes to match, in the same order as before
     std::vector<std::string> ids;
@@ -1182,7 +1186,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             g.template_id = static_cast<int>(tid);
             g.class_id = cid;
             coarseSearchTemplate(lm_pyramid[lowest][0], sizes[lowest], T_at_level[lowest],
-                                 threshold, tps[tid], cid, g.template_id, g.cands);
+                                 coarse_threshold, tps[tid], cid, g.template_id, g.cands);
             groups.push_back(std::move(g));
         }
     }

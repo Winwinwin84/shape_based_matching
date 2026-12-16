@@ -166,6 +166,19 @@ SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth);
  */
 SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable);
 
+/*
+ * Relax the score gate at the lowest (coarse) pyramid level only (opt-in).
+ * factor: 0.3..1.0 inclusive, default 1.0 = full min_score at every level
+ * (current behaviour). Coarse-level scores are systematically lower than
+ * full-resolution scores, so a genuine object may be dropped by the coarse
+ * pass before level-0 refinement ever sees it; factors < 1.0 let those
+ * candidates through. Every returned match still passes the FULL min_score
+ * at level 0, so relaxation can only add candidates, never lower quality.
+ * Call any time (per-instance, not stored in the model file; re-applied
+ * automatically after shm_load/shm_clear).
+ */
+SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
+
 #ifdef __cplusplus
 }
 #endif

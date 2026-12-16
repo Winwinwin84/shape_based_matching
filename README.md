@@ -28,6 +28,10 @@ LabVIEW's Call Library Function Node. Highlights:
 - `shm_set_subpixel(handle, 1)` adds a parabolic sub-pixel correction to the
   reported centre (measured RMS 1.2 px → 0.4 px on synthetic ground truth);
   off by default so integer results stay bit-identical.
+- `shm_set_score_relax(handle, 0.7)` relaxes the score gate at the coarse
+  (½-res) pyramid level only, so genuine objects whose context differs from
+  the training crop are no longer dropped before level-0 refinement; the full
+  `min_score` still applies at level 0. Default 1.0 = bit-identical.
 - `shm_test.cpp` (acceptance) and `shm_stress.cpp` (determinism, threads,
   sub-pixel accuracy, edge cases, fuzz, memory) are built as console harnesses.
 - LabVIEW wiring: see [labview/README.md](labview/README.md).
