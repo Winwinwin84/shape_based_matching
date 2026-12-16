@@ -449,6 +449,19 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *   SHM_CODE_FLAG_NO_DOWNSCALE  (1<<2) disable downscaled scan pass
  *   SHM_CODE_FLAG_FAST          (1<<3) disable try-harder (faster, weaker)
  *   SHM_CODE_FLAG_PURE          (1<<4) input is a pure/clean symbol image
+ *   SHM_CODE_FLAG_AI            (1<<5) enable the AI localisation stage: when
+ *                               the classical full-frame decode reads nothing,
+ *                               the loaded code2d model package's detector
+ *                               localises candidate symbols, each candidate is
+ *                               perspective-rectified and decoded, and quads
+ *                               are mapped back to source coordinates.
+ *                               Requires a code2d model package (shm_set_model);
+ *                               without one the call fails with SHM_ERR_MODEL
+ *                               (-7) — there is no silent fallback.  Results
+ *                               produced through this stage carry
+ *                               SHM_CODE_INFO_AI_LOCALISED.
+ *   SHM_CODE_FLAG_AI_ONLY       (1<<6) AI stage only: skip the classical
+ *                               full-frame attempt (implies SHM_CODE_FLAG_AI)
  *   bits 8..14                  format filter mask: 0 = default
  *                               (SHM_CODE_FORMAT_MASK_DEFAULT); else one of
  *                               SHM_CODE_FORMAT_MASK_* (shifted by
@@ -475,7 +488,8 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *              error.  Results are in decoder order.
  *
  * Returns SHM_OK, SHM_ERR_INVALID_HANDLE, SHM_ERR_INVALID_ARG,
- * SHM_ERR_BUFFER_TOO_SMALL, or SHM_ERR_INTERNAL.  Error detail via
+ * SHM_ERR_BUFFER_TOO_SMALL, SHM_ERR_MODEL (AI flag without a loaded code2d
+ * model package), or SHM_ERR_INTERNAL.  Error detail via
  * shm_last_error().  No C++ exception crosses the DLL boundary.
  */
 
@@ -506,6 +520,8 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
 #define SHM_CODE_FLAG_NO_DOWNSCALE (1u << 2)
 #define SHM_CODE_FLAG_FAST (1u << 3)
 #define SHM_CODE_FLAG_PURE (1u << 4)
+#define SHM_CODE_FLAG_AI (1u << 5)
+#define SHM_CODE_FLAG_AI_ONLY (1u << 6)
 #define SHM_CODE_FLAG_FORMAT_SHIFT 8
 #define SHM_CODE_FLAG_FORMAT_MASK (0x7Fu << SHM_CODE_FLAG_FORMAT_SHIFT)
 
@@ -515,6 +531,7 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
 #define SHM_CODE_INFO_HAS_ECI (1u << 2)     /* ECI designator present */
 #define SHM_CODE_INFO_READER_INIT (1u << 3) /* reader-initialisation symbol */
 #define SHM_CODE_INFO_HAS_SEQUENCE (1u << 4) /* structured-append symbol */
+#define SHM_CODE_INFO_AI_LOCALISED (1u << 5) /* found via the AI localisation stage */
 
 #define SHM_CODE_EC_LEVEL_LEN 8
 #define SHM_CODE_VERSION_LEN 8

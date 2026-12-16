@@ -40,7 +40,8 @@ set(SHM_AI_SOURCES
 set(SHM_CODE2D_SOURCES
     code2d/code_decode.cpp
     code2d/code_api.cpp
-    code2d/code_verify.cpp)
+    code2d/code_verify.cpp
+    code2d/code_pipeline.cpp)
 set(SHM_OCR_SOURCES)
 
 add_library(shm SHARED
@@ -144,13 +145,38 @@ target_link_libraries(shm_code_baseline PRIVATE shm ${OpenCV_LIBS})
 add_executable(shm_code_data code2d/code_data.cpp code2d/code_synth.cpp)
 target_link_libraries(shm_code_data PRIVATE shm ${OpenCV_LIBS})
 
+# Track A AI pipeline test (A12): compiles the pipeline translation units
+# directly (like shm_code_probe does for the decode wrapper) so the internal
+# detector / rectification / post-processing API can be exercised, including a
+# real ONNX detector when ONNX Runtime is available.
+add_executable(shm_code_pipeline_test
+    code2d/code_pipeline_test.cpp
+    code2d/code_pipeline.cpp
+    code2d/code_decode.cpp
+    code2d/code_synth.cpp
+    ai/json.cpp
+    ai/ort_runtime.cpp
+    ai/cuda_pack.cpp
+    ai/sha256.cpp
+    ai/module_dir.cpp)
+target_include_directories(shm_code_pipeline_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/code2d
+    ${CMAKE_CURRENT_SOURCE_DIR}/ai
+    ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(shm_code_pipeline_test PRIVATE ZXing ${OpenCV_LIBS})
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIB)
+    target_compile_definitions(shm_code_pipeline_test PRIVATE SHM_HAVE_ONNXRUNTIME=1)
+    target_include_directories(shm_code_pipeline_test PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+endif()
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)

@@ -255,6 +255,8 @@ Wiring notes:
 | 2 | 4 | `SHM_CODE_FLAG_NO_DOWNSCALE` | Do not try downscaled copies of large images |
 | 3 | 8 | `SHM_CODE_FLAG_FAST` | Disable "try harder" effort (faster, lower read rate) |
 | 4 | 16 | `SHM_CODE_FLAG_PURE` | Image is exactly one clean symbol, nothing else |
+| 5 | 32 | `SHM_CODE_FLAG_AI` | If the classical full-frame read finds nothing, run the code2d model's detector → rectify → decode stage (requires `shm_set_model`; without a package the call returns `-7`, it never silently falls back) |
+| 6 | 64 | `SHM_CODE_FLAG_AI_ONLY` | AI stage only, skip the classical full-frame attempt (implies bit 5) |
 | 8..14 | 0x7F00 | format mask | Symbologies to look for; `0` = QR + DataMatrix |
 
 Format mask bits (shifted left by 8 when combined into `flags`): QR `1<<0`,
@@ -271,7 +273,7 @@ invert and downscale all on, QR + DataMatrix. Set bits only to save time.
 |---|---|---|---|
 | 0 | I32 | `format` | 0 unknown, 1 QR, 2 DataMatrix, 3 Micro QR, 4 rMQR, 5 Aztec, 6 PDF417, 7 MaxiCode |
 | 4 | I32 | `orientation` | degrees, −180..180 |
-| 8 | U32 | `flags` | bit0 inverted, bit1 mirrored, bit2 has-ECI, bit3 reader-init, bit4 structured-append |
+| 8 | U32 | `flags` | bit0 inverted, bit1 mirrored, bit2 has-ECI, bit3 reader-init, bit4 structured-append, bit5 found via the AI localisation stage |
 | 12 | I32 | `sequence_index` | structured-append index, −1 if none |
 | 16 | I32 | `sequence_size` | structured-append count, −1 if none |
 | 20 | I32 | `reserved` | 0 |

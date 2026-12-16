@@ -299,7 +299,6 @@ int main()
                                        &b.count));
 
         const int32_t bad_flags[] = {
-            static_cast<int32_t>(1u << 5),
             static_cast<int32_t>(1u << 7),
             static_cast<int32_t>(1u << 15),
             static_cast<int32_t>(1u << 16),
@@ -880,6 +879,29 @@ int main()
         for (auto &th : workers)
             th.join();
         check(errors.load() == 0, "4 threads x 50 concurrent verifies on one handle, all PASS");
+    }
+
+    std::cout << "[A12] AI flag policy (no code2d model package loaded)\n";
+    {
+        Buffers b(1);
+        int rc = decode_mat(h, qr_plain, SHM_CODE_FLAG_AI, 0, 0, 0, 0, b);
+        check(rc == SHM_ERR_MODEL && b.count == 0 && last_error_nonempty(),
+              "SHM_CODE_FLAG_AI without a model package -> SHM_ERR_MODEL (no silent fallback)");
+
+        b.count = 77;
+        rc = decode_mat(h, qr_plain, SHM_CODE_FLAG_AI_ONLY, 0, 0, 0, 0, b);
+        check(rc == SHM_ERR_MODEL && b.count == 0 && last_error_nonempty(),
+              "SHM_CODE_FLAG_AI_ONLY without a model package -> SHM_ERR_MODEL");
+
+        b.count = 77;
+        rc = decode_mat(h, qr_plain, SHM_CODE_FLAG_AI | SHM_CODE_FLAG_FAST, 0, 0, 0, 0, b);
+        check(rc == SHM_ERR_MODEL && b.count == 0,
+              "AI flag combines with other flags and still requires the package");
+
+        b.count = 77;
+        rc = decode_mat(h, qr_plain, 0, 0, 0, 0, 0, b);
+        check(rc == SHM_OK && b.count == 1 && (b.info[0].flags & SHM_CODE_INFO_AI_LOCALISED) == 0,
+              "classical path unchanged by the new bits: decodes, no AI_LOCALISED flag");
     }
 
     shm_destroy(h);

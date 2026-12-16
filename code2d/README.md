@@ -87,9 +87,24 @@ Implemented files:
   `shm_code_verify` over the same synthetic frames and asserts the verdicts
   track the decoder (PASS where read, REJECT where not) and reports verify vs
   decode latency (`code2d/verify_benchmark.txt`).
+- `code_pipeline.h/.cpp` -> `shm_code2d_pipeline` (A12): AI-assisted decode
+  stage chain — classical full-frame first (unless `AI_ONLY`), then detector →
+  perspective rectify (`compute_rectification`/`rectify`/`map_back`) →
+  pre-filter (none/unsharp/otsu/adaptive/denoise/scale2/morph_close) → zxing
+  ECC decode of the crop → quad mapped back to source coordinates.  Detectors
+  are pluggable (`IDetector`): `OnnxQuadDetector` (any ONNX model following the
+  documented tensor contract — probmap `1x1xHxW` or boxes `1xNx6`, config from
+  the model package `config.detector`), `OpenCvBarcodeDetector` (classical
+  baseline), or a test oracle.  Reached through `shm_code_decode` with
+  `SHM_CODE_FLAG_AI` / `SHM_CODE_FLAG_AI_ONLY`; AI without a loaded code2d
+  package returns `SHM_ERR_MODEL` (no silent fallback); AI-stage results carry
+  `SHM_CODE_INFO_AI_LOCALISED`.  `code_pipeline_test.cpp` ->
+  `shm_code_pipeline_test` (26 checks: rectify round-trip, tensor
+  post-processing, config parsing, pre-filters, oracle end-to-end + measured
+  oracle lift on the A10 set; `--onnx MODEL [--probmap|--boxes]` measures a
+  real detector).
 
-Planned files: `code_grade.h/.cpp`, `code_pipeline.h/.cpp`
-(AI stages), plus test/harness extensions.
+Planned files: `code_grade.h/.cpp`, plus test/harness extensions.
 
 Depends on `ai/` (runtime probe, device select, ORT session manager, model loader);
 vendor decoder lives in `third_party/zxing/` (A1, v2.3.0 readers core).
