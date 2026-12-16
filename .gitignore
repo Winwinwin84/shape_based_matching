@@ -1,4 +1,4 @@
 build/
 .idea/
 .vscode/
-CMakeLists.txt.user
+CMakeLists.txt.user__pycache__/
