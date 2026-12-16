@@ -20,8 +20,10 @@ from model import TextNet, bce_dice_loss
 PROB_THRESH = 0.5
 
 
-def boxes_from_probmap(prob, scale_x, scale_y, min_side=6):
-    """prob float32 [h,w] (model space) -> list of quads in ORIGINAL image px."""
+def boxes_from_probmap(prob, scale_x, scale_y, min_side=2):
+    """prob float32 [h,w] (model space) -> list of quads in ORIGINAL image px.
+    scale_x/scale_y convert PROBMAP px -> original px (probmap is 4x smaller
+    than the model input); min_side is in probmap px."""
     mask = (prob > PROB_THRESH).astype(np.uint8)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     out = []
@@ -60,7 +62,8 @@ def evaluate(sess, root, rows):
         x = ((cv2.resize(img, (INPUT, INPUT)).astype(np.float32) / 255.0 - 0.5) / 0.5)
         x = np.transpose(x, (2, 0, 1))[None]
         prob = sess.run(None, {"input": x})[0][0, 0]
-        preds = boxes_from_probmap(prob, w / INPUT, h / INPUT)
+        ph, pw = prob.shape
+        preds = boxes_from_probmap(prob, w / pw, h / ph)
         pairs = sorted(((poly_iou(g, p, (h, w)), gi, pi)
                         for gi, g in enumerate(r["quads"]) for pi, p in enumerate(preds)), reverse=True)
         ug, up, m = set(), set(), []
@@ -95,6 +98,8 @@ def main():
     ap.add_argument("--out", default="textdet.onnx")
     ap.add_argument("--report", default="det_train_report.txt")
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--eval-only", action="store_true",
+                    help="skip training; evaluate + re-export the report for --out")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -104,6 +109,29 @@ def main():
     train_rows = load_rows(os.path.join(args.train, "annotations.jsonl"))
     val_rows = load_rows(os.path.join(args.val, "annotations.jsonl"))
     print(f"train {len(train_rows)} / val {len(val_rows)} images")
+
+    if args.eval_only:
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 4
+        sess = ort.InferenceSession(args.out, so, providers=["CPUExecutionProvider"])
+        rec, prec, miou, detail = evaluate(sess, args.val, val_rows)
+        size = os.path.getsize(args.out)
+        sha = hashlib.sha256(open(args.out, "rb").read()).hexdigest()
+        lines = [
+            "B4 text-line detector training report",
+            f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
+            f"model={os.path.basename(args.out)} bytes={size} sha256={sha}",
+            f"train_images={len(train_rows)} val_images={len(val_rows)} (disjoint seeds => unseen text/fonts)",
+            "train_seconds=see prior run (eval-only rerun)",
+            f"box recall@IoU0.5 = {rec:.4f}  precision = {prec:.4f}  mean IoU = {miou:.4f}",
+            "per-difficulty (recall, precision): " + ", ".join(f"{k}: {v[0]:.3f}/{v[1]:.3f}" for k, v in sorted(detail.items())),
+        ]
+        text = "\n".join(lines) + "\n"
+        print(text)
+        with open(args.report, "w", encoding="utf-8") as f:
+            f.write(text)
+        return
 
     ds = TextDetDataset(args.train, train_rows, train=True)
     ds.epoch = 0
@@ -149,7 +177,7 @@ def main():
     rec, prec, miou, detail = evaluate(sess, args.val, val_rows)
     lines = [
         "B4 text-line detector training report",
-        f"generated_by=ocr/train_det/train.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
+        f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
         f"model={os.path.basename(args.out)} bytes={size} sha256={sha}",
         f"train_images={len(train_rows)} val_images={len(val_rows)} (disjoint seeds => unseen text/fonts)",
         f"train_seconds={time.time() - t0:.0f}",
