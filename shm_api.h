@@ -824,6 +824,100 @@ SHM_EXPORT int SHM_CALL shm_code_grade(ShmHandle handle,
                                        int32_t standard,
                                        ShmCodeGrade* out_grade);
 
+/* =========================================================================
+ * Track B - OCR on IC chip markings (shm_ocr_*, phase B8).
+ *
+ * Requires an OCR model package on the handle (shm_runtime_load_model with
+ * SHM_MODEL_KIND_OCR). Calling shm_ocr_read without one returns SHM_ERR_MODEL:
+ * there is deliberately no silent fallback to a non-AI path.
+ * ========================================================================= */
+
+#define SHM_OCR_MAX_LINES 16   /* capacity of ShmOcrResult.lines */
+#define SHM_OCR_TEXT_LEN 48    /* bytes per line text incl. NUL */
+
+typedef struct ShmOcrLine
+{
+    char text[SHM_OCR_TEXT_LEN]; /* offset 0: NUL-terminated, model charset */
+    float quad[8];               /* offset 48: TL,TR,BR,BL corners, source px */
+    float conf;                  /* offset 80: mean char confidence 0..1 */
+    int32_t reserved;            /* offset 84: 0 */
+} ShmOcrLine;                    /* 88 bytes */
+
+typedef struct ShmOcrResult
+{
+    int32_t line_count;          /* offset 0: lines written (<= SHM_OCR_MAX_LINES) */
+    int32_t flags;               /* offset 4: reserved, 0 */
+    ShmOcrLine lines[SHM_OCR_MAX_LINES];
+} ShmOcrResult;                  /* 1416 bytes */
+
+/*
+ * Read text lines from an 8-bit image (AI OCR pipeline: text-line detection
+ * + CTC recognition). gray/step: as in shm_find (step 0 = width). The whole
+ * image is searched; pass a sub-buffer + step to restrict to an ROI, and
+ * offset the returned quads yourself.
+ *
+ * Lines are sorted top->bottom, left->right; at most SHM_OCR_MAX_LINES are
+ * returned (extra detections dropped). line_count 0 with SHM_OK means
+ * "no text found" - never an error by itself.
+ *
+ * Returns SHM_OK, SHM_ERR_MODEL (no OCR package), SHM_ERR_UNSUPPORTED
+ * (build without ONNX Runtime), invalid handle/arg, or SHM_ERR_INTERNAL
+ * (pipeline failure; details via shm_last_error()).
+ * Thread-safe: any number of threads may call this on the same handle.
+ */
+SHM_EXPORT int SHM_CALL shm_ocr_read(ShmHandle handle,
+                                     const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                     ShmOcrResult* out);
+
+/* ---- OCV (B11-B14): verify marks against an expected pattern ---- */
+
+#define SHM_OCV_FLAG_TEXT_ONLY 0x0001u  /* skip the constrained CTC beam (text match only) */
+#define SHM_OCV_FLAG_CONFUSABLE 0x0002u /* treat 0/O 1/I 5/S 8/B as equivalent */
+
+/*
+ * Verify the text lines in an image against an expected pattern (OCV).
+ * Pattern language (see ocr/pattern.h): literals, '?' any char, '*' zero or
+ * more chars, classes like [A-Z0-9#-]; upper-cased, must fit the model
+ * charset. The best-scoring detected line is verified.
+ *
+ * flags: 0 = defaults (constrained CTC beam on, confusable policy off).
+ *        SHM_OCV_FLAG_TEXT_ONLY disables the constrained beam;
+ *        SHM_OCV_FLAG_CONFUSABLE enables the confusable-character policy.
+ * pass_thresh / reject_thresh: mean per-character confidence (0..1) gates
+ * for PASS and against REJECT; <= 0 selects defaults (0.90 / 0.60).
+ * reject_thresh must be <= pass_thresh.
+ *
+ * out receives the unified ShmVerifyResult: state PASS/FAIL/REJECT, score
+ * 0..100, length, positional mismatch info, expected (pattern) and actual
+ * (decoded text). Same error codes as shm_ocr_read; a bad pattern returns
+ * SHM_ERR_INVALID_ARG. Thread-safe on a shared handle.
+ */
+SHM_EXPORT int SHM_CALL shm_ocr_verify(ShmHandle handle,
+                                       const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                       const char* pattern, uint32_t flags,
+                                       float pass_thresh, float reject_thresh,
+                                       ShmVerifyResult* out);
+
+/* ---- B13 embedding/template OCV (fixed font + layout products) ----
+ *
+ * Enroll one or more reference images per expected text (shm_ocr_ocv_train),
+ * then verify production marks against the enrolled glyph appearance
+ * (shm_ocr_ocv_verify) using a learned line embedding + cosine similarity:
+ * PASS sim >= pass_thresh, REJECT sim < reject_thresh or nothing found,
+ * FAIL in between. Requires a model package with an embed stage; otherwise
+ * SHM_ERR_MODEL. Enrollments are process-wide (shared by all handles) and can
+ * be persisted with shm_ocr_ocv_save / reloaded with shm_ocr_ocv_load
+ * (binary file, "SHMOCV1" format). Thresholds <= 0 select 0.90 / 0.60. */
+SHM_EXPORT int SHM_CALL shm_ocr_ocv_train(ShmHandle handle,
+                                          const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                          const char* text);
+SHM_EXPORT int SHM_CALL shm_ocr_ocv_verify(ShmHandle handle,
+                                           const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                           const char* text, float pass_thresh, float reject_thresh,
+                                           ShmVerifyResult* out);
+SHM_EXPORT int SHM_CALL shm_ocr_ocv_save(ShmHandle handle, const char* path);
+SHM_EXPORT int SHM_CALL shm_ocr_ocv_load(ShmHandle handle, const char* path);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
@@ -831,6 +925,8 @@ static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed"
 static_assert(sizeof(ShmModelInfo) == 692, "ShmModelInfo ABI layout changed");
 static_assert(sizeof(ShmCodeInfo) == 128, "ShmCodeInfo ABI layout changed");
 static_assert(sizeof(ShmCodeGrade) == 300, "ShmCodeGrade ABI layout changed");
+static_assert(sizeof(ShmOcrLine) == 88, "ShmOcrLine ABI layout changed");
+static_assert(sizeof(ShmOcrResult) == 1416, "ShmOcrResult ABI layout changed");
 }
 #endif
 

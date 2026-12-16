@@ -46,7 +46,11 @@ set(SHM_CODE2D_SOURCES
     code2d/code_pipeline.cpp
     code2d/code_grade.cpp
     code2d/code_grade_api.cpp)
-set(SHM_OCR_SOURCES)
+set(SHM_OCR_SOURCES
+    ocr/ocr_read.cpp
+    ocr/pattern.cpp
+    ocr/ocr_verify.cpp
+    ocr/ocr_api.cpp)
 
 add_library(shm SHARED
     ${SHM_CORE_SOURCES}
@@ -197,13 +201,18 @@ target_include_directories(shm_code_grade_test PRIVATE
     ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(shm_code_grade_test PRIVATE shm ZXing ${OpenCV_LIBS})
 
+# Track B OCR functional/robustness harness (B8/B9). pattern.cpp is compiled
+# in directly (internal symbol, not exported from shm.dll).
+add_executable(shm_ocr_test ocr/ocr_test.cpp ocr/pattern.cpp)
+target_link_libraries(shm_ocr_test PRIVATE shm)
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test shm_code_ab shm_code_grade_test)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test shm_code_ab shm_code_grade_test shm_ocr_test)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)

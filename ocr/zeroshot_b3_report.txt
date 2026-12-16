@@ -1,0 +1,21 @@
+OVERALL                      imgs= 240 lines= 498 detR= 0.763 detP= 0.852 IoU=0.616 read= 0.733 CER=0.3606 ms med=  132.9 p95=  199.9
+  difficulty=easy            imgs=  80 lines= 206 detR= 1.000 detP= 1.000 IoU=0.653 read= 0.971 CER=0.0046 ms med=  147.2 p95=  204.9
+  difficulty=medium          imgs=  80 lines= 142 detR= 0.845 detP= 0.845 IoU=0.572 read= 0.845 CER=0.2681 ms med=  130.0 p95=  177.7
+  difficulty=hard            imgs=  80 lines= 150 detR= 0.360 detP= 0.551 IoU=0.569 read= 0.300 CER=0.9027 ms med=  123.6 p95=  184.6
+  product=DISCRETE           imgs=  80 lines= 142 detR= 0.845 detP= 0.845 IoU=0.572 read= 0.845 CER=0.2681 ms med=  130.0 p95=  177.7
+  product=MCU                imgs=  80 lines= 206 detR= 1.000 detP= 1.000 IoU=0.653 read= 0.971 CER=0.0046 ms med=  147.2 p95=  204.9
+  product=SENSOR             imgs=  80 lines= 150 detR= 0.360 detP= 0.551 IoU=0.569 read= 0.300 CER=0.9027 ms med=  123.6 p95=  184.6
+
+failure examples (max 12):
+  MISS images/img_00002.png: ['LOT C4-39']
+  MISS images/img_00004.png: ['4598']
+  MISS images/img_00005.png: ['#U3291', 'LOT J5-25']
+  MISS images/img_00008.png: ['#H5601', 'LOT F7-12']
+  MISS images/img_00010.png: ['6810']
+  MISS images/img_00011.png: ['LOT V3-78']
+  MISS images/img_00014.png: ['U.3']
+  MISS images/img_00017.png: ['#K4976', 'V.6']
+  MISS images/img_00020.png: ['#G1633']
+  MISS images/img_00023.png: ['LOT C4-93']
+  MISS images/img_00026.png: ['#J5344']
+  MISS images/img_00028.png: ['9772']

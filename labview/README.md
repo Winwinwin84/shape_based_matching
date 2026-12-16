@@ -270,8 +270,8 @@ matching functions and their behaviour are unchanged. Function prefixes:
 | Prefix | Module | Calls |
 |---|---|---|
 | `shm_runtime_*` | CORE shared | runtime probe, device selection, model packages |
-| `shm_code_*` | Track A | `shm_code_decode` ✅ and `shm_code_verify` ✅ (documented below); `shm_code_grade` planned (A9+) |
-| `shm_ocr_*` | Track B | `shm_ocr_read`, `shm_ocr_verify` — planned, not in this build |
+| `shm_code_*` | Track A | `shm_code_decode`, `shm_code_grade`, `shm_code_verify` |
+| `shm_ocr_*` | Track B | `shm_ocr_read`, `shm_ocr_verify`, `shm_ocr_ocv_train/verify/save/load` |
 
 All follow the same CLFN conventions as above: `__stdcall`, reentrant, U8 gray
 image pointer + `width/height/step` (step 0 = packed), caller-allocated output
@@ -981,4 +981,93 @@ access violation on GPU exit. **Decision: keep ONNX Runtime CUDA as the only
 supported GPU backend; ncnn Vulkan is deferred** (see
 `labview/VULKAN_DECISION.md` for the full measured tables, method, rationale
 and revisit criteria).
+
+## `shm_ocr_read` — AI OCR on IC chip markings (Track B, B8)
+
+Reads text lines (laser marks) from an 8-bit grayscale image using the OCR
+model package registered on the handle. CLFN signature (stdcall):
+
+```
+shm_ocr_read(handle Pointer, gray Array (U8, 1-D flattened), width I32,
+             height I32, step I32, out Cluster) -> I32
+```
+
+- `gray` is the image flattened row-major; `step` = bytes per row
+  (0 = tightly packed = width). Pass an ROI sub-array plus the full-image
+  `step` to read only a region; returned quad coordinates are relative to
+  the passed buffer.
+- `out` is `ShmOcrResult` (1416 bytes): `line_count` I32, `flags` I32
+  (reserved 0), then 16 × `ShmOcrLine` (88 bytes each):
+  `text` 48-byte string (NUL-terminated), `quad` 8 × single — corners
+  TL,TR,BR,BL in image pixels, `conf` single (mean per-character
+  confidence 0..1), `reserved` I32.
+- Lines are sorted top→bottom, left→right. More than 16 detected lines are
+  truncated to the first 16. `line_count = 0` with return 0 means "no text
+  found" (not an error).
+
+Prerequisite: `shm_runtime_load_model(handle, 2 /*OCR*/, dir)` must have
+succeeded on this handle; otherwise the call returns `-7` (SHM_ERR_MODEL).
+There is no silent non-AI fallback. `-8` (SHM_ERR_UNSUPPORTED) when the
+shm.dll build has no ONNX Runtime. Thread-safe on a shared handle.
+
+Model package: kind `"ocr"`, files `textdet.onnx` + `chiprec.onnx`, config
+section `"ocr"` carries charset + stage parameters (see
+`ocr/train/make_package.py` for a generated example).
+
+## `shm_ocr_verify` — OCV against an expected pattern (Track B, B11–B14)
+
+Verifies the text lines in an image against an expected-string pattern and
+returns the unified `ShmVerifyResult` (same cluster as `shm_code_verify`).
+CLFN signature (stdcall):
+
+```
+shm_ocr_verify(handle Pointer, gray Array (U8, 1-D flattened), width I32,
+               height I32, step I32, pattern String, flags U32,
+               pass_thresh Single, reject_thresh Single, out Cluster) -> I32
+```
+
+- Pattern language (one element per expected character): literals from the
+  model charset, `?` = any single character, `[A-Z0-9#-]` = character class
+  (ranges over the charset), `*` = zero or more characters. Specs are
+  upper-cased; characters outside the model charset return `-2`
+  (SHM_ERR_INVALID_ARG).
+- `flags`: `0` = defaults (constrained CTC beam on, confusable policy off);
+  `1` (`SHM_OCV_FLAG_TEXT_ONLY`) skips the constrained beam (text match
+  only); `2` (`SHM_OCV_FLAG_CONFUSABLE`) treats `0/O`, `1/I`, `5/S`, `8/B`
+  as equivalent.
+- `pass_thresh` / `reject_thresh`: mean per-character confidence gates
+  (0..1); `<= 0` selects the defaults 0.90 / 0.60. `reject` must be `<= pass`.
+- `out` is `ShmVerifyResult` (1044 bytes): `state` I32 — `0` PASS (read and
+  matches), `1` FAIL (read clearly, does not match), `2` REJECT (could not
+  read with confidence); `score` single 0..100; `length` I32;
+  `mismatch_count` I32 + `first_mismatch` I32 (0-based, `-1` when none);
+  `expected` / `actual` 64-byte strings (pattern text / decoded text).
+- Same prerequisites and error codes as `shm_ocr_read`; thread-safe.
+
+## `shm_ocr_ocv_*` — embedding / template OCV (Track B, B13)
+
+For fixed-font, fixed-layout products: enroll reference images per expected
+text, then verify production marks against the enrolled glyph appearance
+(learned 256-d line embedding + cosine similarity). Requires a model package
+that includes the embed stage (`make_package.py --embed`); otherwise these
+calls return `-7` (SHM_ERR_MODEL). CLFN signatures (stdcall):
+
+```
+shm_ocr_ocv_train (handle, gray, width, height, step, text String) -> I32
+shm_ocr_ocv_verify(handle, gray, width, height, step, text String,
+                   pass_thresh Single, reject_thresh Single, out Cluster) -> I32
+shm_ocr_ocv_save  (handle, path String) -> I32
+shm_ocr_ocv_load  (handle, path String) -> I32
+```
+
+- `train` enrolls one reference image for `text` (the detected line whose
+  decoded text is closest to `text` is stored). Call once per part number
+  per reference image; repeated calls overwrite the enrollment.
+- `verify` compares against the enrollment: PASS when cosine similarity
+  `>= pass_thresh`, REJECT when `< reject_thresh` or nothing is found, FAIL
+  in between; `score` = similarity × 100. Verifying an unenrolled text
+  returns `-7`. Thresholds `<= 0` select 0.90 / 0.60.
+- Enrollments are process-wide (shared by all handles). `save` / `load`
+  persist them to a binary file (`SHMOCV1` format); `load` merges into the
+  current store. `save`/`load` failures return `-4` (SHM_ERR_IO).
 
