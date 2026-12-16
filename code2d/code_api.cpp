@@ -9,6 +9,7 @@
 #define SHM_BUILDING_DLL
 #include "shm_api.h"
 #include "shm_internal.h"
+#include "code_api_internal.h"
 #include "code_decode.h"
 
 #include <algorithm>
@@ -57,6 +58,54 @@ int fail(const char *msg, int code) noexcept
 
 } // namespace
 
+namespace shm_code2d
+{
+
+bool parse_decode_flags(int32_t flags, int32_t max_results, DecodeOptions *opts,
+                        const char **error)
+{
+    if (!opts)
+    {
+        if (error)
+            *error = "opts pointer is null";
+        return false;
+    }
+    if (max_results < 1 || max_results > 255)
+    {
+        if (error)
+            *error = "max_results must be in 1..255";
+        return false;
+    }
+
+    const uint32_t uflags = static_cast<uint32_t>(flags);
+    const uint32_t allowed = SHM_CODE_FLAG_NO_ROTATE | SHM_CODE_FLAG_NO_INVERT |
+                             SHM_CODE_FLAG_NO_DOWNSCALE | SHM_CODE_FLAG_FAST |
+                             SHM_CODE_FLAG_PURE | SHM_CODE_FLAG_FORMAT_MASK;
+    if ((uflags & ~allowed) != 0)
+    {
+        if (error)
+            *error = "unknown/reserved flag bits set";
+        return false;
+    }
+
+    uint32_t fmt_mask = (uflags & SHM_CODE_FLAG_FORMAT_MASK) >> SHM_CODE_FLAG_FORMAT_SHIFT;
+    if (fmt_mask == 0)
+        fmt_mask = SHM_CODE_FORMAT_MASK_DEFAULT;
+
+    opts->format_mask = fmt_mask;
+    opts->max_symbols = max_results;
+    opts->try_harder = (uflags & SHM_CODE_FLAG_FAST) == 0;
+    opts->try_rotate = (uflags & SHM_CODE_FLAG_NO_ROTATE) == 0;
+    opts->try_invert = (uflags & SHM_CODE_FLAG_NO_INVERT) == 0;
+    opts->try_downscale = (uflags & SHM_CODE_FLAG_NO_DOWNSCALE) == 0;
+    opts->is_pure = (uflags & SHM_CODE_FLAG_PURE) != 0;
+    if (error)
+        *error = nullptr;
+    return true;
+}
+
+} // namespace shm_code2d
+
 extern "C"
 {
 
@@ -87,28 +136,15 @@ SHM_EXPORT int SHM_CALL shm_code_decode(ShmHandle handle,
             return fail("shm_code_decode: quad_xs/quad_ys is null", SHM_ERR_INVALID_ARG);
         if (!info)
             return fail("shm_code_decode: info is null", SHM_ERR_INVALID_ARG);
-        if (max_results < 1 || max_results > 255)
-            return fail("shm_code_decode: max_results must be in 1..255", SHM_ERR_INVALID_ARG);
-
-        const uint32_t uflags = static_cast<uint32_t>(flags);
-        const uint32_t allowed = SHM_CODE_FLAG_NO_ROTATE | SHM_CODE_FLAG_NO_INVERT |
-                                 SHM_CODE_FLAG_NO_DOWNSCALE | SHM_CODE_FLAG_FAST |
-                                 SHM_CODE_FLAG_PURE | SHM_CODE_FLAG_FORMAT_MASK;
-        if ((uflags & ~allowed) != 0)
-            return fail("shm_code_decode: unknown/reserved flag bits set", SHM_ERR_INVALID_ARG);
-
-        uint32_t fmt_mask = (uflags & SHM_CODE_FLAG_FORMAT_MASK) >> SHM_CODE_FLAG_FORMAT_SHIFT;
-        if (fmt_mask == 0)
-            fmt_mask = SHM_CODE_FORMAT_MASK_DEFAULT;
 
         shm_code2d::DecodeOptions opts;
-        opts.format_mask = fmt_mask;
-        opts.max_symbols = max_results;
-        opts.try_harder = (uflags & SHM_CODE_FLAG_FAST) == 0;
-        opts.try_rotate = (uflags & SHM_CODE_FLAG_NO_ROTATE) == 0;
-        opts.try_invert = (uflags & SHM_CODE_FLAG_NO_INVERT) == 0;
-        opts.try_downscale = (uflags & SHM_CODE_FLAG_NO_DOWNSCALE) == 0;
-        opts.is_pure = (uflags & SHM_CODE_FLAG_PURE) != 0;
+        const char *ferr = nullptr;
+        if (!shm_code2d::parse_decode_flags(flags, max_results, &opts, &ferr))
+        {
+            const std::string msg = std::string("shm_code_decode: ") +
+                                    (ferr ? ferr : "invalid flags/max_results");
+            return fail(msg.c_str(), SHM_ERR_INVALID_ARG);
+        }
         opts.roi_x = roi_x;
         opts.roi_y = roi_y;
         opts.roi_width = roi_width;

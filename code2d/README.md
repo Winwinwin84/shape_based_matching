@@ -16,7 +16,8 @@ Implemented files:
 - `code_decode_test.cpp` -> `shm_code_probe` (A2 probe: 60 checks across QR
   versions/ECC, DataMatrix sizes, ROI, rotation/inversion, multi-symbol, invalid
   args).
-- `code_api.cpp` + public declarations in `shm_api.h` (A3): `__stdcall`
+- `code_api.cpp` + `code_api_internal.h` + public declarations in `shm_api.h`
+  (A3): `__stdcall`
   `shm_code_decode(handle, gray, w, h, step, flags, roi_x, roi_y, roi_w,
   roi_h, max_results, text_buf, quad_xs, quad_ys, info, out_count)`. Flags:
   NO_ROTATE/NO_INVERT/NO_DOWNSCALE/FAST/PURE + format mask in bits 8..14
@@ -27,11 +28,32 @@ Implemented files:
   sequence index/size/id, EC level, version, symbology identifier,
   content type), out_count=0 on all errors, error text via
   `shm_last_error()`, no exception across DLL. Thread-safe on a shared handle.
-- `code_api_test.cpp` -> `shm_code_api_test` (A3 public API test, links only
-  `shm.dll` + `shm_api.h`, 82 checks: validation/errors, QR/DM metadata, text
+  `code_api_internal.h::parse_decode_flags` is the shared flags/max_results ->
+  `DecodeOptions` translator used by both `shm_code_decode` and
+  `shm_code_verify`, so the two entry points can never drift apart.
+- `code_verify.cpp` (A7): `__stdcall`
+  `shm_code_verify(handle, gray, w, h, step, flags, roi..., max_results,
+  expected, ShmVerifyResult* out)` — decode + content check in one call using
+  the unified `ShmVerifyResult` (1044 bytes). Pattern language is
+  byte-oriented and case-sensitive: literal byte, `?` = exactly one byte,
+  `*` = any sequence (including empty); `expected` must be < `SHM_TEXT_STRIDE`
+  bytes. Verdicts: PASS if any decoded payload matches (score 100), FAIL with
+  the closest payload plus `mismatch_count` / `first_mismatch` /
+  `score = 100·(length−mismatch)/length`, REJECT when nothing decodes (empty
+  actual, score 0, length 0, `first_mismatch = -1`). Mismatch positions come
+  from a DP wildcard alignment that minimises positional differences (ties
+  prefer `*` matching empty). Returns `SHM_OK` for all three verdicts;
+  `SHM_ERR_INVALID_ARG` / `SHM_ERR_INVALID_HANDLE` /
+  `SHM_ERR_BUFFER_TOO_SMALL` (payload longer than `SHM_TEXT_STRIDE`) /
+  `SHM_ERR_INTERNAL` for errors. No shared mutable state -> thread-safe.
+- `code_api_test.cpp` -> `shm_code_api_test` (public API test, links only
+  `shm.dll` + `shm_api.h`, 117 checks: validation/errors, QR/DM metadata, text
   buffer overflow bounds, ROI translation, flags, two-symbol capacity, padded
   raw stride; A4 adds 4-code frames, ROI cropping of multi-symbol scenes, and
-  8-thread × 50-iteration concurrent decode on a shared handle).
+  8-thread × 50-iteration concurrent decode on a shared handle; A7 adds 35
+  `shm_code_verify` checks — exact/`?`/`*` matching, case sensitivity,
+  mismatch_count/first_mismatch/score, REJECT, multi-symbol best-of-N, ROI,
+  argument validation, buffer contract, 4-thread concurrent verify).
 - `code_matrix.cpp` + `code_matrix_dm_data.h` -> `shm_code_matrix` (A5 synthetic
   stress matrix): QR versions/ECC + square DataMatrix ECC200 fixtures (10×10…
   32×32) under clean/rotation/perspective/blur/noise/low-contrast conditions;
@@ -39,14 +61,17 @@ Implemented files:
   (`code2d/synthetic_matrix_baseline.txt`).
 - `code_synth.h/.cpp` — shared deterministic synthetic generator used by the
   A5 matrix and A6 baseline runner.
-- `code_baseline.cpp` -> `shm_code_baseline` (A6): runs a labelled user sample
+- `code_baseline.cpp` -> `shm_code_baseline` (A6/A7): runs a labelled user sample
   manifest (`image<TAB>payload<TAB>condition`, see
   `samples_manifest.example.tsv`) or a deterministic synthetic fallback and
   writes per-condition read-rate + latency tables.  Committed
   `classical_baseline.txt` is a provisional synthetic freeze because no user
-  failing DM/QR images are available yet.
+  failing DM/QR images are available yet.  `--verify-bench` (A7) runs
+  `shm_code_verify` over the same synthetic frames and asserts the verdicts
+  track the decoder (PASS where read, REJECT where not) and reports verify vs
+  decode latency (`code2d/verify_benchmark.txt`).
 
-Planned files: `code_grade.h/.cpp`, `code_verify.h/.cpp`, `code_pipeline.h/.cpp`
+Planned files: `code_grade.h/.cpp`, `code_pipeline.h/.cpp`
 (AI stages), plus test/harness extensions.
 
 Depends on `ai/` (runtime probe, device select, ORT session manager, model loader);

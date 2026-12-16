@@ -39,7 +39,8 @@ set(SHM_AI_SOURCES
     ai/gpu_guard.cpp)
 set(SHM_CODE2D_SOURCES
     code2d/code_decode.cpp
-    code2d/code_api.cpp)
+    code2d/code_api.cpp
+    code2d/code_verify.cpp)
 set(SHM_OCR_SOURCES)
 
 add_library(shm SHARED

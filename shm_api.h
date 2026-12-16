@@ -547,6 +547,51 @@ SHM_EXPORT int SHM_CALL shm_code_decode(ShmHandle handle,
                                         ShmCodeInfo* info,
                                         int32_t* out_count);
 
+/*
+ * shm_code_verify(handle, gray, width, height, step, flags,
+ *                 roi_x, roi_y, roi_width, roi_height, max_results,
+ *                 expected, out)
+ *
+ * Decode + content verification in one call, using the unified
+ * ShmVerifyResult (Pass / Fail / Reject).  Thread-safe on a shared handle.
+ *
+ * The image, flags, ROI and max_results (1..255) are interpreted exactly as
+ * in shm_code_decode.  The decoder is run with max_results symbols; the
+ * expected pattern is compared against every decoded payload:
+ *   - if any payload matches, state = SHM_VERIFY_PASS and 'actual' is that
+ *     matching payload;
+ *   - if symbols were decoded but none match, state = SHM_VERIFY_FAIL and
+ *     'actual' is the best (fewest positional mismatches) decoded payload;
+ *   - if no symbol is decoded, state = SHM_VERIFY_REJECT and 'actual' is empty.
+ *
+ * Pattern language (byte-oriented, case-sensitive):
+ *   literal byte  must match the same byte
+ *   '?'           matches exactly one byte
+ *   '*'           matches any sequence of bytes (including empty)
+ * The expected pattern must be shorter than SHM_TEXT_STRIDE bytes.
+ *
+ * ShmVerifyResult fields:
+ *   expected        the pattern that was verified against (NUL-terminated)
+ *   actual          decoded payload (empty on REJECT)
+ *   state           SHM_VERIFY_PASS / FAIL / REJECT
+ *   score           0..100 similarity of the compared expansion (100 on PASS,
+ *                   0 on REJECT)
+ *   length          number of compared positions (0 on REJECT)
+ *   mismatch_count  positional differences after wildcard expansion
+ *   first_mismatch  0-based first difference, -1 when none
+ *
+ * Returns SHM_OK for PASS/FAIL/REJECT, SHM_ERR_INVALID_HANDLE,
+ * SHM_ERR_INVALID_ARG, SHM_ERR_BUFFER_TOO_SMALL (decoded payload longer than
+ * SHM_TEXT_STRIDE), or SHM_ERR_INTERNAL.  Error detail via shm_last_error().
+ */
+SHM_EXPORT int SHM_CALL shm_code_verify(ShmHandle handle,
+                                        const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                        int32_t flags,
+                                        int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                        int32_t max_results,
+                                        const char* expected,
+                                        ShmVerifyResult* out);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");

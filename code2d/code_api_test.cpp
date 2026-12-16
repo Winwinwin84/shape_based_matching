@@ -5,8 +5,9 @@
  * shm_code_decode end-to-end: handle/argument validation, QR and DataMatrix
  * decode + ECC metadata, text-buffer contract, ROI translation, flags,
  * multi-symbol capacity, padded raw stride, error text, N-code frames,
- * ROI cropping of multi-symbol scenes, and concurrent decode on a shared
- * handle (A4).
+ * ROI cropping of multi-symbol scenes, concurrent decode on a shared
+ * handle (A4), and shm_code_verify Pass/Fail/Reject content verification with
+ * wildcard patterns (A7).
  */
 #include "shm_api.h"
 
@@ -158,6 +159,13 @@ int decode_mat(ShmHandle h, const cv::Mat &img, int32_t flags, int32_t rx, int32
 bool slot_text_is(const Buffers &b, int i, const char *expected)
 {
     return std::strcmp(b.text.data() + static_cast<size_t>(i) * SHM_TEXT_STRIDE, expected) == 0;
+}
+
+int verify_mat(ShmHandle h, const cv::Mat &img, int32_t flags, int32_t rx, int32_t ry, int32_t rw,
+               int32_t rh, int32_t max_results, const char *expected, ShmVerifyResult *v)
+{
+    return shm_code_verify(h, img.data, img.cols, img.rows, static_cast<int32_t>(img.step), flags,
+                           rx, ry, rw, rh, max_results, expected, v);
 }
 
 bool slot_remainder_zero(const Buffers &b, int i)
@@ -678,6 +686,200 @@ int main()
         for (auto &th : workers)
             th.join();
         check(errors.load() == 0, "8 threads x 50 concurrent decodes on one handle, all correct");
+    }
+
+    std::cout << "[A7] shm_code_verify: exact match + wildcards -> PASS\n";
+    {
+        const std::string payload = "A7-PART-4471";
+        const cv::Mat qr = make_qr(payload, 0, cv::QRCodeEncoder::CORRECT_LEVEL_M, 4);
+        ShmVerifyResult v{};
+
+        int rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, payload.c_str(), &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS, "exact payload match -> PASS");
+        check(v.score == 100.0f && v.mismatch_count == 0 && v.first_mismatch == -1 &&
+                  v.length == static_cast<int32_t>(payload.size()),
+              "PASS score=100, no mismatches, length = payload length");
+        check(std::strcmp(v.expected, payload.c_str()) == 0 &&
+                  std::strcmp(v.actual, payload.c_str()) == 0,
+              "PASS echoes expected and actual");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-????-4471", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS && v.mismatch_count == 0,
+              "'?' wildcard matches one byte each");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7*-4471", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS, "'*' wildcard matches a middle sequence");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "*", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS &&
+                  std::strcmp(v.actual, payload.c_str()) == 0,
+              "'*' alone matches any payload");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-PART*", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS, "trailing '*' matches suffix");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "*4471", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS, "leading '*' matches prefix");
+    }
+
+    std::cout << "[A7] shm_code_verify: mismatch reporting -> FAIL\n";
+    {
+        const std::string payload = "A7-PART-4471";
+        const cv::Mat qr = make_qr(payload, 0, cv::QRCodeEncoder::CORRECT_LEVEL_M, 4);
+        ShmVerifyResult v{};
+
+        int rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "a7-part-4471", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL, "comparison is case-sensitive -> FAIL");
+        check(v.mismatch_count == 5 && v.first_mismatch == 0,
+              "case differences counted per position, first at 0");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-PART-4472", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL && v.mismatch_count == 1 &&
+                  v.first_mismatch == 11 && v.length == 12,
+              "single-char difference: 1 mismatch at position 11");
+        check(std::fabs(v.score - (100.0f * 11.0f / 12.0f)) < 0.01f, "FAIL score reflects matches");
+        check(std::strcmp(v.actual, payload.c_str()) == 0, "FAIL reports the decoded payload");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-PART-44711", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL && v.mismatch_count == 1 &&
+                  v.first_mismatch == 12 && v.length == 13,
+              "pattern longer than payload: extra byte is the mismatch");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL && v.mismatch_count == 10 &&
+                  v.first_mismatch == 2 && v.length == 12,
+              "pattern shorter than payload: leftover bytes are mismatches");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "XXXXXXXXXXXX", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL && v.mismatch_count == 12 &&
+                  v.first_mismatch == 0 && v.score == 0.0f,
+              "fully different payload: 0 score, mismatch at 0");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-*9", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL && v.mismatch_count == 1 &&
+                  v.first_mismatch == 11 && v.length == 12,
+              "'*' absorbs the middle, unmatched tail is the only mismatch");
+    }
+
+    std::cout << "[A7] shm_code_verify: REJECT when nothing decodes\n";
+    {
+        const cv::Mat blank(160, 160, CV_8UC1, cv::Scalar(255));
+        ShmVerifyResult v{};
+        v.state = 77;
+        const int rc = verify_mat(h, blank, 0, 0, 0, 0, 0, 1, "ANYTHING", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_REJECT, "no code in image -> REJECT, SHM_OK");
+        check(v.actual[0] == '\0' && v.score == 0.0f && v.length == 0 && v.mismatch_count == 0 &&
+                  v.first_mismatch == -1,
+              "REJECT: empty actual, score 0, length 0, first_mismatch -1");
+        check(std::strcmp(v.expected, "ANYTHING") == 0, "REJECT still echoes expected pattern");
+    }
+
+    std::cout << "[A7] shm_code_verify: multi-symbol frames\n";
+    {
+        const std::vector<std::string> payloads = {"A7-M0", "A7-M1"};
+        cv::Mat canvas(200, 400, CV_8UC1, cv::Scalar(255));
+        cv::Mat a = make_qr(payloads[0], 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 3);
+        cv::Mat b = make_qr(payloads[1], 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 3);
+        a.copyTo(canvas(cv::Rect(20, 30, a.cols, a.rows)));
+        b.copyTo(canvas(cv::Rect(200, 30, b.cols, b.rows)));
+
+        ShmVerifyResult v{};
+        int rc = verify_mat(h, canvas, 0, 0, 0, 0, 0, 2, payloads[1].c_str(), &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_PASS &&
+                  std::strcmp(v.actual, payloads[1].c_str()) == 0,
+              "PASS when any symbol in a multi-code frame matches");
+
+        rc = verify_mat(h, canvas, 0, 0, 0, 0, 0, 2, "A7-M0X", &v);
+        check(rc == SHM_OK && v.state == SHM_VERIFY_FAIL &&
+                  std::strcmp(v.actual, payloads[0].c_str()) == 0 && v.mismatch_count == 1,
+              "FAIL picks the closest of several decoded payloads");
+
+        rc = verify_mat(h, canvas, 0, 0, 0, 0, 0, 1, payloads[1].c_str(), &v);
+        check(rc == SHM_OK && (v.state == SHM_VERIFY_PASS || v.state == SHM_VERIFY_FAIL),
+              "max_results=1 on a two-code frame still returns a verdict");
+
+        ShmVerifyResult roi{};
+        rc = verify_mat(h, canvas, 0, 190, 0, 210, 200, 2, payloads[1].c_str(), &roi);
+        check(rc == SHM_OK && roi.state == SHM_VERIFY_PASS &&
+                  std::strcmp(roi.actual, payloads[1].c_str()) == 0,
+              "ROI restricts verification to the right-hand code");
+    }
+
+    std::cout << "[A7] shm_code_verify: argument validation + buffer contract\n";
+    {
+        const std::string payload = "A7-VALID";
+        const cv::Mat qr = make_qr(payload, 0, cv::QRCodeEncoder::CORRECT_LEVEL_M, 4);
+        ShmVerifyResult v{};
+
+        int rc = shm_code_verify(nullptr, qr.data, qr.cols, qr.rows, static_cast<int32_t>(qr.step),
+                                 0, 0, 0, 0, 0, 1, payload.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_HANDLE && last_error_nonempty(), "null handle rejected");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, payload.c_str(), nullptr);
+        check(rc == SHM_ERR_INVALID_ARG && last_error_nonempty(), "null out pointer rejected");
+
+        rc = shm_code_verify(h, nullptr, qr.cols, qr.rows, static_cast<int32_t>(qr.step), 0, 0, 0,
+                             0, 0, 1, payload.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_ARG, "null image rejected");
+
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, nullptr, &v);
+        check(rc == SHM_ERR_INVALID_ARG, "null expected pattern rejected");
+
+        v.state = 55;
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 0, payload.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_ARG && v.state == 0, "max_results=0 rejected, out zeroed");
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 256, payload.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_ARG, "max_results=256 rejected");
+
+        rc = verify_mat(h, qr, 1 << 20, 0, 0, 0, 0, 1, payload.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_ARG, "reserved flag bits rejected");
+
+        const std::string huge_pattern(512, 'x');
+        rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, huge_pattern.c_str(), &v);
+        check(rc == SHM_ERR_INVALID_ARG && last_error_nonempty(),
+              "expected pattern >= SHM_TEXT_STRIDE rejected");
+
+        const std::string big_payload(512, 'B');
+        const cv::Mat qr_big = make_qr(big_payload, 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 2);
+        ShmVerifyResult vb{};
+        rc = verify_mat(h, qr_big, 0, 0, 0, 0, 0, 1, "BBB*", &vb);
+        check(rc == SHM_ERR_BUFFER_TOO_SMALL && last_error_nonempty(),
+              "decoded payload longer than SHM_TEXT_STRIDE -> SHM_ERR_BUFFER_TOO_SMALL");
+
+        const cv::Mat dm = make_matrix(kDmHello);
+        ShmVerifyResult vd{};
+        rc = verify_mat(h, dm, 0, 0, 0, 0, 0, 1, "HELLO*", &vd);
+        check(rc == SHM_OK && vd.state == SHM_VERIFY_PASS &&
+                  starts_with(vd.actual, "HELLO"),
+              "DataMatrix payload verifies with wildcard");
+    }
+
+    std::cout << "[A7] concurrent verify on shared handle\n";
+    {
+        const cv::Mat qr = make_qr("A7-CONC", 0, cv::QRCodeEncoder::CORRECT_LEVEL_M, 4);
+        const int threads = 4;
+        const int iterations = 50;
+        std::atomic<int> errors{0};
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (int t = 0; t < threads; ++t)
+        {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < iterations; ++i)
+                {
+                    ShmVerifyResult v{};
+                    const int rc = verify_mat(h, qr, 0, 0, 0, 0, 0, 1, "A7-C???", &v);
+                    if (rc != SHM_OK || v.state != SHM_VERIFY_PASS ||
+                        std::strcmp(v.actual, "A7-CONC") != 0)
+                    {
+                        ++errors;
+                    }
+                }
+            });
+        }
+        for (auto &th : workers)
+            th.join();
+        check(errors.load() == 0, "4 threads x 50 concurrent verifies on one handle, all PASS");
     }
 
     shm_destroy(h);
