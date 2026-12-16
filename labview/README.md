@@ -644,3 +644,35 @@ supported GPU backend; ncnn Vulkan is deferred** (see
 `labview/VULKAN_DECISION.md` for the full measured tables, method, rationale
 and revisit criteria).
 
+## `shm_ocr_read` — AI OCR on IC chip markings (Track B, B8)
+
+Reads text lines (laser marks) from an 8-bit grayscale image using the OCR
+model package registered on the handle. CLFN signature (stdcall):
+
+```
+shm_ocr_read(handle Pointer, gray Array (U8, 1-D flattened), width I32,
+             height I32, step I32, out Cluster) -> I32
+```
+
+- `gray` is the image flattened row-major; `step` = bytes per row
+  (0 = tightly packed = width). Pass an ROI sub-array plus the full-image
+  `step` to read only a region; returned quad coordinates are relative to
+  the passed buffer.
+- `out` is `ShmOcrResult` (1416 bytes): `line_count` I32, `flags` I32
+  (reserved 0), then 16 × `ShmOcrLine` (88 bytes each):
+  `text` 48-byte string (NUL-terminated), `quad` 8 × single — corners
+  TL,TR,BR,BL in image pixels, `conf` single (mean per-character
+  confidence 0..1), `reserved` I32.
+- Lines are sorted top→bottom, left→right. More than 16 detected lines are
+  truncated to the first 16. `line_count = 0` with return 0 means "no text
+  found" (not an error).
+
+Prerequisite: `shm_runtime_load_model(handle, 2 /*OCR*/, dir)` must have
+succeeded on this handle; otherwise the call returns `-7` (SHM_ERR_MODEL).
+There is no silent non-AI fallback. `-8` (SHM_ERR_UNSUPPORTED) when the
+shm.dll build has no ONNX Runtime. Thread-safe on a shared handle.
+
+Model package: kind `"ocr"`, files `textdet.onnx` + `chiprec.onnx`, config
+section `"ocr"` carries charset + stage parameters (see
+`ocr/train/make_package.py` for a generated example).
+
