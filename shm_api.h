@@ -199,8 +199,9 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
  *     SHM_OK with *out_count == 0. Negative returns are reserved for real
  *     failures (bad args, model load, buffer too small, internal, ...).
  *   - Output arrays + counts follow shm_find: caller pre-allocates capacity
- *     max_results, library writes <= max_results entries sorted by confidence
- *     descending, *out_count receives the number written.
+ *     max_results, library writes <= max_results entries (shape matching
+ *     sorted by score descending; code/OCR in decoder order) and *out_count
+ *     receives the number written.
  *
  * String-buffer contract (variable-length text outputs):
  *   Caller provides a contiguous byte buffer of
@@ -422,11 +423,136 @@ SHM_EXPORT int SHM_CALL shm_runtime_load_model(ShmHandle handle, int32_t kind,
 SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
                                               ShmModelInfo* out_info);
 
+/* ---- Track A: 2D code decode (A3) ------------------------------------ */
+/*
+ * shm_code_decode(handle, gray, width, height, step, flags,
+ *                 roi_x, roi_y, roi_width, roi_height, max_results,
+ *                 text_buf, quad_xs, quad_ys, info, out_count)
+ *
+ * Classical QR / DataMatrix (and zxing-cpp 2D formats) decoding.  Every
+ * returned payload has passed the symbology's Reed-Solomon/ECC check; AI
+ * stages (A12) never emit unvalidated text either.  Thread-safe: any number
+ * of threads may call this concurrently on a shared handle.
+ *
+ * Input image: 8-bit grayscale row-major, width/height 1..65535, step = row
+ * stride in bytes (0 = width, else >= width).  A call that finds no code is
+ * SHM_OK with *out_count == 0, never an error.
+ *
+ * ROI: all four values zero = whole image; otherwise roi_width/roi_height
+ * > 0 and the rectangle must lie inside the image.  Returned quads are in
+ * full source-image coordinates.
+ *
+ * flags: bitfield, 0 = defaults (try harder, rotate, invert, downscale on;
+ * format filter QR|DataMatrix):
+ *   SHM_CODE_FLAG_NO_ROTATE     (1<<0) disable 90/180/270 rotation attempts
+ *   SHM_CODE_FLAG_NO_INVERT     (1<<1) disable light-on-dark attempts
+ *   SHM_CODE_FLAG_NO_DOWNSCALE  (1<<2) disable downscaled scan pass
+ *   SHM_CODE_FLAG_FAST          (1<<3) disable try-harder (faster, weaker)
+ *   SHM_CODE_FLAG_PURE          (1<<4) input is a pure/clean symbol image
+ *   bits 8..14                  format filter mask: 0 = default
+ *                               (SHM_CODE_FORMAT_MASK_DEFAULT); else one of
+ *                               SHM_CODE_FORMAT_MASK_* (shifted by
+ *                               SHM_CODE_FLAG_FORMAT_SHIFT)
+ * Unknown/reserved bits are rejected with SHM_ERR_INVALID_ARG.
+ *
+ * max_results: output capacity AND maximum symbols decoded, 1..255.
+ *
+ * Outputs (all caller-allocated, max_results slots each):
+ *   text_buf : max_results * SHM_TEXT_STRIDE bytes, each result written as
+ *              NUL-terminated UTF-8 in its own slot (text_buf + i *
+ *              SHM_TEXT_STRIDE), remainder of the written slot zero-filled.
+ *              If any decoded text does not fit in SHM_TEXT_STRIDE bytes
+ *              including NUL, the call returns SHM_ERR_BUFFER_TOO_SMALL,
+ *              *out_count = 0, and no output is written.
+ *   quad_xs  : max_results * 4 doubles, corner X coordinates; order
+ *              top-left, top-right, bottom-right, bottom-left (result i at
+ *              [i*4 + k]).
+ *   quad_ys  : max_results * 4 doubles, corner Y coordinates, same order.
+ *   info     : max_results ShmCodeInfo (format, orientation, flags, ECC /
+ *              symbol metadata; reserved = 0).  Fixed-width metadata strings
+ *              are truncated with NUL if longer than their field.
+ *   out_count: number of results written (0..max_results); set to 0 on any
+ *              error.  Results are in decoder order.
+ *
+ * Returns SHM_OK, SHM_ERR_INVALID_HANDLE, SHM_ERR_INVALID_ARG,
+ * SHM_ERR_BUFFER_TOO_SMALL, or SHM_ERR_INTERNAL.  Error detail via
+ * shm_last_error().  No C++ exception crosses the DLL boundary.
+ */
+
+/* 2D symbologies (ShmCodeInfo.format) */
+#define SHM_CODE_FORMAT_UNKNOWN 0
+#define SHM_CODE_FORMAT_QR 1
+#define SHM_CODE_FORMAT_DATAMATRIX 2
+#define SHM_CODE_FORMAT_MICRO_QR 3
+#define SHM_CODE_FORMAT_RMQR 4
+#define SHM_CODE_FORMAT_AZTEC 5
+#define SHM_CODE_FORMAT_PDF417 6
+#define SHM_CODE_FORMAT_MAXICODE 7
+
+/* Format filter mask bits (order matches SHM_CODE_FORMAT_* - 1) */
+#define SHM_CODE_FORMAT_MASK_QR (1u << 0)
+#define SHM_CODE_FORMAT_MASK_DATAMATRIX (1u << 1)
+#define SHM_CODE_FORMAT_MASK_MICRO_QR (1u << 2)
+#define SHM_CODE_FORMAT_MASK_RMQR (1u << 3)
+#define SHM_CODE_FORMAT_MASK_AZTEC (1u << 4)
+#define SHM_CODE_FORMAT_MASK_PDF417 (1u << 5)
+#define SHM_CODE_FORMAT_MASK_MAXICODE (1u << 6)
+#define SHM_CODE_FORMAT_MASK_ALL 0x7Fu
+#define SHM_CODE_FORMAT_MASK_DEFAULT (SHM_CODE_FORMAT_MASK_QR | SHM_CODE_FORMAT_MASK_DATAMATRIX)
+
+/* shm_code_decode flags (input) */
+#define SHM_CODE_FLAG_NO_ROTATE (1u << 0)
+#define SHM_CODE_FLAG_NO_INVERT (1u << 1)
+#define SHM_CODE_FLAG_NO_DOWNSCALE (1u << 2)
+#define SHM_CODE_FLAG_FAST (1u << 3)
+#define SHM_CODE_FLAG_PURE (1u << 4)
+#define SHM_CODE_FLAG_FORMAT_SHIFT 8
+#define SHM_CODE_FLAG_FORMAT_MASK (0x7Fu << SHM_CODE_FLAG_FORMAT_SHIFT)
+
+/* ShmCodeInfo.flags (output) */
+#define SHM_CODE_INFO_INVERTED (1u << 0)    /* symbol read inverted */
+#define SHM_CODE_INFO_MIRRORED (1u << 1)    /* symbol read mirrored */
+#define SHM_CODE_INFO_HAS_ECI (1u << 2)     /* ECI designator present */
+#define SHM_CODE_INFO_READER_INIT (1u << 3) /* reader-initialisation symbol */
+#define SHM_CODE_INFO_HAS_SEQUENCE (1u << 4) /* structured-append symbol */
+
+#define SHM_CODE_EC_LEVEL_LEN 8
+#define SHM_CODE_VERSION_LEN 8
+#define SHM_CODE_SYMBOLOGY_ID_LEN 8
+#define SHM_CODE_CONTENT_TYPE_LEN 16
+#define SHM_CODE_SEQUENCE_ID_LEN 64
+
+typedef struct ShmCodeInfo
+{
+    int32_t format;                     /* offset 0:  SHM_CODE_FORMAT_* */
+    int32_t orientation;                /* offset 4:  degrees (-180..180) */
+    uint32_t flags;                     /* offset 8:  SHM_CODE_INFO_* */
+    int32_t sequence_index;             /* offset 12: structured append index, -1 none */
+    int32_t sequence_size;              /* offset 16: structured append count, -1 none */
+    int32_t reserved;                   /* offset 20: 0 */
+    char ec_level[SHM_CODE_EC_LEVEL_LEN];               /* offset 24: QR "L"/"M"/"Q"/"H", DM "" */
+    char version[SHM_CODE_VERSION_LEN];                 /* offset 32: symbol version */
+    char symbology_identifier[SHM_CODE_SYMBOLOGY_ID_LEN]; /* offset 40: e.g. "]Q1", "]d1" */
+    char content_type[SHM_CODE_CONTENT_TYPE_LEN];       /* offset 48: "Text"/"Binary"/... */
+    char sequence_id[SHM_CODE_SEQUENCE_ID_LEN];         /* offset 64: structured append id */
+} ShmCodeInfo;
+
+SHM_EXPORT int SHM_CALL shm_code_decode(ShmHandle handle,
+                                        const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                        int32_t flags,
+                                        int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                        int32_t max_results,
+                                        char* text_buf,
+                                        double* quad_xs, double* quad_ys,
+                                        ShmCodeInfo* info,
+                                        int32_t* out_count);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
 static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed");
 static_assert(sizeof(ShmModelInfo) == 692, "ShmModelInfo ABI layout changed");
+static_assert(sizeof(ShmCodeInfo) == 128, "ShmCodeInfo ABI layout changed");
 }
 #endif
 

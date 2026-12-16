@@ -15,10 +15,25 @@ Implemented files:
   max_symbols, try_harder/rotate/invert/downscale/is_pure; no exception escapes.
 - `code_decode_test.cpp` -> `shm_code_probe` (A2 probe: 60 checks across QR
   versions/ECC, DataMatrix sizes, ROI, rotation/inversion, multi-symbol, invalid
-  args). A3 will add public `shm_code_*` tests through `shm.dll`.
+  args).
+- `code_api.cpp` + public declarations in `shm_api.h` (A3): `__stdcall`
+  `shm_code_decode(handle, gray, w, h, step, flags, roi_x, roi_y, roi_w,
+  roi_h, max_results, text_buf, quad_xs, quad_ys, info, out_count)`. Flags:
+  NO_ROTATE/NO_INVERT/NO_DOWNSCALE/FAST/PURE + format mask in bits 8..14
+  (0 = QR|DataMatrix). Outputs: UTF-8 text slots (`max_results *
+  SHM_TEXT_STRIDE`; overflow -> `SHM_ERR_BUFFER_TOO_SMALL`, out_count=0,
+  no partial writes), per-result quad TL/TR/BR/BL double arrays,
+  fixed-layout `ShmCodeInfo` (128 bytes: format, orientation, flags,
+  sequence index/size/id, EC level, version, symbology identifier,
+  content type), out_count=0 on all errors, error text via
+  `shm_last_error()`, no exception across DLL. Thread-safe on a shared handle.
+- `code_api_test.cpp` -> `shm_code_api_test` (A3 public API test, links only
+  `shm.dll` + `shm_api.h`, 76 checks: validation/errors, QR/DM metadata, text
+  buffer overflow bounds, ROI translation, flags, two-symbol capacity, padded
+  raw stride).
 
 Planned files: `code_grade.h/.cpp`, `code_verify.h/.cpp`, `code_pipeline.h/.cpp`
-(AI stages), plus public C API in `shm_api.h` (A3) and test/harness extensions.
+(AI stages), plus test/harness extensions.
 
 Depends on `ai/` (runtime probe, device select, ORT session manager, model loader);
 vendor decoder lives in `third_party/zxing/` (A1, v2.3.0 readers core).
