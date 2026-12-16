@@ -28,9 +28,10 @@ Implemented files:
   content type), out_count=0 on all errors, error text via
   `shm_last_error()`, no exception across DLL. Thread-safe on a shared handle.
 - `code_api_test.cpp` -> `shm_code_api_test` (A3 public API test, links only
-  `shm.dll` + `shm_api.h`, 76 checks: validation/errors, QR/DM metadata, text
+  `shm.dll` + `shm_api.h`, 82 checks: validation/errors, QR/DM metadata, text
   buffer overflow bounds, ROI translation, flags, two-symbol capacity, padded
-  raw stride).
+  raw stride; A4 adds 4-code frames, ROI cropping of multi-symbol scenes, and
+  8-thread × 50-iteration concurrent decode on a shared handle).
 
 Planned files: `code_grade.h/.cpp`, `code_verify.h/.cpp`, `code_pipeline.h/.cpp`
 (AI stages), plus test/harness extensions.

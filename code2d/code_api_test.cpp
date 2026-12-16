@@ -4,7 +4,9 @@
  * Links against shm.dll through only the public shm_api.h and exercises
  * shm_code_decode end-to-end: handle/argument validation, QR and DataMatrix
  * decode + ECC metadata, text-buffer contract, ROI translation, flags,
- * multi-symbol capacity, padded raw stride, and error text.
+ * multi-symbol capacity, padded raw stride, error text, N-code frames,
+ * ROI cropping of multi-symbol scenes, and concurrent decode on a shared
+ * handle (A4).
  */
 #include "shm_api.h"
 
@@ -13,11 +15,13 @@
 #include <opencv2/objdetect.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -184,6 +188,17 @@ void center_of(const Buffers &b, int i, double *cx, double *cy)
 bool starts_with(const char *s, const char *prefix)
 {
     return std::strncmp(s, prefix, std::strlen(prefix)) == 0;
+}
+
+bool has_payload(const Buffers &b, const std::string &payload)
+{
+    for (int i = 0; i < b.count; ++i)
+    {
+        if (std::strcmp(b.text.data() + static_cast<size_t>(i) * SHM_TEXT_STRIDE,
+                        payload.c_str()) == 0)
+            return true;
+    }
+    return false;
 }
 
 bool last_error_nonempty()
@@ -590,6 +605,79 @@ int main()
                                  &b.count);
         check(rc == SHM_OK && b.count == 1 && slot_text_is(b, 0, payload.c_str()),
               "padded-stride image decodes with step=padded.step");
+    }
+
+    std::cout << "[A4] N-code frames + ROI cropping\n";
+    {
+        const std::vector<std::string> payloads = {"A4-M0", "A4-M1", "A4-M2", "A4-M3"};
+        const cv::Point pos[4] = {cv::Point(20, 20), cv::Point(220, 20), cv::Point(20, 220),
+                                  cv::Point(220, 220)};
+        cv::Mat canvas(400, 400, CV_8UC1, cv::Scalar(255));
+        for (int i = 0; i < 4; ++i)
+        {
+            cv::Mat qr = make_qr(payloads[i], 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 3);
+            qr.copyTo(canvas(cv::Rect(pos[i].x, pos[i].y, qr.cols, qr.rows)));
+        }
+
+        Buffers all(4);
+        int rc = decode_mat(h, canvas, 0, 0, 0, 0, 0, all);
+        check(rc == SHM_OK && all.count == 4, "four QR codes decoded with max_results=4");
+        bool all_present = all.count == 4;
+        for (const auto &p : payloads)
+        {
+            if (!has_payload(all, p))
+                all_present = false;
+        }
+        check(all_present, "all four payloads present");
+
+        Buffers top(2);
+        rc = decode_mat(h, canvas, 0, 0, 0, 400, 160, top);
+        check(rc == SHM_OK && top.count == 2 && has_payload(top, payloads[0]) &&
+                  has_payload(top, payloads[1]),
+              "top ROI crops to the two top codes");
+
+        Buffers left(2);
+        rc = decode_mat(h, canvas, 0, 0, 0, 160, 400, left);
+        check(rc == SHM_OK && left.count == 2 && has_payload(left, payloads[0]) &&
+                  has_payload(left, payloads[2]),
+              "left ROI crops to the two left codes");
+
+        Buffers cap2(2);
+        rc = decode_mat(h, canvas, 0, 0, 0, 0, 0, cap2);
+        check(rc == SHM_OK && cap2.count == 2, "max_results=2 limits a four-code frame to two");
+    }
+
+    std::cout << "[A4] concurrent decode on shared handle\n";
+    {
+        cv::Mat qr1 = make_qr("A4-CONC-L", 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 3);
+        cv::Mat qr2 = make_qr("A4-CONC-R", 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 3);
+        cv::Mat canvas(160, 300, CV_8UC1, cv::Scalar(255));
+        qr1.copyTo(canvas(cv::Rect(16, 36, qr1.cols, qr1.rows)));
+        qr2.copyTo(canvas(cv::Rect(168, 36, qr2.cols, qr2.rows)));
+
+        const int threads = 8;
+        const int iterations = 50;
+        std::atomic<int> errors{0};
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (int t = 0; t < threads; ++t)
+        {
+            workers.emplace_back([&]() {
+                Buffers b(2);
+                for (int i = 0; i < iterations; ++i)
+                {
+                    const int rc = decode_mat(h, canvas, 0, 0, 0, 0, 0, b);
+                    if (rc != SHM_OK || b.count != 2 || !has_payload(b, "A4-CONC-L") ||
+                        !has_payload(b, "A4-CONC-R"))
+                    {
+                        ++errors;
+                    }
+                }
+            });
+        }
+        for (auto &th : workers)
+            th.join();
+        check(errors.load() == 0, "8 threads x 50 concurrent decodes on one handle, all correct");
     }
 
     shm_destroy(h);
