@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "kind": "code2d",
+  "name": "code2d-quad-det",
+  "version": "0.1.0-synth",
+  "files": [
+    {
+      "path": "detector.onnx",
+      "sha256": "068db9534aa698552d1bff695076b0536e7021263d6b97953e7165fed5606367",
+      "size": 694292
+    }
+  ],
+  "config": {
+    "detector": {
+      "model_file": "detector.onnx",
+      "input_size": [
+        320,
+        320
+      ],
+      "mean": 0.5,
+      "std": 0.5,
+      "output_mode": "probmap",
+      "box_thresh": 0.3,
+      "min_area_frac": 0.0005,
+      "max_quads": 8
+    },
+    "prefilter": "none",
+    "rectify_px": 320
+  }
+}

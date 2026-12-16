@@ -1,0 +1,30 @@
+# shm_code_matrix A5 synthetic stress matrix
+timestamp=2026-12-16T14:37:05Z
+condition_order=clean rotate_15 rotate_45 perspective blur_3 blur_5 noise_sigma10 low_contrast blur3_noise8
+args=variants=16 conditions=9 repeats=3
+matrix_row variant='QR v1-L' read=8/9 results=111011111 latency_ms=0.190 0.285 0.393 0.292 0.263 0.270 0.196 0.309 0.315
+matrix_row variant='QR v1-M' read=8/9 results=111011111 latency_ms=0.199 0.233 0.292 0.315 0.261 0.241 0.185 0.169 0.304
+matrix_row variant='QR v1-H' read=9/9 results=111111111 latency_ms=0.197 0.271 0.329 0.204 0.233 0.242 0.181 0.208 0.174
+matrix_row variant='QR v3-M' read=9/9 results=111111111 latency_ms=0.256 0.362 0.569 0.264 0.350 0.331 0.278 0.258 0.297
+matrix_row variant='QR v5-Q' read=9/9 results=111111111 latency_ms=0.351 0.708 0.774 0.436 0.495 0.497 0.464 0.350 0.437
+matrix_row variant='QR v7-H' read=9/9 results=111111111 latency_ms=0.723 1.124 1.541 0.669 0.542 0.725 0.610 0.598 0.675
+matrix_row variant='DM 10x10' read=9/9 results=111111111 latency_ms=0.153 0.200 0.299 0.163 0.182 0.223 0.169 0.139 0.170
+matrix_row variant='DM 12x12' read=9/9 results=111111111 latency_ms=0.201 0.321 0.276 0.158 0.173 0.300 0.183 0.159 0.138
+matrix_row variant='DM 14x14' read=9/9 results=111111111 latency_ms=0.144 0.279 0.327 0.219 0.193 0.241 0.161 0.138 0.212
+matrix_row variant='DM 16x16' read=9/9 results=111111111 latency_ms=0.167 0.322 0.410 0.186 0.232 0.254 0.191 0.175 0.210
+matrix_row variant='DM 18x18' read=9/9 results=111111111 latency_ms=0.230 0.307 0.431 0.303 0.268 0.332 0.267 0.189 0.214
+matrix_row variant='DM 20x20' read=9/9 results=111111111 latency_ms=0.226 0.328 0.404 0.328 0.286 0.331 0.241 0.206 0.272
+matrix_row variant='DM 22x22' read=9/9 results=111111111 latency_ms=0.318 0.411 0.484 0.266 0.343 0.398 0.256 0.220 0.262
+matrix_row variant='DM 24x24' read=9/9 results=111111111 latency_ms=0.245 0.411 0.492 0.279 0.347 0.295 0.309 0.281 0.295
+matrix_row variant='DM 26x26' read=9/9 results=111111111 latency_ms=0.281 0.453 0.551 0.417 0.305 0.312 0.302 0.272 0.288
+matrix_row variant='DM 32x32' read=9/9 results=111111111 latency_ms=0.465 0.669 0.792 0.420 0.343 0.455 0.432 0.348 0.435
+condition_summary condition=clean total=16 read=16 rate=100.0
+condition_summary condition=rotate_15 total=16 read=16 rate=100.0
+condition_summary condition=rotate_45 total=16 read=16 rate=100.0
+condition_summary condition=perspective total=16 read=14 rate=87.5
+condition_summary condition=blur_3 total=16 read=16 rate=100.0
+condition_summary condition=blur_5 total=16 read=16 rate=100.0
+condition_summary condition=noise_sigma10 total=16 read=16 rate=100.0
+condition_summary condition=low_contrast total=16 read=16 rate=100.0
+condition_summary condition=blur3_noise8 total=16 read=16 rate=100.0
+overall total=144 read=142 rate=98.6 clean_failures=0 api_errors=0 status=PASS

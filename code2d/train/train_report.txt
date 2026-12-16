@@ -1,0 +1,26 @@
+A11 quad-detector training report
+generated_by=code2d/train/train.py epochs=60 batch=8 lr=0.002
+model=detector.onnx bytes=694292 sha256=068db9534aa698552d1bff695076b0536e7021263d6b97953e7165fed5606367
+train_frames=160 eval_frames=160 (held-out variants, never seen in training)
+train_seconds=454
+detection eval: 152 positive frames, 8 negative frames, IoU match >= 0.5
+false positives on negatives: 0/8
+  condition=blur3_noise8         frames=8 located=8 (100%) meanIoU=0.961
+  condition=blur_3               frames=8 located=8 (100%) meanIoU=0.961
+  condition=blur_5               frames=8 located=8 (100%) meanIoU=0.961
+  condition=clean                frames=16 located=16 (100%) meanIoU=0.960
+  condition=defocus_7            frames=8 located=8 (100%) meanIoU=0.961
+  condition=dot_matrix           frames=8 located=8 (100%) meanIoU=0.963
+  condition=glare                frames=8 located=8 (100%) meanIoU=0.953
+  condition=low_contrast         frames=8 located=8 (100%) meanIoU=0.838
+  condition=low_res_x3           frames=8 located=8 (100%) meanIoU=0.963
+  condition=motion_blur_9        frames=8 located=8 (100%) meanIoU=0.950
+  condition=noise_sigma10        frames=8 located=8 (100%) meanIoU=0.960
+  condition=perspective          frames=8 located=8 (100%) meanIoU=0.957
+  condition=perspective_strong   frames=8 located=8 (100%) meanIoU=0.922
+  condition=print_bleed          frames=8 located=8 (100%) meanIoU=0.937
+  condition=rotate_15            frames=8 located=8 (100%) meanIoU=0.954
+  condition=rotate_45            frames=8 located=0 (0%) meanIoU=0.468
+  condition=speckle              frames=8 located=8 (100%) meanIoU=0.938
+  condition=speckle_glare        frames=8 located=8 (100%) meanIoU=0.958
+  TOTAL frames=152 located=144 (94.7%) meanIoU=0.922

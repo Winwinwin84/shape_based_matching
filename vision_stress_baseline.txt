@@ -1,0 +1,13 @@
+# shm_vision_stress baseline log (CORE C10 skeleton)
+timestamp=2026-12-16T12:59:56Z
+host=DESKTOP-7EI6GQ6
+args=frames=60 warmup=5 workers=1 device=auto scene=1024x768
+stage=runtime_probe status=pass samples=60 errors=0 p50_ms=8.229 p90_ms=9.568 p99_ms=777.452 mean_ms=39.731
+runtime_info has_nvidia_gpu=1 gpu_count=1 gpu_inference_available=0 active_device=1 active_gpu_index=-1 active_ep=cpu driver=595.79 reason='bundled onnxruntime.dll is CPU-only (no CUDA provider; deploy GPU ORT 1.32.0)'
+stage=device_select status=pass requested=auto rc=0 warm_ms=8.48 error=''
+stage=match_find status=pass workers=1 calls=60 errors=0 warmup_errors=0 wall_ms=1579.96 throughput_fps=37.98 p50_ms=25.760 p90_ms=27.932 p99_ms=33.865 mean_ms=26.325 min_ms=24.360 max_ms=38.394 matches=2 scene=1024x768 template=128x128 error=''
+stage=code_decode status=skipped reason="Track A shm_code_decode not available in this build"
+stage=ocr_read status=skipped reason="Track B shm_ocr_read not available in this build"
+memory working_set_mb=66.5
+gpu has_nvidia_gpu=1 gpu_inference_available=0 free_vram_mb=7956 active_ep=cpu
+result=PASS stages_pass=3 stages_fail=0

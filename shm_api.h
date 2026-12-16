@@ -49,6 +49,10 @@ typedef void* ShmHandle;
 #define SHM_ERR_IO (-4)             /* save/load failure */
 #define SHM_ERR_NOT_TRAINED (-5)    /* find() called on a handle with no templates */
 #define SHM_ERR_INTERNAL (-6)       /* unexpected internal error (see shm_last_error) */
+#define SHM_ERR_MODEL (-7)          /* model/config missing, invalid or version mismatch */
+#define SHM_ERR_UNSUPPORTED (-8)    /* option or format not supported by this build */
+#define SHM_ERR_DEVICE (-9)         /* requested device unavailable or init failed */
+#define SHM_ERR_BUFFER_TOO_SMALL (-10) /* caller-provided output buffer too small */
 
 /*
  * Create an empty matcher instance.
@@ -316,8 +320,517 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
  * call before shm_add_template / shm_train_from_samples.
  */
 SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable);
+/* ======================================================================
+ * Vision module conventions (code2d + OCR/OCV)  — CODE_OCR_ROADMAP.md
+ * ======================================================================
+ * Function namespaces (all __stdcall, flat C, no exceptions across DLL):
+ *   shm_runtime_*  shared CORE: runtime probe, device selection (both tracks)
+ *   shm_code_*     Track A: shm_code_decode, shm_code_grade, shm_code_verify
+ *   shm_ocr_*      Track B: shm_ocr_read, shm_ocr_verify
+ * Existing shm_* (matching) functions are unchanged.
+ *
+ * Common rules:
+ *   - Images are 8-bit grayscale, row-major, as for shm_find (IMAQ mono8
+ *     pixel pointer or packed U8 array). step = 0 means tightly packed.
+ *   - A decode/read call that finds nothing is NOT an error: it returns
+ *     SHM_OK with *out_count == 0. Negative returns are reserved for real
+ *     failures (bad args, model load, buffer too small, internal, ...).
+ *   - Output arrays + counts follow shm_find: caller pre-allocates capacity
+ *     max_results, library writes <= max_results entries (shape matching
+ *     sorted by score descending; code/OCR in decoder order) and *out_count
+ *     receives the number written.
+ *
+ * String-buffer contract (variable-length text outputs):
+ *   Caller provides a contiguous byte buffer of
+ *       max_results * SHM_TEXT_STRIDE  bytes
+ *   The library writes each result as a NUL-terminated string at slot
+ *       text_buf + i * SHM_TEXT_STRIDE   (i = 0 .. out_count-1)
+ *   and zero-fills the remainder of each slot. Text is ASCII/UTF-8.
+ *   If any output string (including its NUL terminator) does not fit in
+ *   SHM_TEXT_STRIDE bytes, the call returns SHM_ERR_BUFFER_TOO_SMALL and
+ *   *out_count is 0 (caller may then retry with a larger stride if the API
+ *   accepts one, or the payload is rejected as out of contract).
+ *   LabVIEW: allocate a pre-sized U8 array of max_results * SHM_TEXT_STRIDE
+ *   bytes and pass its data pointer ("Array Data Pointer" / Initialize Array).
+ *
+ * Unified verification result (shared by shm_code_verify and shm_ocr_verify):
+ *   state         SHM_VERIFY_PASS   read and matches the expected pattern
+ *                 SHM_VERIFY_FAIL   read clearly, does NOT match the pattern
+ *                 SHM_VERIFY_REJECT could not read with confidence (quality)
+ *   score         0..100 similarity/match score of the best match
+ *   length        number of characters compared (0 if unreadable)
+ *   mismatch_count / first_mismatch  positional differences vs pattern
+ *                 (first_mismatch is 0-based, -1 when none)
+ *   expected/actual  NUL-terminated strings (actual is the read text; may be
+ *                 empty on REJECT)
+ *   'expected' stores the pattern that was verified against; '*' and '?'
+ *   wildcards are expanded against 'actual' before comparison so per-position
+ *   mismatch indices refer to the compared string positions.
+ *   Layout is fixed and naturally aligned (no compiler padding; see
+ *   static_assert in this header). 1044 bytes. LabVIEW reads it via a
+ *   flattened top-level cluster or a byte buffer + field offsets.
+ *
+ * Device selection modes (shm_runtime_*):
+ *   SHM_DEVICE_AUTO  auto-detect: GPU if usable, else CPU (default)
+ *   SHM_DEVICE_CPU   force CPU (bit-reproducible on every machine)
+ *   SHM_DEVICE_GPU   use GPU index selected via API device_index parameter
+ *                    (valid only when shm_runtime_info reports it usable;
+ *                    open failure returns SHM_ERR_DEVICE instead of silently
+ *                    falling back when explicitly requested)
+ * ====================================================================== */
+
+#define SHM_TEXT_STRIDE 512
+#define SHM_VERSION_STRING "shm vision-core 1" /* bumped only when conventions change */
+
+#define SHM_DEVICE_AUTO 0
+#define SHM_DEVICE_CPU 1
+#define SHM_DEVICE_GPU 2
+
+#define SHM_VERIFY_PASS 0
+#define SHM_VERIFY_FAIL 1
+#define SHM_VERIFY_REJECT 2
+
+typedef struct ShmVerifyResult
+{
+    int32_t state;          /* SHM_VERIFY_* (offset 0) */
+    float score;            /* 0..100 match confidence (offset 4) */
+    int32_t length;         /* characters compared (offset 8) */
+    int32_t mismatch_count; /* positional differences (offset 12) */
+    int32_t first_mismatch; /* 0-based position, -1 if none (offset 16) */
+    char expected[SHM_TEXT_STRIDE]; /* pattern / expected payload (offset 20) */
+    char actual[SHM_TEXT_STRIDE];   /* read / decoded text (offset 532) */
+} ShmVerifyResult;
+
+/* ---- Runtime probe (CORE C4) ----------------------------------------- */
+
+#define SHM_RUNTIME_MAX_GPUS 8
+#define SHM_RUNTIME_GPU_NAME_LEN 64
+#define SHM_RUNTIME_DRIVER_LEN 32
+#define SHM_RUNTIME_EP_LEN 32
+#define SHM_RUNTIME_REASON_LEN 128
+
+typedef struct ShmGpuInfo
+{
+    char name[SHM_RUNTIME_GPU_NAME_LEN]; /* e.g. "NVIDIA GeForce RTX 4060 Laptop GPU" */
+    int32_t compute_major;               /* compute capability, e.g. 8 */
+    int32_t compute_minor;               /* e.g. 9 */
+    uint64_t total_vram_mb;              /* device memory, MiB (0 if unknown) */
+    uint64_t free_vram_mb;               /* free device memory, MiB (0 if unknown) */
+} ShmGpuInfo;
+
+typedef struct ShmRuntimeInfo
+{
+    int32_t has_nvidia_gpu;          /* 1 if nvcuda.dll usable and >=1 CUDA device */
+    int32_t gpu_count;               /* 0..SHM_RUNTIME_MAX_GPUS */
+    int32_t gpu_inference_available; /* 1 if a GPU inference runtime is usable right now */
+    int32_t active_device;           /* SHM_DEVICE_CPU or SHM_DEVICE_GPU (what AUTO would pick) */
+    int32_t active_gpu_index;        /* -1 when active_device == SHM_DEVICE_CPU */
+    char driver_version[SHM_RUNTIME_DRIVER_LEN]; /* e.g. "551.86" */
+    char active_ep[SHM_RUNTIME_EP_LEN];          /* execution provider name: "cpu", "cuda", ... */
+    char fallback_reason[SHM_RUNTIME_REASON_LEN];/* "" when GPU active, else why not */
+    ShmGpuInfo gpus[SHM_RUNTIME_MAX_GPUS];
+} ShmRuntimeInfo;
+
+/*
+ * Probe acceleration devices (no handle required, thread-safe, callable before
+ * shm_create). Never throws, never fails hard: fills *out_info with zeros /
+ * gpu_count=0 / active_device=SHM_DEVICE_CPU + a fallback_reason on CPU-only
+ * machines where nvcuda.dll is absent. Requires only the NVIDIA display
+ * driver (no CUDA toolkit); never creates a CUDA context.
+ * Returns SHM_OK or SHM_ERR_INVALID_ARG (out_info == NULL).
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_info(ShmRuntimeInfo* out_info);
+
+/*
+ * Select the compute device for the AI-enhanced vision modules (2D decode,
+ * OCR/OCV) on this handle. Shape matching (shm_find) always stays on CPU.
+ *
+ * Per-instance, callable any time, NOT stored in model files; the selection
+ * survives shm_load()/shm_clear(). Default after shm_create(): SHM_DEVICE_AUTO
+ * (GPU used only when the GPU inference runtime is usable, else CPU).
+ *
+ *   mode         SHM_DEVICE_AUTO (0): GPU if usable, silently falls back to
+ *                CPU — never fails because of a missing/unusable GPU.
+ *                SHM_DEVICE_CPU  (1): force CPU (bit-reproducible).
+ *                SHM_DEVICE_GPU  (2): require GPU `device_index`; returns
+ *                SHM_ERR_DEVICE and leaves the previous selection untouched
+ *                if the GPU, index, or inference runtime is unusable.
+ *   device_index 0-based GPU index; used only for SHM_DEVICE_GPU (must be
+ *                < ShmRuntimeInfo.gpu_count), ignored otherwise.
+ *
+ * Warm-up (session/runtime initialization) happens inside this call when a
+ * GPU is selected, never inside a per-frame decode/OCR call.
+ */
+SHM_EXPORT int SHM_CALL shm_set_device(ShmHandle handle, int32_t mode, int32_t device_index);
+
+/* ---- Versioned model package loader (CORE C7) -------------------------- */
+/*
+ * Shared by Track A (code2d) and Track B (ocr). A model package is a
+ * directory containing "manifest.json" plus the files it lists:
+ *
+ *   <model_dir>/manifest.json
+ *   <model_dir>/<file listed in manifest.json> ...
+ *
+ * Manifest schema 1 (UTF-8 JSON object):
+ *   {
+ *     "schema": 1,                  required integer (current schema = 1)
+ *     "kind": "code2d" | "ocr",     required string (SHM_MODEL_KIND_*)
+ *     "name": "chip-ocr-v1",        required non-empty, <= 63 bytes
+ *     "version": "1.0.0",           required non-empty, <= 31 bytes
+ *     "min_runtime": 1,             optional integer >= 1 (default 1; must be
+ *                                   <= SHM_MODEL_RUNTIME_VERSION)
+ *     "files": [                    required non-empty array
+ *       { "path": "rec.onnx",       required relative path (no .., no drive)
+ *         "sha256": "<64 hex>",     required SHA-256 of the file
+ *         "size": 123456 }          required exact byte size
+ *     ],
+ *     "config": { ... }             optional object, free-form model config
+ *   }
+ * Unknown top-level keys are ignored for forward compatibility. Validation
+ * checks the manifest, every listed file's presence, size and SHA-256, and
+ * that config/name/version are well-formed.
+ *
+ * Default package location (when model_dir is NULL or ""):
+ *   <directory of shm.dll>/models/code2d   or   .../models/ocr
+ *
+ * Errors: SHM_ERR_MODEL for missing/invalid manifest, wrong kind, missing
+ * file, size/checksum mismatch, bad paths; SHM_ERR_UNSUPPORTED when the
+ * manifest schema or min_runtime is newer than this build supports;
+ * SHM_ERR_INVALID_ARG / SHM_ERR_INVALID_HANDLE for bad arguments.
+ * Human-readable reason is always available from shm_last_error().
+ */
+
+#define SHM_MODEL_KIND_ANY 0     /* validate/expected-kind wildcard only */
+#define SHM_MODEL_KIND_CODE2D 1
+#define SHM_MODEL_KIND_OCR 2
+
+#define SHM_MODEL_SCHEMA_VERSION 1  /* manifest schema this build understands */
+#define SHM_MODEL_RUNTIME_VERSION 1 /* min_runtime ceiling of this build */
+
+#define SHM_MODEL_NAME_LEN 64
+#define SHM_MODEL_VERSION_LEN 32
+#define SHM_MODEL_PATH_LEN 512
+#define SHM_MODEL_SHA256_LEN 65 /* 64 hex chars + NUL */
+
+typedef struct ShmModelInfo
+{
+    int32_t kind;                               /* offset 0: SHM_MODEL_KIND_* */
+    int32_t schema_version;                     /* offset 4: manifest schema */
+    int32_t file_count;                         /* offset 8: verified files */
+    int32_t reserved;                           /* offset 12: 0 */
+    char name[SHM_MODEL_NAME_LEN];              /* offset 16: manifest name */
+    char version[SHM_MODEL_VERSION_LEN];        /* offset 80: manifest version */
+    char dir[SHM_MODEL_PATH_LEN];               /* offset 112: canonical dir */
+    char manifest_sha256[SHM_MODEL_SHA256_LEN]; /* offset 624: manifest.json digest */
+} ShmModelInfo;
+
+/*
+ * Validate a model package without a handle (startup / diagnostics).
+ * model_dir: package directory (NULL or "" = default location for
+ *            expected_kind; not allowed when expected_kind is ANY).
+ * expected_kind: SHM_MODEL_KIND_ANY (0), SHM_MODEL_KIND_CODE2D (1) or
+ *            SHM_MODEL_KIND_OCR (2). A mismatch with manifest kind is
+ *            SHM_ERR_MODEL. Fills *out_info on success (zeroed on failure).
+ * Returns SHM_OK or a negative error code; reason in shm_last_error().
+ * Thread-safe; may be called before shm_create().
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_validate_model(const char* model_dir,
+                                                   int32_t expected_kind,
+                                                   ShmModelInfo* out_info);
+
+/*
+ * Validate and register a model package for AI modules on this handle.
+ * kind: SHM_MODEL_KIND_CODE2D or SHM_MODEL_KIND_OCR (ANY is rejected).
+ * model_dir: package directory; NULL or "" selects the default location
+ *            (<shm.dll dir>/models/<kind>).
+ * On success the previous package of the same kind is replaced; packages of
+ * the other kind are untouched. On failure the previous package stays.
+ * The registration persists across shm_load()/shm_clear() (shape matching
+ * model files do not affect AI model packages). Thread-safe.
+ * Returns SHM_OK or a negative error code; reason in shm_last_error().
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_load_model(ShmHandle handle, int32_t kind,
+                                               const char* model_dir);
+
+/*
+ * Query the model package currently registered on this handle for kind.
+ * Fills *out_info (zeroed if none). Returns SHM_OK, SHM_ERR_MODEL when no
+ * package of that kind is registered, or invalid handle/arg/kind errors.
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
+                                              ShmModelInfo* out_info);
+
+/* ---- Track A: 2D code decode (A3) ------------------------------------ */
+/*
+ * shm_code_decode(handle, gray, width, height, step, flags,
+ *                 roi_x, roi_y, roi_width, roi_height, max_results,
+ *                 text_buf, quad_xs, quad_ys, info, out_count)
+ *
+ * Classical QR / DataMatrix (and zxing-cpp 2D formats) decoding.  Every
+ * returned payload has passed the symbology's Reed-Solomon/ECC check; AI
+ * stages (A12) never emit unvalidated text either.  Thread-safe: any number
+ * of threads may call this concurrently on a shared handle.
+ *
+ * Input image: 8-bit grayscale row-major, width/height 1..65535, step = row
+ * stride in bytes (0 = width, else >= width).  A call that finds no code is
+ * SHM_OK with *out_count == 0, never an error.
+ *
+ * ROI: all four values zero = whole image; otherwise roi_width/roi_height
+ * > 0 and the rectangle must lie inside the image.  Returned quads are in
+ * full source-image coordinates.
+ *
+ * flags: bitfield, 0 = defaults (try harder, rotate, invert, downscale on;
+ * format filter QR|DataMatrix):
+ *   SHM_CODE_FLAG_NO_ROTATE     (1<<0) disable 90/180/270 rotation attempts
+ *   SHM_CODE_FLAG_NO_INVERT     (1<<1) disable light-on-dark attempts
+ *   SHM_CODE_FLAG_NO_DOWNSCALE  (1<<2) disable downscaled scan pass
+ *   SHM_CODE_FLAG_FAST          (1<<3) disable try-harder (faster, weaker)
+ *   SHM_CODE_FLAG_PURE          (1<<4) input is a pure/clean symbol image
+ *   SHM_CODE_FLAG_AI            (1<<5) enable the AI localisation stage: when
+ *                               the classical full-frame decode reads nothing,
+ *                               the loaded code2d model package's detector
+ *                               localises candidate symbols, each candidate is
+ *                               perspective-rectified and decoded, and quads
+ *                               are mapped back to source coordinates.
+ *                               Requires a code2d model package
+ *                               (shm_runtime_load_model); without one the
+ *                               call fails with SHM_ERR_MODEL
+ *                               (-7) — there is no silent fallback.  Results
+ *                               produced through this stage carry
+ *                               SHM_CODE_INFO_AI_LOCALISED.
+ *   SHM_CODE_FLAG_AI_ONLY       (1<<6) AI stage only: skip the classical
+ *                               full-frame attempt (implies SHM_CODE_FLAG_AI)
+ *   bits 8..14                  format filter mask: 0 = default
+ *                               (SHM_CODE_FORMAT_MASK_DEFAULT); else one of
+ *                               SHM_CODE_FORMAT_MASK_* (shifted by
+ *                               SHM_CODE_FLAG_FORMAT_SHIFT)
+ * Unknown/reserved bits are rejected with SHM_ERR_INVALID_ARG.
+ *
+ * max_results: output capacity AND maximum symbols decoded, 1..255.
+ *
+ * Outputs (all caller-allocated, max_results slots each):
+ *   text_buf : max_results * SHM_TEXT_STRIDE bytes, each result written as
+ *              NUL-terminated UTF-8 in its own slot (text_buf + i *
+ *              SHM_TEXT_STRIDE), remainder of the written slot zero-filled.
+ *              If any decoded text does not fit in SHM_TEXT_STRIDE bytes
+ *              including NUL, the call returns SHM_ERR_BUFFER_TOO_SMALL,
+ *              *out_count = 0, and no output is written.
+ *   quad_xs  : max_results * 4 doubles, corner X coordinates; order
+ *              top-left, top-right, bottom-right, bottom-left (result i at
+ *              [i*4 + k]).
+ *   quad_ys  : max_results * 4 doubles, corner Y coordinates, same order.
+ *   info     : max_results ShmCodeInfo (format, orientation, flags, ECC /
+ *              symbol metadata; reserved = 0).  Fixed-width metadata strings
+ *              are truncated with NUL if longer than their field.
+ *   out_count: number of results written (0..max_results); set to 0 on any
+ *              error.  Results are in decoder order.
+ *
+ * Returns SHM_OK, SHM_ERR_INVALID_HANDLE, SHM_ERR_INVALID_ARG,
+ * SHM_ERR_BUFFER_TOO_SMALL, SHM_ERR_MODEL (AI flag without a loaded code2d
+ * model package), or SHM_ERR_INTERNAL.  Error detail via
+ * shm_last_error().  No C++ exception crosses the DLL boundary.
+ */
+
+/* 2D symbologies (ShmCodeInfo.format) */
+#define SHM_CODE_FORMAT_UNKNOWN 0
+#define SHM_CODE_FORMAT_QR 1
+#define SHM_CODE_FORMAT_DATAMATRIX 2
+#define SHM_CODE_FORMAT_MICRO_QR 3
+#define SHM_CODE_FORMAT_RMQR 4
+#define SHM_CODE_FORMAT_AZTEC 5
+#define SHM_CODE_FORMAT_PDF417 6
+#define SHM_CODE_FORMAT_MAXICODE 7
+
+/* Format filter mask bits (order matches SHM_CODE_FORMAT_* - 1) */
+#define SHM_CODE_FORMAT_MASK_QR (1u << 0)
+#define SHM_CODE_FORMAT_MASK_DATAMATRIX (1u << 1)
+#define SHM_CODE_FORMAT_MASK_MICRO_QR (1u << 2)
+#define SHM_CODE_FORMAT_MASK_RMQR (1u << 3)
+#define SHM_CODE_FORMAT_MASK_AZTEC (1u << 4)
+#define SHM_CODE_FORMAT_MASK_PDF417 (1u << 5)
+#define SHM_CODE_FORMAT_MASK_MAXICODE (1u << 6)
+#define SHM_CODE_FORMAT_MASK_ALL 0x7Fu
+#define SHM_CODE_FORMAT_MASK_DEFAULT (SHM_CODE_FORMAT_MASK_QR | SHM_CODE_FORMAT_MASK_DATAMATRIX)
+
+/* shm_code_decode flags (input) */
+#define SHM_CODE_FLAG_NO_ROTATE (1u << 0)
+#define SHM_CODE_FLAG_NO_INVERT (1u << 1)
+#define SHM_CODE_FLAG_NO_DOWNSCALE (1u << 2)
+#define SHM_CODE_FLAG_FAST (1u << 3)
+#define SHM_CODE_FLAG_PURE (1u << 4)
+#define SHM_CODE_FLAG_AI (1u << 5)
+#define SHM_CODE_FLAG_AI_ONLY (1u << 6)
+#define SHM_CODE_FLAG_FORMAT_SHIFT 8
+#define SHM_CODE_FLAG_FORMAT_MASK (0x7Fu << SHM_CODE_FLAG_FORMAT_SHIFT)
+
+/* ShmCodeInfo.flags (output) */
+#define SHM_CODE_INFO_INVERTED (1u << 0)    /* symbol read inverted */
+#define SHM_CODE_INFO_MIRRORED (1u << 1)    /* symbol read mirrored */
+#define SHM_CODE_INFO_HAS_ECI (1u << 2)     /* ECI designator present */
+#define SHM_CODE_INFO_READER_INIT (1u << 3) /* reader-initialisation symbol */
+#define SHM_CODE_INFO_HAS_SEQUENCE (1u << 4) /* structured-append symbol */
+#define SHM_CODE_INFO_AI_LOCALISED (1u << 5) /* found via the AI localisation stage */
+
+#define SHM_CODE_EC_LEVEL_LEN 8
+#define SHM_CODE_VERSION_LEN 8
+#define SHM_CODE_SYMBOLOGY_ID_LEN 8
+#define SHM_CODE_CONTENT_TYPE_LEN 16
+#define SHM_CODE_SEQUENCE_ID_LEN 64
+
+typedef struct ShmCodeInfo
+{
+    int32_t format;                     /* offset 0:  SHM_CODE_FORMAT_* */
+    int32_t orientation;                /* offset 4:  degrees (-180..180) */
+    uint32_t flags;                     /* offset 8:  SHM_CODE_INFO_* */
+    int32_t sequence_index;             /* offset 12: structured append index, -1 none */
+    int32_t sequence_size;              /* offset 16: structured append count, -1 none */
+    int32_t reserved;                   /* offset 20: 0 */
+    char ec_level[SHM_CODE_EC_LEVEL_LEN];               /* offset 24: QR "L"/"M"/"Q"/"H", DM "" */
+    char version[SHM_CODE_VERSION_LEN];                 /* offset 32: symbol version */
+    char symbology_identifier[SHM_CODE_SYMBOLOGY_ID_LEN]; /* offset 40: e.g. "]Q1", "]d1" */
+    char content_type[SHM_CODE_CONTENT_TYPE_LEN];       /* offset 48: "Text"/"Binary"/... */
+    char sequence_id[SHM_CODE_SEQUENCE_ID_LEN];         /* offset 64: structured append id */
+} ShmCodeInfo;
+
+SHM_EXPORT int SHM_CALL shm_code_decode(ShmHandle handle,
+                                        const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                        int32_t flags,
+                                        int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                        int32_t max_results,
+                                        char* text_buf,
+                                        double* quad_xs, double* quad_ys,
+                                        ShmCodeInfo* info,
+                                        int32_t* out_count);
+
+/*
+ * shm_code_verify(handle, gray, width, height, step, flags,
+ *                 roi_x, roi_y, roi_width, roi_height, max_results,
+ *                 expected, out)
+ *
+ * Decode + content verification in one call, using the unified
+ * ShmVerifyResult (Pass / Fail / Reject).  Thread-safe on a shared handle.
+ *
+ * The image, flags, ROI and max_results (1..255) are interpreted exactly as
+ * in shm_code_decode.  The decoder is run with max_results symbols; the
+ * expected pattern is compared against every decoded payload:
+ *   - if any payload matches, state = SHM_VERIFY_PASS and 'actual' is that
+ *     matching payload;
+ *   - if symbols were decoded but none match, state = SHM_VERIFY_FAIL and
+ *     'actual' is the best (fewest positional mismatches) decoded payload;
+ *   - if no symbol is decoded, state = SHM_VERIFY_REJECT and 'actual' is empty.
+ *
+ * Pattern language (byte-oriented, case-sensitive):
+ *   literal byte  must match the same byte
+ *   '?'           matches exactly one byte
+ *   '*'           matches any sequence of bytes (including empty)
+ * The expected pattern must be shorter than SHM_TEXT_STRIDE bytes.
+ *
+ * ShmVerifyResult fields:
+ *   expected        the pattern that was verified against (NUL-terminated)
+ *   actual          decoded payload (empty on REJECT)
+ *   state           SHM_VERIFY_PASS / FAIL / REJECT
+ *   score           0..100 similarity of the compared expansion (100 on PASS,
+ *                   0 on REJECT)
+ *   length          number of compared positions (0 on REJECT)
+ *   mismatch_count  positional differences after wildcard expansion
+ *   first_mismatch  0-based first difference, -1 when none
+ *
+ * Returns SHM_OK for PASS/FAIL/REJECT, SHM_ERR_INVALID_HANDLE,
+ * SHM_ERR_INVALID_ARG, SHM_ERR_BUFFER_TOO_SMALL (decoded payload longer than
+ * SHM_TEXT_STRIDE), or SHM_ERR_INTERNAL.  Error detail via shm_last_error().
+ */
+SHM_EXPORT int SHM_CALL shm_code_verify(ShmHandle handle,
+                                        const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                        int32_t flags,
+                                        int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                        int32_t max_results,
+                                        const char* expected,
+                                        ShmVerifyResult* out);
+
+/* ---- A22: symbol quality grading --------------------------------------- */
+
+/* Grading standard selector (shm_code_grade `standard` parameter). */
+#define SHM_GRADE_STANDARD_15415 0 /* ISO/IEC 15415 (print, e.g. labels)    */
+#define SHM_GRADE_STANDARD_29158 1 /* ISO/IEC 29158 (DPM, direct part mark) */
+
+/* Parameter array indices (param_grade / param_value / param_letter). */
+#define SHM_GRADE_PARAM_SC  0 /* symbol contrast          (0..1)           */
+#define SHM_GRADE_PARAM_MOD 1 /* modulation               (0..1)           */
+#define SHM_GRADE_PARAM_FPD 2 /* fixed pattern damage     (0..1)           */
+#define SHM_GRADE_PARAM_DEC 3 /* decode                   (1 ok / 0 fail)  */
+#define SHM_GRADE_PARAM_PG  4 /* print growth             (modules)        */
+#define SHM_GRADE_PARAM_UDC 5 /* undecoded codewords      (fraction)       */
+#define SHM_GRADE_PARAM_NUI 6 /* non-uniform illumination (0..1)           */
+#define SHM_GRADE_PARAM_DIS 7 /* discolouration           (never measured) */
+#define SHM_GRADE_PARAM_DMG 8 /* damage                   (0..1)           */
+#define SHM_GRADE_PARAM_COUNT 9
+
+/*
+ * One grading result.  Grades: 4=A 3=B 2=C 1=D 0=F; -1 / "--" = not measured.
+ *
+ * DISCLAIMER: these are PROCESS CONTROL quality estimates computed from the
+ * camera image with the published ISO/IEC 15415 / ISO/IEC 29158 grade
+ * thresholds — NOT a certified ISO verification.  UDC and error_margin are
+ * estimates (the decoder does not expose corrected-codeword counts); DIS
+ * needs colour input and is never measured from grayscale.
+ */
+typedef struct ShmCodeGrade_
+{
+    int32_t standard;              /* SHM_GRADE_STANDARD_* used            */
+    int32_t overall;               /* worst measured parameter; -1 none   */
+    char overall_letter[4];        /* "A".."F" or "--"                    */
+    int32_t param_grade[9];        /* per SHM_GRADE_PARAM_* indices       */
+    float param_value[9];          /* measured values; -1 = not measured  */
+    char param_letter[9][4];       /* per-parameter letters               */
+    int32_t modules_x;             /* symbol module grid size             */
+    int32_t modules_y;
+    int32_t format;                /* SHM_CODE_FORMAT_* of graded symbol  */
+    float error_margin;            /* fraction of RS correctable capacity */
+                                   /* remaining (estimate); -1 unknown    */
+    char error_margin_letter[4];   /* derived diagnostic, not an ISO item */
+    float reflectance_min;         /* module reflectance range (0..255)   */
+    float reflectance_max;
+    int32_t module_mismatches;     /* sampled-vs-decoded disagreements    */
+    int32_t rs_capacity;           /* correctable symbol errors t; -1     */
+    char version[8];               /* QR version / DM grid size           */
+    char ec_level[8];              /* "L"/"M"/"Q"/"H" (QR); empty else    */
+    char note[128];                /* measurement caveats (UTF-8)         */
+} ShmCodeGrade;
+
+/*
+ * Decode one frame and grade the first ECC-valid symbol found, in the style
+ * of ISO/IEC 15415 (standard 0) or ISO/IEC 29158 (standard 1).
+ *
+ *   shm_code_grade(handle, gray, width, height, step, flags,
+ *                  roi_x, roi_y, roi_width, roi_height, standard, &grade);
+ *
+ * `flags` are the same decode flag bits as shm_code_decode (including the AI
+ * stage bits; AI without a loaded code2d model package returns SHM_ERR_MODEL,
+ * no silent fallback).  max_results is fixed at 1: the first decoded symbol
+ * is graded.  A frame with no readable symbol is NOT an error: it returns
+ * SHM_OK with DEC = 0 (grade F) and every other parameter not measured.
+ * Grading requires the decoded module matrix, so only QR / MicroQR / square
+ * DataMatrix symbols are fully graded; other cases report DEC only.
+ *
+ * Returns SHM_OK, SHM_ERR_INVALID_HANDLE, SHM_ERR_INVALID_ARG (bad pointer /
+ * dimensions / flags / standard), SHM_ERR_MODEL (AI flag, no package) or
+ * SHM_ERR_INTERNAL.  Error detail via shm_last_error().  Thread-safe on a
+ * shared handle; no C++ exception crosses the DLL boundary.
+ */
+SHM_EXPORT int SHM_CALL shm_code_grade(ShmHandle handle,
+                                       const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                       int32_t flags,
+                                       int32_t roi_x, int32_t roi_y, int32_t roi_width, int32_t roi_height,
+                                       int32_t standard,
+                                       ShmCodeGrade* out_grade);
 
 #ifdef __cplusplus
+static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
+static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
+static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed");
+static_assert(sizeof(ShmModelInfo) == 692, "ShmModelInfo ABI layout changed");
+static_assert(sizeof(ShmCodeInfo) == 128, "ShmCodeInfo ABI layout changed");
+static_assert(sizeof(ShmCodeGrade) == 300, "ShmCodeGrade ABI layout changed");
 }
 #endif
 

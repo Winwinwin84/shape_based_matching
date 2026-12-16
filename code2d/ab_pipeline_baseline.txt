@@ -1,0 +1,13 @@
+# A15 classical vs AI A/B benchmark (public API, deterministic A10 set)
+reads out of frames; t_* median milliseconds
+condition=clean                frames=16 classical=16 ai=16 ai_only=16 ai_localised= 0 t_classical=0.29ms t_ai=0.56ms
+condition=speckle              frames=16 classical= 2 ai= 3 ai_only= 2 ai_localised= 1 t_classical=0.38ms t_ai=10.42ms
+condition=glare                frames=16 classical=15 ai=16 ai_only=15 ai_localised= 1 t_classical=0.28ms t_ai=0.50ms
+condition=dot_matrix           frames=16 classical=10 ai=10 ai_only= 0 ai_localised= 0 t_classical=0.36ms t_ai=0.64ms
+condition=low_res_x3           frames=16 classical= 6 ai= 6 ai_only= 0 ai_localised= 0 t_classical=0.33ms t_ai=10.14ms
+condition=defocus_7            frames=16 classical=16 ai=16 ai_only=12 ai_localised= 0 t_classical=0.38ms t_ai=0.58ms
+condition=motion_blur_9        frames=16 classical=16 ai=16 ai_only=11 ai_localised= 0 t_classical=0.32ms t_ai=0.56ms
+condition=perspective_strong   frames=16 classical=16 ai=16 ai_only=15 ai_localised= 0 t_classical=0.30ms t_ai=0.50ms
+condition=print_bleed          frames=16 classical=16 ai=16 ai_only=16 ai_localised= 0 t_classical=0.32ms t_ai=0.58ms
+condition=speckle_glare        frames=16 classical= 6 ai= 9 ai_only= 8 ai_localised= 3 t_classical=0.36ms t_ai=9.76ms
+TOTAL frames=160 classical=119 (74.4%) ai=124 (77.5%) ai_only=95 (59.4%) ai_localised=5 t_classical=0.31ms t_ai=0.60ms

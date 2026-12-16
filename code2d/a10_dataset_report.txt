@@ -1,0 +1,25 @@
+# shm_code_data A10 dataset report
+generated=2026-12-16T15:28:28Z
+command=shm_code_data --gen <outdir> --set all --negatives 16 --report <this file>
+generator=code_synth deterministic seeds (A5 set frozen, A10 hard set added)
+gen frames=320 classical_readable=259 (80.9%) manifest=annotations.tsv
+  condition=blur3_noise8         frames=16 classical_read=16 (100%)
+  condition=blur_3               frames=16 classical_read=16 (100%)
+  condition=blur_5               frames=16 classical_read=16 (100%)
+  condition=clean                frames=32 classical_read=32 (100%)
+  condition=defocus_7            frames=16 classical_read=16 (100%)
+  condition=dot_matrix           frames=16 classical_read=10 (62%)
+  condition=glare                frames=16 classical_read=14 (88%)
+  condition=low_contrast         frames=16 classical_read=16 (100%)
+  condition=low_res_x3           frames=16 classical_read=6 (38%)
+  condition=motion_blur_9        frames=16 classical_read=16 (100%)
+  condition=negative             frames=16 classical_read=0 (0%)
+  condition=noise_sigma10        frames=16 classical_read=16 (100%)
+  condition=perspective          frames=16 classical_read=14 (88%)
+  condition=perspective_strong   frames=16 classical_read=16 (100%)
+  condition=print_bleed          frames=16 classical_read=16 (100%)
+  condition=rotate_15            frames=16 classical_read=16 (100%)
+  condition=rotate_45            frames=16 classical_read=16 (100%)
+  condition=speckle              frames=16 classical_read=2 (12%)
+  condition=speckle_glare        frames=16 classical_read=5 (31%)
+selftest=shm_code_data --selftest (15 checks)

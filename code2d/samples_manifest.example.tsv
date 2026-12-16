@@ -1,0 +1,14 @@
+# code2d sample manifest for shm_code_baseline --samples
+#
+# One sample per line, tab-separated:
+#   image_path<TAB>expected_payload<TAB>condition
+#
+# - image_path may be absolute or relative to this manifest file.
+# - expected_payload is the exact ECC-validated payload expected from the code.
+# - condition is a free-form label used for the per-condition read-rate table
+#   (for example: clean, blur, glare, low_contrast, dot_matrix, laser).
+# - Lines starting with '#' and empty lines are ignored.
+#
+# Example (remove the leading '#' when you add real files):
+# samples/qr_blur_01.png	PAYLOAD-01	blur
+# samples/dm_glare_01.png	DM-01	glare
