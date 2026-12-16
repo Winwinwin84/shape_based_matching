@@ -212,7 +212,9 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
-    const double sx = (double) w / rw, sy = (double) h / rh;
+    /* contours live in PROBMAP space (may be 4x smaller than the resized
+     * input, e.g. TextNet; PP-OCR exports a full-res probmap) */
+    const double sx = (double) w / pw, sy = (double) h / ph;
     std::vector<std::pair<float, std::array<float, 8>>> boxes;
     for (const auto &cnt : contours)
     {

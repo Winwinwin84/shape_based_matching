@@ -56,6 +56,25 @@ python ocr/tools/synth_chip.py --mode strips --out <d>/rec_hold  --count 2000  -
 Annotations: `annotations.jsonl` (per line: text + 4-corner quad in px),
 `labels.jsonl` for strips; `manifest.json` records seed/params per set.
 
+### B5b: deployment-matched rec crops (rec_crop_*)
+
+Strip renders alone left a domain gap vs deployment crops (rec on det/GT
+quad crops of full images read far worse than on clean strips). Additional
+sets generated with `--mode full` and cropped with
+`ocr/tools/crop_strips.py` (GT quad -> 48px strip; train adds one jittered
+variant per line, scale 0.85-1.25 shift +-4px, to cover detector box error):
+
+```
+python ocr/tools/synth_chip.py --mode full --out <d>/rec_full_train --count 4500 --seed 7001
+python ocr/tools/synth_chip.py --mode full --out <d>/rec_full_val   --count 500  --seed 7002
+python ocr/tools/synth_chip.py --mode full --out <d>/rec_full_hold  --count 1000 --seed 8001
+python ocr/tools/crop_strips.py --data <d>/rec_full_train --out <d>/rec_crop_train --jitter 1
+python ocr/tools/crop_strips.py --data <d>/rec_full_val   --out <d>/rec_crop_val   --jitter 0
+python ocr/tools/crop_strips.py --data <d>/rec_full_hold  --out <d>/rec_crop_hold  --jitter 0
+```
+
+18090 / 1008 / 2011 cropped strips (hold seed family disjoint from train).
+
 ## Real-sample status
 
 No user IC-chip images are available in the repo yet ⇒ all Track B metrics are
