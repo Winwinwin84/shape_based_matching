@@ -8,6 +8,7 @@
 #define SHM_BUILDING_DLL
 #include "shm_api.h"
 #include "shm_internal.h"
+#include "ort_runtime.h"
 
 #include <cstdio>
 #include <cstring>
@@ -39,8 +40,14 @@ void copy_str(char *dst, size_t cap, const char *src)
  * already distinguishes "RTX present" from "GPU acceleration usable". */
 bool probe_gpu_inference(char *why, size_t why_cap)
 {
+    if (!shm_ai::ort_available())
+    {
+        copy_str(why, why_cap,
+                 "ONNX Runtime unavailable in this build (CPU AI runtime absent; GPU pending C8)");
+        return false;
+    }
     copy_str(why, why_cap,
-             "GPU inference runtime not available (CUDA EP integration pending: C6/C8)");
+             "GPU inference runtime not available (CUDA EP integration pending: C8)");
     return false;
 }
 

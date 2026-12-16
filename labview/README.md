@@ -233,6 +233,26 @@ present but the GPU inference runtime is not usable (see `fallback_reason`) —
 the library runs on CPU. Use this report in the LabVIEW startup log to
 distinguish CPU-only stations from GPU-capable ones.
 
+## ONNX Runtime (AI inference dependency)
+
+AI-enhanced stages (2D decode, OCR/OCV) run on ONNX Runtime **1.32.0** (CPU
+execution provider by default; GPU provider added later). Deploy these files
+next to `shm.dll` (same folder as the OpenCV runtime):
+
+```
+onnxruntime.dll
+onnxruntime_providers_shared.dll
+```
+
+`shm.dll` looks for `onnxruntime.dll` **explicitly in its own folder** — never
+through the default DLL search order. This is deliberate: Windows 11 ships an
+inbox `C:\Windows\System32\onnxruntime.dll` (v1.17.x) that would otherwise
+shadow the pinned runtime. If the bundled files are missing, `shm.dll` still
+loads and all existing matching functions keep working; AI-related calls
+fail cleanly with a message from `shm_last_error()` (no crash). Models are
+loaded once per process and shared across handles/workers; `onnxruntime.dll`
+is loaded lazily on first AI use.
+
 ## shm_set_device — device for AI modules (decode / OCR / OCV)
 
 ```

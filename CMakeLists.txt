@@ -29,7 +29,8 @@ set(SHM_CORE_SOURCES
     nms.cpp)
 set(SHM_AI_SOURCES
     ai/runtime_info.cpp
-    ai/device.cpp)
+    ai/device.cpp
+    ai/ort_runtime.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 
@@ -46,6 +47,46 @@ target_include_directories(shm PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/ocr
     ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
+
+# --- ONNX Runtime (CORE C6) -------------------------------------------------
+# Optional: when not found, the AI runtime compiles as stubs (reports
+# unavailable via shm_runtime_info and returns SHM_ERR_UNSUPPORTED).
+# Point ONNXRUNTIME_DIR at an extracted onnxruntime-win-x64-<ver> package
+# (contains include/ and lib/). Binaries stay outside the git repo.
+set(ONNXRUNTIME_DIR "" CACHE PATH "ONNX Runtime package root (include/ + lib/)")
+find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_c_api.h
+          HINTS "${ONNXRUNTIME_DIR}" "$ENV{ONNXRUNTIME_DIR}"
+          PATH_SUFFIXES include)
+find_library(ONNXRUNTIME_LIB onnxruntime
+             HINTS "${ONNXRUNTIME_DIR}" "$ENV{ONNXRUNTIME_DIR}"
+             PATH_SUFFIXES lib lib64)
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIB)
+    message(STATUS "ONNX Runtime: ${ONNXRUNTIME_LIB}")
+    target_compile_definitions(shm PRIVATE SHM_HAVE_ONNXRUNTIME=1)
+    target_include_directories(shm PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+    # NOTE: intentionally NOT linked against onnxruntime.lib. ort_runtime.cpp
+    # loads the bundled onnxruntime.dll explicitly from shm.dll's directory so
+    # the inbox C:\Windows\System32\onnxruntime.dll (v1.17.x on Win11) can
+    # never shadow the pinned runtime. DLLs are copied next to shm.dll below.
+    if(MSVC)
+        get_filename_component(ONNXRUNTIME_LIB_DIR "${ONNXRUNTIME_LIB}" DIRECTORY)
+        file(GLOB ORT_RUNTIME_DLLS "${ONNXRUNTIME_LIB_DIR}/onnxruntime*.dll")
+        if(NOT ORT_RUNTIME_DLLS)
+            find_file(ORT_RUNTIME_DLL_ONLY NAMES onnxruntime.dll
+                      HINTS "${ONNXRUNTIME_DIR}" "$ENV{ONNXRUNTIME_DIR}"
+                      PATH_SUFFIXES lib lib64 bin)
+            if(ORT_RUNTIME_DLL_ONLY)
+                set(ORT_RUNTIME_DLLS "${ORT_RUNTIME_DLL_ONLY}")
+            endif()
+        endif()
+        foreach(_dll IN LISTS ORT_RUNTIME_DLLS)
+            add_custom_command(TARGET shm POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" $<TARGET_FILE_DIR:shm>)
+        endforeach()
+    endif()
+else()
+    message(STATUS "ONNX Runtime not found (set ONNXRUNTIME_DIR): building AI runtime stub")
+endif()
 
 # Console harness that mimics the LabVIEW usage (train -> save -> load ->
 # concurrent find from N threads).

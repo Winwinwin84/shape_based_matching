@@ -7,6 +7,7 @@
  */
 #define SHM_BUILDING_DLL
 #include "shm_internal.h"
+#include "ort_runtime.h"
 
 #include <cstdio>
 #include <cstring>
@@ -26,13 +27,17 @@ void copy_why(char *why, size_t cap, const char *text)
     why[n] = '\0';
 }
 
-/* C6/C8 replaces this body with real GPU runtime warm-up (ORT CUDA session +
+/* C8 replaces this body with real GPU runtime warm-up (ORT CUDA session +
  * tiny test inference). Returns true when the GPU at index is ready to use. */
 bool warmup_gpu(int32_t gpu_index, char *why, size_t why_cap)
 {
     (void)gpu_index;
-    copy_why(why, why_cap,
-             "GPU inference runtime not available (CUDA EP integration pending: C6/C8)");
+    if (!shm_ai::ort_available())
+        copy_why(why, why_cap,
+                 "ONNX Runtime unavailable in this build (CPU AI runtime absent)");
+    else
+        copy_why(why, why_cap,
+                 "GPU inference runtime not available (CUDA EP integration pending: C8)");
     return false;
 }
 } // namespace
