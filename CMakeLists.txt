@@ -54,6 +54,13 @@ target_include_directories(shm PUBLIC
     ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
 
+# --- Track A: vendored zxing-cpp (A1) ---------------------------------------
+# Pinned source under third_party/zxing/ (v2.3.0, Apache-2.0, readers only).
+# Built as a static library with the project's shared MSVC flags
+# (/MT /O2 /arch:AVX2 /utf-8); its include dirs propagate to shm for code2d/.
+add_subdirectory(third_party/zxing EXCLUDE_FROM_ALL)
+target_link_libraries(shm PRIVATE ZXing)
+
 # --- ONNX Runtime (CORE C6) -------------------------------------------------
 # Optional: when not found, the AI runtime compiles as stubs (reports
 # unavailable via shm_runtime_info and returns SHM_ERR_UNSUPPORTED).

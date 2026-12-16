@@ -7,5 +7,7 @@ Rules:
 - Only permissive licenses allowed (MIT/BSD/Apache-2.0); **no AGPL** (e.g. Ultralytics YOLO).
 - Nothing here is modified in-place without recording the patch in `VENDORED.md`.
 
-Planned contents:
-- `zxing/` — zxing-cpp pinned (Track A, phase A1): QR / DataMatrix ECC-validated decode core
+Vendored contents:
+- `zxing/` — zxing-cpp `v2.3.0` (Track A, phase A1, Apache-2.0): QR / DataMatrix
+  ECC-validated decode core, built as static readers-only library (`VENDORED.md`,
+  `LICENSE`)
