@@ -32,6 +32,11 @@ Implemented files:
   buffer overflow bounds, ROI translation, flags, two-symbol capacity, padded
   raw stride; A4 adds 4-code frames, ROI cropping of multi-symbol scenes, and
   8-thread × 50-iteration concurrent decode on a shared handle).
+- `code_matrix.cpp` + `code_matrix_dm_data.h` -> `shm_code_matrix` (A5 synthetic
+  stress matrix): QR versions/ECC + square DataMatrix ECC200 fixtures (10×10…
+  32×32) under clean/rotation/perspective/blur/noise/low-contrast conditions;
+  writes a machine-readable pass/fail + latency baseline
+  (`code2d/synthetic_matrix_baseline.txt`).
 
 Planned files: `code_grade.h/.cpp`, `code_verify.h/.cpp`, `code_pipeline.h/.cpp`
 (AI stages), plus test/harness extensions.

@@ -131,13 +131,17 @@ target_link_libraries(shm_code_probe PRIVATE ZXing ${OpenCV_LIBS})
 add_executable(shm_code_api_test code2d/code_api_test.cpp)
 target_link_libraries(shm_code_api_test PRIVATE shm ${OpenCV_LIBS})
 
+# Track A synthetic stress matrix (A5): QR/DM variants x degradation conditions.
+add_executable(shm_code_matrix code2d/code_matrix.cpp)
+target_link_libraries(shm_code_matrix PRIVATE shm ${OpenCV_LIBS})
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)
