@@ -238,8 +238,9 @@ Training quality is decided here, not by tuning later.
 - Do not include the background you want to reject: the model will happily learn it.
 - If the part sits on a conveyor with a moving background, crop so the crop edges
   are inside the part's own silhouette wherever possible.
-- A crop smaller than about 32×32 px has too few edges to be reliable; below ~24 px
-  training fails (`SHM_ERR_TRAIN_FAILED`).
+- A crop under 4×4 px is rejected outright (`SHM_ERR_INVALID_ARG`); one with no usable
+  edges fails with `SHM_ERR_TRAIN_FAILED`. In practice, below about 32 px on a side
+  there are too few edges for a dependable model.
 
 The DLL pads the crop internally so rotated variants never clip, so you do **not**
 need to add margin yourself.
@@ -365,27 +366,40 @@ Notes that matter in practice:
 
 ## 9. Speed and memory
 
-Where the time goes: one per-image pass (gradient orientation + response maps) plus a
-cheap lookup per template. So:
+Where the time goes: **one per-image pass** (gradient orientation + response maps,
+plus the coarse search levels) that is paid **once per `shm_find` call**, and then a
+per-template lookup that is comparatively cheap. On the test scene the split is
+roughly 9.5 ms fixed + ~3 ms for 361 templates. That ordering decides what is worth
+tuning:
 
-1. **Batch models into one `shm_find` call** (`class_id = ""`). The expensive
-   per-image work happens once per call regardless of how many models you search.
-   Calling `shm_find` once per part repeats it N times.
-2. **Do not train angles you will never see.** Find time grows roughly linearly with
-   the number of trained templates (`extent/step`).
-3. **Prefer depth 3 / auto** (§ 6.4) — it is usually a large speed win, not a cost.
-4. **`shm_set_num_threads(n)`** sets how many internal worker threads one `shm_find`
+1. **Batch models into one `shm_find` call** (`class_id = ""`). The per-image pass is
+   shared, so a second model costs almost nothing: measured 12.3 ms/find for one class
+   (361 templates) vs **12.8 ms** for two classes (486 templates). One call per part
+   would pay the ~9.5 ms per-image pass again each time.
+2. **`shm_set_num_threads(n)`** sets how many internal worker threads one `shm_find`
    may use (process-wide, default 4, call once at startup). If LabVIEW already runs N
    parallel workers, set this to **1** to avoid oversubscribing the CPU.
-5. **Memory**: each concurrent `shm_find` needs on the order of 20–30 MB at
-   1024×1024. Per-thread scratch buffers are reused between calls, so the working set
-   stays flat instead of churning the heap per frame (measured: process working set
-   ~53 MB with 6 concurrent workers, no growth across the soak). Budget RAM per
-   worker anyway.
+3. **Prefer depth 3 / auto** (§ 6.4) — on this codebase it is usually a large speed
+   win, not a cost (measured ~2.7× faster for a 270 px template, ~7× for a 90 px one,
+   at an identical match and score).
+4. **Do not train angles you will never see** — but know the size of the prize. Going
+   from 361 templates (0–360°/1°) to 31 (30° sweep) measured **12.3 → 9.7 ms** on the
+   test scene: real, but the per-image pass dominates at that scene size, so angle
+   reduction is a secondary lever, not the main one. It matters more for large
+   templates and high `max_matches`.
+5. **Memory**: per-thread scratch buffers are **reused between calls**, so the working
+   set stays flat instead of churning the heap per frame. Measured on the test scene
+   (600×473): 39 MB for the harness with one model set, **38 → 38 MB** across a
+   4-worker × 100-find soak, **39 → 39 MB** across 200 sequential finds. With ICP
+   refine mode 2 active on 6 concurrent workers it was 53 MB. Expect the working set to
+   grow with scene size and with the number of *concurrent* finds — budget RAM per
+   worker, but do not expect per-frame allocation stalls.
 
-Measured on this machine (Ryzen 7940H), 1024×1024 scene, 361-template full-rotation
-model: **~6.6 ms per find** single-threaded, **~5.2–5.4 ms per find** with 6
-concurrent workers, results bit-identical to single-threaded.
+Measured on this machine (Ryzen 7940H), test scene 600×473, one 361-template
+full-rotation model, 128 features, default settings: **~12.3 ms per find** when
+called sequentially; with **6 concurrent workers** on one handle, **~5.1 ms per find**
+amortized (≈ 21 ms per-worker latency, since four to six of them run at once), results
+bit-identical to sequential. Full table: § 17.
 
 ---
 
@@ -662,22 +676,40 @@ above plus a message from `shm_last_error()`.
 
 ## 17. Measured performance reference
 
-Same machine throughout (Ryzen 7940H, AVX2 build). Treat these as expectations, not
-guarantees — your numbers depend on scene size, angle range and feature count.
+All values below are printed by the two committed harnesses on one machine
+(**Ryzen 7940H**, AVX2 build, `/O2 /arch:AVX2 /MT`), using the repo's own test images
+— scene **600×473**, one full-rotation model of **361 templates** (0–360°/1°),
+128 features, default settings. Reproduce them with `shm_test.exe` and
+`shm_stress.exe` (§ 14). Treat them as expectations for a scene of this size, not
+guarantees: your numbers depend on scene size, angle range, feature count and match
+count.
 
-| Measurement | Value |
-|---|---|
-| Find, 1024×1024, 361-template full-rotation model, 1 worker | ~6.6 ms |
-| Find, same, 6 concurrent workers on one handle | ~5.2–5.4 ms each, 0 mismatches / 120 |
-| Jitter soak, 4 workers (p50 / p95 / max) | 21.2 / 25.2 / 39.8 ms |
-| Process working set, 6 concurrent workers | ~53 MB, flat across the soak |
-| Position error, integer match (refine 0) | RMS 1.17 px |
-| Position error, refine 1 | RMS 0.46 px |
-| Position error, refine 2 | RMS 0.08 px |
-| Angle error, refine 2 | RMS 0.09° |
-| Refine mode 2 cost | ≤ 1 ms per returned match |
-| Depth 3 vs depth 2 speed (auto-depth) | ~2.7× faster (270 px template), ~7× (90 px), identical score |
-| Score-visualization consistency | reported 98.0469 vs recomputed 98.0469 |
+| Measurement | Value | Source |
+|---|---|---|
+| Find, sequential, 1 class × 361 templates | **12.3 ms** | `shm_test` `[single-class]` |
+| Find, sequential, 2 classes × 486 templates | 12.8 ms | `shm_test` `[single-thread]` |
+| Find, sequential, 1 class × 31 templates (30° sweep) | 9.7 ms | `shm_test` `[limited-angle]` |
+| Find, 4 concurrent workers (amortized per find) | 5.6 ms, 0 mismatches | `shm_test` `[threads]` |
+| Find, 6 concurrent workers (amortized per find) | **5.1 ms**, 0 mismatches / 120 | `shm_stress` `[threads]` |
+| Per-worker latency, 4 workers × 100 finds (p50 / p95 / max) | 21.8 / 24.5 / 25.9 ms | `shm_stress` `[jitter soak]` |
+| Working set, 4-worker soak / 200 sequential finds | 38 → 38 MB / 39 → 39 MB | `shm_stress` |
+| Working set, 6 workers with refine mode 2 | 53 MB | `shm_stress` `[icp refine]` |
+| Position error, refine 0 (integer) | RMS 1.169 px, max 2.094 px | `shm_stress` `[sub-pixel]` |
+| Position error, refine 1 | RMS **0.455** px, max 1.193 px | `shm_stress` `[sub-pixel]` |
+| Position error, refine 2 (demeaned) | RMS **0.081** px, max 0.146 px | `shm_stress` `[icp refine]` |
+| Angle error, refine 1 → refine 2 | RMS 1.675° → **0.091°**, max 0.159° | `shm_stress` `[icp refine]` |
+| Refine mode 2 cost on a real scene | +0.61 ms per returned match | `shm_stress` `[icp refine]` |
+| Depth 3 vs depth 2 (auto-depth) | ~2.7× faster (270 px template), ~7× (90 px), identical score | Task D/F probes |
+| Auto-depth resolved | 64 px → 2, 90 px → 3, 270 px → 3 | `shm_stress` `[auto depth]` |
+| Score-visualization consistency | reported 98.0469 vs recomputed 98.0469 | `shm_stress` `[score visualization]` |
+| Occlusion localisation | presence 100 % → 89.8 %, 13/13 missing features inside the painted patch | `shm_stress` |
+| Multi-sample pruning | single-sample 98.0 → multi-sample 100.0 on a clean part | `shm_stress` `[multi-sample]` |
+| `shm_set_score_relax` runtime cost | 34.89 ms → 36.08 ms (results unchanged) | `shm_stress` `[score relax]` |
+
+"Position error" is measured against synthetic composites with known ground truth
+(64 of them for the sub-pixel section, 8 for the ICP section), not against a human
+measurement. "Demeaned" means a constant systematic offset was removed before computing
+the RMS, so it describes the scatter of the refinement rather than its absolute bias.
 
 ---
 
@@ -694,10 +726,12 @@ guarantees — your numbers depend on scene size, angle range and feature count.
   reports are a missing `shm_set_refine` / `shm_set_score_relax` after `shm_load`.
 - **Train once, then only find.** Training from a worker while others are finding is
   supported (it locks) but is not the intended pattern and will stall the line.
-- **Memory scales with concurrent workers and scene size** — budget ~20–30 MB per
-  worker at 1024×1024.
-- **Very small templates** (< ~32 px) have too few edges to be dependable; below
-  ~24 px training fails outright.
+- **Memory scales with concurrent workers and scene size**, but it is stable, not
+  per-frame churn: measured 38–39 MB working set on the 600×473 test scene, flat across
+  a 400-find soak, 53 MB with ICP refine on 6 workers. Budget RAM per worker anyway.
+- **Very small templates** (< ~32 px on a side) have too few edges to be dependable;
+  the API only hard-rejects below 4×4 px, so a tiny crop can train "successfully" and
+  then match unreliably.
 - **The score is not a quality percentage.** It is a feature-match fraction with
   partial credit for near orientations; use `shm_score_visualization` when the number
   itself is what you are reasoning about.
