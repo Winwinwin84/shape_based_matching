@@ -203,3 +203,32 @@ fields by offset. `state` is the primary production result — keep FAIL
 (force CPU, bit-reproducible), `SHM_DEVICE_GPU` = 2 (explicit GPU index).
 Explicit GPU selection never silently falls back: if unusable it returns
 `SHM_ERR_DEVICE` and `shm_last_error()` explains why.
+
+## shm_runtime_info — startup acceleration probe (no handle needed)
+
+```
+shm_runtime_info(out ShmRuntimeInfo) -> I32     (call once at startup)
+```
+
+Fill a 920-byte `ShmRuntimeInfo` buffer (LabVIEW: byte array or matching
+flattened cluster) with the device/acceleration report. Safe on CPU-only
+machines (returns `SHM_OK` with `gpu_count = 0`, `active_ep = "cpu"` and a
+`fallback_reason`), thread-safe, callable before `shm_create`, needs only the
+NVIDIA driver (no CUDA toolkit), never creates a CUDA context.
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| 0 | I32 | `has_nvidia_gpu` | 1 if nvcuda.dll usable and >= 1 CUDA device |
+| 4 | I32 | `gpu_count` | 0..8 reported in `gpus[]` |
+| 8 | I32 | `gpu_inference_available` | 1 if a GPU inference runtime is usable right now |
+| 12 | I32 | `active_device` | CPU(1) or GPU(2) — what AUTO would pick |
+| 16 | I32 | `active_gpu_index` | -1 when active device is CPU |
+| 20 | Str[32] | `driver_version` | NVIDIA driver version, e.g. "551.86" |
+| 52 | Str[32] | `active_ep` | execution provider name: "cpu", "cuda", ... |
+| 84 | Str[128] | `fallback_reason` | "" when GPU active, else why not |
+| 212 (pad 216) | `ShmGpuInfo[8]` | `gpus` | each 88 B: name Str[64] @0, compute_major I32 @64, compute_minor I32 @68, total_vram_mb U64 @72, free_vram_mb U64 @80 |
+
+`has_nvidia_gpu = 1` with `gpu_inference_available = 0` means the RTX card is
+present but the GPU inference runtime is not usable (see `fallback_reason`) —
+the library runs on CPU. Use this report in the LabVIEW startup log to
+distinguish CPU-only stations from GPU-capable ones.

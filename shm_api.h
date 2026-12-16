@@ -263,8 +263,50 @@ typedef struct ShmVerifyResult
     char actual[SHM_TEXT_STRIDE];   /* read / decoded text (offset 532) */
 } ShmVerifyResult;
 
+/* ---- Runtime probe (CORE C4) ----------------------------------------- */
+
+#define SHM_RUNTIME_MAX_GPUS 8
+#define SHM_RUNTIME_GPU_NAME_LEN 64
+#define SHM_RUNTIME_DRIVER_LEN 32
+#define SHM_RUNTIME_EP_LEN 32
+#define SHM_RUNTIME_REASON_LEN 128
+
+typedef struct ShmGpuInfo
+{
+    char name[SHM_RUNTIME_GPU_NAME_LEN]; /* e.g. "NVIDIA GeForce RTX 4060 Laptop GPU" */
+    int32_t compute_major;               /* compute capability, e.g. 8 */
+    int32_t compute_minor;               /* e.g. 9 */
+    uint64_t total_vram_mb;              /* device memory, MiB (0 if unknown) */
+    uint64_t free_vram_mb;               /* free device memory, MiB (0 if unknown) */
+} ShmGpuInfo;
+
+typedef struct ShmRuntimeInfo
+{
+    int32_t has_nvidia_gpu;          /* 1 if nvcuda.dll usable and >=1 CUDA device */
+    int32_t gpu_count;               /* 0..SHM_RUNTIME_MAX_GPUS */
+    int32_t gpu_inference_available; /* 1 if a GPU inference runtime is usable right now */
+    int32_t active_device;           /* SHM_DEVICE_CPU or SHM_DEVICE_GPU (what AUTO would pick) */
+    int32_t active_gpu_index;        /* -1 when active_device == SHM_DEVICE_CPU */
+    char driver_version[SHM_RUNTIME_DRIVER_LEN]; /* e.g. "551.86" */
+    char active_ep[SHM_RUNTIME_EP_LEN];          /* execution provider name: "cpu", "cuda", ... */
+    char fallback_reason[SHM_RUNTIME_REASON_LEN];/* "" when GPU active, else why not */
+    ShmGpuInfo gpus[SHM_RUNTIME_MAX_GPUS];
+} ShmRuntimeInfo;
+
+/*
+ * Probe acceleration devices (no handle required, thread-safe, callable before
+ * shm_create). Never throws, never fails hard: fills *out_info with zeros /
+ * gpu_count=0 / active_device=SHM_DEVICE_CPU + a fallback_reason on CPU-only
+ * machines where nvcuda.dll is absent. Requires only the NVIDIA display
+ * driver (no CUDA toolkit); never creates a CUDA context.
+ * Returns SHM_OK or SHM_ERR_INVALID_ARG (out_info == NULL).
+ */
+SHM_EXPORT int SHM_CALL shm_runtime_info(ShmRuntimeInfo* out_info);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
+static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");
+static_assert(sizeof(ShmRuntimeInfo) == 920, "ShmRuntimeInfo ABI layout changed");
 }
 #endif
 

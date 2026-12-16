@@ -27,7 +27,8 @@ set(SHM_CORE_SOURCES
     line2Dup.cpp
     shm_api.cpp
     nms.cpp)
-set(SHM_AI_SOURCES)
+set(SHM_AI_SOURCES
+    ai/runtime_info.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 

@@ -682,3 +682,10 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n)
 }
 
 } // extern "C"
+
+/* Internal helper for the ai/ modules to set the thread-local error text
+ * (declared in ai/shm_internal.h, NOT part of the public ABI). */
+namespace shm_internal
+{
+void set_last_error(const char *msg) { set_error(msg ? msg : ""); }
+}
