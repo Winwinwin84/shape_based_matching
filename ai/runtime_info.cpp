@@ -9,6 +9,7 @@
 #include "shm_api.h"
 #include "shm_internal.h"
 #include "ort_runtime.h"
+#include "cuda_pack.h"
 
 #include <cstdio>
 #include <cstring>
@@ -34,21 +35,43 @@ void copy_str(char *dst, size_t cap, const char *src)
     dst[len] = '\0';
 }
 
-/* Whether a GPU *inference* runtime can actually be used right now.
- * C4 only probes hardware; ONNX Runtime CUDA EP integration lands in C6/C8,
- * which replaces this hook's body. Keeping it separate means the report
- * already distinguishes "RTX present" from "GPU acceleration usable". */
-bool probe_gpu_inference(char *why, size_t why_cap)
+/* Whether a GPU *inference* runtime can actually be used right now (C8).
+ * Checks only cheap, side-effect-free facts: ORT build exposes
+ * CUDAExecutionProvider, the GPU pack files exist, and the display driver meets
+ * the pinned CUDA 12.9 minimum. No provider DLL is loaded and no CUDA context
+ * is created here; the real warm-up happens inside shm_set_device(). */
+bool probe_gpu_inference(const ShmRuntimeInfo *info, char *why, size_t why_cap)
 {
     if (!shm_ai::ort_available())
     {
-        copy_str(why, why_cap,
-                 "ONNX Runtime unavailable in this build (CPU AI runtime absent; GPU pending C8)");
+        copy_str(why, why_cap, "ONNX Runtime unavailable in this build (AI runtime absent)");
         return false;
     }
-    copy_str(why, why_cap,
-             "GPU inference runtime not available (CUDA EP integration pending: C8)");
-    return false;
+    if (!shm_ai::ort_has_cuda_provider())
+    {
+        copy_str(why, why_cap,
+                 "bundled onnxruntime.dll is CPU-only (no CUDA provider; deploy GPU ORT 1.32.0)");
+        return false;
+    }
+    const shm_ai::GpuPackInfo pack = shm_ai::probe_gpu_pack();
+    if (!pack.available)
+    {
+        const std::string msg =
+            "GPU pack incomplete: missing " + (pack.missing.empty() ? "files" : pack.missing);
+        copy_str(why, why_cap, msg.c_str());
+        return false;
+    }
+    std::string detail;
+    const shm_ai::DriverCheck dc =
+        shm_ai::check_driver_version(info ? info->driver_version : "", &detail);
+    if (dc != shm_ai::DriverCheck::Ok)
+    {
+        if (detail.empty())
+            detail = "NVIDIA driver version not supported";
+        copy_str(why, why_cap, detail.c_str());
+        return false;
+    }
+    return true;
 }
 
 #if defined(_WIN32)
@@ -249,7 +272,7 @@ extern "C" SHM_EXPORT int SHM_CALL shm_runtime_info(ShmRuntimeInfo *out_info)
     }
 
     char why[SHM_RUNTIME_REASON_LEN] = {};
-    if (probe_gpu_inference(why, sizeof(why)))
+    if (probe_gpu_inference(out_info, why, sizeof(why)))
     {
         out_info->gpu_inference_available = 1;
         out_info->active_device = SHM_DEVICE_GPU;

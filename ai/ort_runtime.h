@@ -49,12 +49,23 @@ struct Tensor
                      const uint8_t *data, size_t count);
 };
 
+/* Default bounded CUDA BFC arena per session (1 GiB). */
+const uint64_t kDefaultGpuMemLimitBytes = 1024ull * 1024ull * 1024ull;
+
 struct SessionParams
 {
     int32_t intra_threads = 0;          /* 0 = ORT default */
     int32_t inter_threads = 0;          /* 0 = ORT default */
     bool optimize_graphs = true;        /* ORT_ENABLE_ALL vs ORT_ENABLE_BASIC */
     std::map<std::string, std::string> options; /* extra ORT session config entries */
+
+    /* C8 CUDA execution provider (GPU). false = CPU-only session that never
+     * touches CUDA/cuDNN. When true the session is created with a bounded
+     * CUDA arena (kSameAsRequested, gpu_mem_limit_bytes, heuristic cuDNN algo
+     * search, no CUDA graph) after lazily preloading the pinned GPU pack. */
+    bool use_cuda = false;
+    int32_t cuda_device_id = 0;
+    uint64_t gpu_mem_limit_bytes = kDefaultGpuMemLimitBytes; /* 0 = default 1 GiB */
 };
 
 class Model
@@ -93,6 +104,16 @@ private:
 /* Runtime status (pure, thread-safe, no side effects beyond lazy init). */
 bool ort_available();
 std::string ort_version();
+
+/* True when the loaded ONNX Runtime build exposes CUDAExecutionProvider.
+ * Cheap; does not load the CUDA provider DLL or create a CUDA context. */
+bool ort_has_cuda_provider();
+
+/* C8: one-time CUDA warm-up on device_id. Lazily preloads the pinned GPU pack,
+ * creates a tiny embedded-model CUDA session with the production bounded-arena
+ * profile and verifies one inference. Called from shm_set_device(), never per
+ * frame. Returns false and fills *err on any failure. */
+bool warmup_cuda(int32_t device_id, std::string *err);
 
 /* Number of live cached sessions (diagnostics/tests). */
 size_t ort_cache_size();

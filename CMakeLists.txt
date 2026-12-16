@@ -33,7 +33,9 @@ set(SHM_AI_SOURCES
     ai/ort_runtime.cpp
     ai/sha256.cpp
     ai/json.cpp
-    ai/model_loader.cpp)
+    ai/module_dir.cpp
+    ai/model_loader.cpp
+    ai/cuda_pack.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 

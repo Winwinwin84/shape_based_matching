@@ -220,7 +220,7 @@ NVIDIA driver (no CUDA toolkit), never creates a CUDA context.
 |---|---|---|---|
 | 0 | I32 | `has_nvidia_gpu` | 1 if nvcuda.dll usable and >= 1 CUDA device |
 | 4 | I32 | `gpu_count` | 0..8 reported in `gpus[]` |
-| 8 | I32 | `gpu_inference_available` | 1 if a GPU inference runtime is usable right now |
+| 8 | I32 | `gpu_inference_available` | 1 if a GPU inference runtime is usable right now (bundled ORT has CUDA provider + complete pack + driver >= 576.02) |
 | 12 | I32 | `active_device` | CPU(1) or GPU(2) — what AUTO would pick |
 | 16 | I32 | `active_gpu_index` | -1 when active device is CPU |
 | 20 | Str[32] | `driver_version` | NVIDIA driver version, e.g. "551.86" |
@@ -235,15 +235,7 @@ distinguish CPU-only stations from GPU-capable ones.
 
 ## ONNX Runtime (AI inference dependency)
 
-AI-enhanced stages (2D decode, OCR/OCV) run on ONNX Runtime **1.32.0** (CPU
-execution provider by default; GPU provider added later). Deploy these files
-next to `shm.dll` (same folder as the OpenCV runtime):
-
-```
-onnxruntime.dll
-onnxruntime_providers_shared.dll
-```
-
+AI-enhanced stages (2D decode, OCR/OCV) run on ONNX Runtime **1.32.0**.
 `shm.dll` looks for `onnxruntime.dll` **explicitly in its own folder** — never
 through the default DLL search order. This is deliberate: Windows 11 ships an
 inbox `C:\Windows\System32\onnxruntime.dll` (v1.17.x) that would otherwise
@@ -252,6 +244,90 @@ loads and all existing matching functions keep working; AI-related calls
 fail cleanly with a message from `shm_last_error()` (no crash). Models are
 loaded once per process and shared across handles/workers; `onnxruntime.dll`
 is loaded lazily on first AI use.
+
+### CPU station deployment (default)
+
+Deploy next to `shm.dll` (same folder as the OpenCV runtime):
+
+```
+onnxruntime.dll                    ORT 1.32.0 CPU build (~19.6 MB)
+onnxruntime_providers_shared.dll
+```
+
+CPU-only stations don't ship the GPU provider or `cuda\`, so
+`shm_runtime_info()` reports `gpu_inference_available = 0` with
+`"bundled onnxruntime.dll is CPU-only ..."` even if an RTX card is present.
+
+### GPU station deployment (optional CUDA pack)
+
+GPU acceleration is strictly opt-in at deployment time. In addition to the
+files above, a GPU station replaces `onnxruntime.dll` with the **ORT 1.32.0
+GPU CUDA 12 build** (~20.1 MB; same `OrtGetApiBase` version string "1.32.0")
+and adds:
+
+```
+onnxruntime.dll                    ORT 1.32.0 GPU CUDA12 build
+onnxruntime_providers_shared.dll
+onnxruntime_providers_cuda.dll     ORT CUDA execution provider (~420 MB)
+cuda\
+  cudart64_12.dll                          CUDA runtime 12.9.79
+  cublasLt64_12.dll                        cuBLAS 12.9.2.10
+  cublas64_12.dll                          cuBLAS 12.9.2.10
+  cufft64_11.dll                           cuFFT 11.4.1.4
+  nvrtc64_120_0.dll                        NVRTC 12.9.86
+  nvrtc-builtins64_129.dll                 NVRTC 12.9.86
+  cudnn64_9.dll                            cuDNN 9.10.2.21 (split DLLs)
+  cudnn_graph64_9.dll
+  cudnn_ops64_9.dll
+  cudnn_cnn64_9.dll
+  cudnn_adv64_9.dll
+  cudnn_heuristic64_9.dll
+  cudnn_engines_precompiled64_9.dll
+  cudnn_engines_runtime_compiled64_9.dll
+  licenses\                                NVIDIA/ORT license texts
+```
+
+Important: `onnxruntime_providers_cuda.dll` must sit **next to
+`onnxruntime.dll`** (ORT loads it from the `onnxruntime.dll` directory
+itself); `cuda\` holds only the CUDA/cuDNN runtime DLLs, which `shm.dll`
+preloads lazily by absolute path on first GPU use so system `PATH` copies can
+never shadow the pinned versions. Total pack is ~2.5 GB.
+
+Runtime requirements (checked, never bypassed):
+
+- NVIDIA display driver **>= 576.02** on Windows (CUDA 12.9 GA minimum; the
+  `CUDA X.Y` driver-API fallback requires >= 12.9). Older or unreadable
+  driver version → GPU inference unavailable (`fallback_reason` explains).
+- Imported VC++ 2015–2022 runtime DLLs (`MSVCP140`, `VCRUNTIME140`,
+  `VCRUNTIME140_1`) must be present on the station (the ORT CUDA provider
+  imports the dynamic CRT even though `shm.dll` itself uses `/MT`).
+- The GPU machine must be able to allocate CUDA memory; each CUDA session uses
+  a bounded BFC arena (see below) so inference cannot exhaust VRAM.
+
+`shm_runtime_info()` reports `gpu_inference_available = 1`, `active_ep =
+"cuda"` only when the bundled ORT exposes `CUDAExecutionProvider`, every file
+above is present, and the driver meets the minimum. The probe only checks
+these facts — it loads no CUDA/provider DLL and creates no CUDA context. Any
+missing file is named in `fallback_reason` (e.g.
+`GPU pack incomplete: missing cuda\cudart64_12.dll`). On such a station AUTO
+silently runs CPU and explicit `SHM_DEVICE_GPU` returns `-9`.
+
+Bounded CUDA session profile (applied to every CUDA session):
+
+| ORT CUDA option | value | reason |
+|---|---|---|
+| `arena_extend_strategy` | `kSameAsRequested` | no over-allocation growth |
+| `gpu_mem_limit` | 1 GiB default (`kDefaultGpuMemLimitBytes`) | bounded per-session arena |
+| `cudnn_conv_algo_search` | `HEURISTIC` | no exhaustive search at load time |
+| `enable_cuda_graph` | `0` | no CUDA graph capture complexity |
+| `tunable_op_enable` | `0` | deterministic startup |
+| `do_copy_in_default_stream` | `1` | safe default stream ordering |
+| `CUDA_MODULE_LOADING` env | `LAZY` (if unset) | lazy CUDA module loading |
+
+The CUDA session cache key includes `use_cuda`, device id, and `gpu_mem_limit`
+so CPU and GPU sessions (or different limits) never alias. `SessionParams`
+exposes `use_cuda`, `cuda_device_id`, `gpu_mem_limit_bytes` plus the defaults
+above for internal callers.
 
 ## shm_set_device — device for AI modules (decode / OCR / OCV)
 
@@ -270,11 +346,20 @@ Default after `shm_create` is AUTO.
 | `SHM_DEVICE_CPU` | 1 | Force CPU (bit-reproducible on every machine). |
 | `SHM_DEVICE_GPU` | 2 | Require GPU `device_index` (0-based, < `gpu_count`). Returns `-9` (`SHM_ERR_DEVICE`) with `shm_last_error()` reason if unusable; previous selection stays. |
 
-Warm-up (GPU runtime init) runs inside this call when a GPU is selected, not
-per frame, so expect a one-time startup delay on GPU stations. `device_index`
-is ignored unless mode is `SHM_DEVICE_GPU`. Check `shm_runtime_info()` first
-to log whether a GPU is available; on stations with an RTX card but no GPU
-inference runtime yet, AUTO runs CPU and explicit GPU selection returns `-9`.
+Warm-up runs inside this call when a GPU is selected, never per frame: it
+lazily preloads the pinned `cuda\` DLLs (if not already loaded), creates a
+tiny embedded ONNX model session on the CUDA execution provider with the
+bounded-arena profile and verifies one inference (`x + y` = 11..66), then
+releases the warm-up session. Measured on an RTX 4060 Laptop (driver 595.79):
+cold first CUDA session ~0.75 s total in a standalone smoke test (provider
+append ~249 ms, session create ~378 ms, first run ~126 ms, steady-state tiny
+run ~0.14 ms); inside `shm_set_device(GPU, 0)` ~17–20 ms once OS/driver caches
+are warm (second warm-up ~9–12 ms). If warm-up fails, AUTO silently stays on
+CPU and explicit GPU mode returns `-9` with the reason; previous selection
+stays on error. `device_index` is ignored unless mode is `SHM_DEVICE_GPU`.
+Check `shm_runtime_info()` first to log whether a GPU is available; on
+stations with an RTX card but CPU-only ORT or an incomplete `cuda\` pack, AUTO
+runs CPU and explicit GPU selection returns `-9`.
 
 ## Model packages — versioned model/config loader (AI modules)
 

@@ -2,6 +2,7 @@
  * (manifest.json schema 1 + file presence/size/SHA-256 validation + config). */
 #define SHM_BUILDING_DLL
 #include "model_loader.h"
+#include "module_dir.h"
 #include "shm_internal.h"
 #include "sha256.h"
 
@@ -10,12 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 namespace fs = std::filesystem;
 
@@ -278,29 +273,7 @@ std::string ModelPackage::resolve_file(const std::string &rel_path) const
 
 std::string dll_dir()
 {
-#if defined(_WIN32)
-    HMODULE self = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&dll_dir), &self) ||
-        !self)
-        return std::string();
-    wchar_t buf[32768];
-    const DWORD n = GetModuleFileNameW(self, buf, DWORD(sizeof(buf) / sizeof(buf[0])));
-    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0]))
-        return std::string();
-    try
-    {
-        fs::path p(buf, buf + n);
-        return path_to_utf8(p.parent_path());
-    }
-    catch (...)
-    {
-        return std::string();
-    }
-#else
-    return std::string();
-#endif
+    return module_dir();
 }
 
 std::string default_model_dir(ModelKind kind)

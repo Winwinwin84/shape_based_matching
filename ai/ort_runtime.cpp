@@ -1,5 +1,7 @@
-/* ai/ort_runtime.cpp — CORE phase C6: ONNX Runtime (C API) session manager */
+/* ai/ort_runtime.cpp — CORE phase C6: ONNX Runtime (C API) session manager
+ * (+ CORE phase C8: optional CUDA execution provider + bounded arena). */
 #include "ort_runtime.h"
+#include "cuda_pack.h"
 
 #include <algorithm>
 #include <cstring>
@@ -213,6 +215,84 @@ struct ValueList
     }
 };
 
+/* Embedded tiny ONNX model (opset 13): sum = x + y for float[2,3] inputs.
+ * Same bytes as the C6 test fixture (104 bytes); used for CUDA warm-up so no
+ * external file is needed at startup. */
+const uint8_t kTinyWarmupModel[] = {
+    0x08, 0x08, 0x3a, 0x5e, 0x0a, 0x10, 0x0a, 0x01, 0x78, 0x0a, 0x01, 0x79, 0x12, 0x03, 0x73, 0x75,
+    0x6d, 0x22, 0x03, 0x41, 0x64, 0x64, 0x12, 0x09, 0x61, 0x64, 0x64, 0x5f, 0x67, 0x72, 0x61, 0x70,
+    0x68, 0x5a, 0x13, 0x0a, 0x01, 0x78, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x01, 0x12, 0x08, 0x0a, 0x02,
+    0x08, 0x02, 0x0a, 0x02, 0x08, 0x03, 0x5a, 0x13, 0x0a, 0x01, 0x79, 0x12, 0x0e, 0x0a, 0x0c, 0x08,
+    0x01, 0x12, 0x08, 0x0a, 0x02, 0x08, 0x02, 0x0a, 0x02, 0x08, 0x03, 0x62, 0x15, 0x0a, 0x03, 0x73,
+    0x75, 0x6d, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x01, 0x12, 0x08, 0x0a, 0x02, 0x08, 0x02, 0x0a, 0x02,
+    0x08, 0x03, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d};
+
+/* Append the CUDA execution provider with the C8 bounded-arena profile.
+ * Lazily preloads the pinned CUDA/cuDNN DLLs first; ORT loads the provider DLL
+ * from the module directory. */
+bool apply_cuda_ep(const OrtApi *api, OrtSessionOptions *opts, const SessionParams &params,
+                   std::string *err)
+{
+    if (params.cuda_device_id < 0)
+    {
+        set_err(err, "CUDA EP: invalid cuda_device_id " + std::to_string(params.cuda_device_id));
+        return false;
+    }
+    std::string pack_err;
+    if (!load_gpu_pack(&pack_err))
+    {
+        set_err(err, "CUDA EP: " + (pack_err.empty() ? "GPU pack unavailable" : pack_err));
+        return false;
+    }
+
+    OrtCUDAProviderOptionsV2 *cuda_opts = nullptr;
+    if (!check_status(api, api->CreateCUDAProviderOptions(&cuda_opts), err,
+                      "CreateCUDAProviderOptions"))
+        return false;
+    struct CudaOptGuard
+    {
+        const OrtApi *a;
+        OrtCUDAProviderOptionsV2 *o;
+        ~CudaOptGuard()
+        {
+            if (o)
+                a->ReleaseCUDAProviderOptions(o);
+        }
+    } cg{api, cuda_opts};
+
+    const std::string dev = std::to_string(params.cuda_device_id);
+    const uint64_t mem =
+        params.gpu_mem_limit_bytes ? params.gpu_mem_limit_bytes : kDefaultGpuMemLimitBytes;
+    const std::string mem_bytes = std::to_string(mem);
+    const char *keys[] = {
+        "device_id",
+        "arena_extend_strategy",
+        "gpu_mem_limit",
+        "cudnn_conv_algo_search",
+        "do_copy_in_default_stream",
+        "enable_cuda_graph",
+        "tunable_op_enable",
+    };
+    const char *vals[] = {
+        dev.c_str(),
+        "kSameAsRequested",
+        mem_bytes.c_str(),
+        "HEURISTIC",
+        "1",
+        "0",
+        "0",
+    };
+    if (!check_status(api,
+                      api->UpdateCUDAProviderOptions(cuda_opts, keys, vals,
+                                                     sizeof(keys) / sizeof(keys[0])),
+                      err, "UpdateCUDAProviderOptions"))
+        return false;
+    if (!check_status(api, api->SessionOptionsAppendExecutionProvider_CUDA_V2(opts, cuda_opts),
+                      err, "SessionOptionsAppendExecutionProvider_CUDA_V2"))
+        return false;
+    return true;
+}
+
 #endif // SHM_HAVE_ONNXRUNTIME
 } // namespace
 
@@ -292,6 +372,17 @@ std::shared_ptr<const Model> Model::get_or_load(const std::string &model_path,
         key += "|it=" + std::to_string(params.intra_threads);
         key += "|et=" + std::to_string(params.inter_threads);
         key += "|opt=" + std::string(params.optimize_graphs ? "1" : "0");
+        if (params.use_cuda)
+        {
+            const uint64_t mem = params.gpu_mem_limit_bytes ? params.gpu_mem_limit_bytes
+                                                            : kDefaultGpuMemLimitBytes;
+            key += "|cuda=1|dev=" + std::to_string(params.cuda_device_id) +
+                   "|gpu_mem=" + std::to_string(mem);
+        }
+        else
+        {
+            key += "|cuda=0";
+        }
         for (const auto &kv : params.options)
             key += "|" + kv.first + "=" + kv.second;
 
@@ -336,6 +427,11 @@ std::shared_ptr<const Model> Model::get_or_load(const std::string &model_path,
         {
             if (!check_status(api, api->AddSessionConfigEntry(opts, kv.first.c_str(), kv.second.c_str()),
                               err, "AddSessionConfigEntry"))
+                return nullptr;
+        }
+        if (params.use_cuda)
+        {
+            if (!apply_cuda_ep(api, opts, params, err))
                 return nullptr;
         }
 
@@ -603,6 +699,194 @@ std::string ort_version()
         return ps.version;
 #endif
     return std::string();
+}
+
+bool ort_has_cuda_provider()
+{
+#ifdef SHM_HAVE_ONNXRUNTIME
+    try
+    {
+        ProcessState &ps = state();
+        if (!ps.ok || !ps.api)
+            return false;
+        std::lock_guard<std::mutex> lk(ps.mtx);
+        char **provs = nullptr;
+        int n = 0;
+        OrtStatus *st = ps.api->GetAvailableProviders(&provs, &n);
+        if (st)
+        {
+            ps.api->ReleaseStatus(st);
+            return false;
+        }
+        bool found = false;
+        for (int i = 0; i < n; ++i)
+        {
+            if (provs && provs[i] && std::strcmp(provs[i], "CUDAExecutionProvider") == 0)
+                found = true;
+        }
+        if (provs && ps.api->ReleaseAvailableProviders)
+            ps.api->ReleaseAvailableProviders(provs, n);
+        return found;
+    }
+    catch (...)
+    {
+        return false;
+    }
+#else
+    return false;
+#endif
+}
+
+bool warmup_cuda(int32_t device_id, std::string *err)
+{
+    if (err)
+        err->clear();
+#ifdef SHM_HAVE_ONNXRUNTIME
+    try
+    {
+        ProcessState &ps = state();
+        if (!ps.ok || !ps.api)
+        {
+            set_err(err, ps.init_error.empty() ? "ONNX Runtime unavailable" : ps.init_error);
+            return false;
+        }
+        if (device_id < 0)
+        {
+            set_err(err, "CUDA warm-up: invalid device index " + std::to_string(device_id));
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(ps.mtx);
+        const OrtApi *api = ps.api;
+
+        SessionParams params;
+        params.use_cuda = true;
+        params.cuda_device_id = device_id;
+        params.optimize_graphs = false; /* tiny add graph; no optimization needed */
+
+        OrtSessionOptions *opts = nullptr;
+        if (!check_status(api, api->CreateSessionOptions(&opts), err, "warm-up CreateSessionOptions"))
+            return false;
+        struct OptGuard
+        {
+            const OrtApi *a;
+            OrtSessionOptions *o;
+            ~OptGuard()
+            {
+                if (o)
+                    a->ReleaseSessionOptions(o);
+            }
+        } og{api, opts};
+
+        if (!check_status(api, api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC), err,
+                          "warm-up SetSessionGraphOptimizationLevel"))
+            return false;
+        if (!apply_cuda_ep(api, opts, params, err))
+            return false;
+
+        OrtSession *session = nullptr;
+        if (!check_status(api,
+                          api->CreateSessionFromArray(ps.env, kTinyWarmupModel,
+                                                      sizeof(kTinyWarmupModel), opts, &session),
+                          err, "warm-up CreateSessionFromArray"))
+            return false;
+        struct SessGuard
+        {
+            const OrtApi *a;
+            OrtSession *s;
+            ~SessGuard()
+            {
+                if (s)
+                    a->ReleaseSession(s);
+            }
+        } sg{api, session};
+
+        OrtMemoryInfo *mem_info = nullptr;
+        if (!check_status(api,
+                          api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem_info),
+                          err, "warm-up CreateCpuMemoryInfo"))
+            return false;
+        struct MemGuard
+        {
+            const OrtApi *a;
+            OrtMemoryInfo *m;
+            ~MemGuard()
+            {
+                if (m)
+                    a->ReleaseMemoryInfo(m);
+            }
+        } mg{api, mem_info};
+
+        const int64_t shape[2] = {2, 3};
+        float xv[6] = {1, 2, 3, 4, 5, 6};
+        float yv[6] = {10, 20, 30, 40, 50, 60};
+        ValueList in_vals;
+        in_vals.api = api;
+        in_vals.vals.assign(2, nullptr);
+        if (!check_status(api,
+                          api->CreateTensorWithDataAsOrtValue(
+                              mem_info, xv, sizeof(xv), shape, 2,
+                              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals.vals[0]),
+                          err, "warm-up input x"))
+            return false;
+        if (!check_status(api,
+                          api->CreateTensorWithDataAsOrtValue(
+                              mem_info, yv, sizeof(yv), shape, 2,
+                              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_vals.vals[1]),
+                          err, "warm-up input y"))
+            return false;
+
+        const char *in_names[] = {"x", "y"};
+        const char *out_names[] = {"sum"};
+        ValueList out_vals;
+        out_vals.api = api;
+        out_vals.vals.assign(1, nullptr);
+        if (!check_status(api,
+                          api->Run(session, nullptr, in_names, in_vals.vals.data(), 2, out_names,
+                                   1, out_vals.vals.data()),
+                          err, "warm-up Run"))
+            return false;
+        OrtValue *oval = out_vals.vals[0];
+        if (!oval)
+        {
+            set_err(err, "CUDA warm-up: NULL output");
+            return false;
+        }
+        float *data = nullptr;
+        if (!check_status(api,
+                          api->GetTensorMutableData(oval, reinterpret_cast<void **>(&data)), err,
+                          "warm-up GetTensorMutableData"))
+            return false;
+        if (!data)
+        {
+            set_err(err, "CUDA warm-up: NULL output data");
+            return false;
+        }
+        const float expect[6] = {11, 22, 33, 44, 55, 66};
+        for (int i = 0; i < 6; ++i)
+        {
+            if (data[i] != expect[i])
+            {
+                set_err(err, "CUDA warm-up: wrong inference result");
+                return false;
+            }
+        }
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        set_err(err, std::string("CUDA warm-up exception: ") + e.what());
+        return false;
+    }
+    catch (...)
+    {
+        set_err(err, "CUDA warm-up unknown exception");
+        return false;
+    }
+#else
+    (void)device_id;
+    set_err(err, "ONNX Runtime not available in this build (SHM_HAVE_ONNXRUNTIME not set)");
+    return false;
+#endif
 }
 
 size_t ort_cache_size()

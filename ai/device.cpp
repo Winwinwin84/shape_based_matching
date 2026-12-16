@@ -1,9 +1,10 @@
 /* ai/device.cpp — CORE phase C5: device selection + warm-up
  *
- * Warm-up is where a GPU runtime (ORT CUDA EP session creation + a tiny dummy
- * inference, C6/C8) is initialized once per process, never inside a per-frame
- * AI call. Until the GPU runtime lands, warmup_gpu() reports unavailable and
- * AUTO falls back to CPU while explicit SHM_DEVICE_GPU returns SHM_ERR_DEVICE.
+ * Warm-up is where the GPU runtime (C8: lazy GPU pack preload + ORT CUDA EP
+ * session creation + tiny embedded-model inference) is initialized once per
+ * process inside shm_set_device(), never inside a per-frame AI call. AUTO
+ * falls back silently to CPU on any failure; explicit SHM_DEVICE_GPU returns
+ * SHM_ERR_DEVICE with the reason.
  */
 #define SHM_BUILDING_DLL
 #include "shm_internal.h"
@@ -27,18 +28,17 @@ void copy_why(char *why, size_t cap, const char *text)
     why[n] = '\0';
 }
 
-/* C8 replaces this body with real GPU runtime warm-up (ORT CUDA session +
- * tiny test inference). Returns true when the GPU at index is ready to use. */
+/* C8: real GPU runtime warm-up (lazy CUDA pack preload + tiny CUDA session
+ * inference). Returns true when the GPU at index is ready to use. */
 bool warmup_gpu(int32_t gpu_index, char *why, size_t why_cap)
 {
-    (void)gpu_index;
-    if (!shm_ai::ort_available())
-        copy_why(why, why_cap,
-                 "ONNX Runtime unavailable in this build (CPU AI runtime absent)");
-    else
-        copy_why(why, why_cap,
-                 "GPU inference runtime not available (CUDA EP integration pending: C8)");
-    return false;
+    std::string err;
+    if (!shm_ai::warmup_cuda(gpu_index, &err))
+    {
+        copy_why(why, why_cap, err.empty() ? "GPU warm-up failed" : err.c_str());
+        return false;
+    }
+    return true;
 }
 } // namespace
 
