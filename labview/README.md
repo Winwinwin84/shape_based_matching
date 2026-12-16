@@ -40,13 +40,16 @@ shm_set_num_threads(I32 n) -> I32
     Process-wide; call once at startup before any finds. n<=0 restores 4.
 
 shm_set_config(handle, I32 pyramid_depth) -> I32
-    pyramid_depth 2 (default), 3, or 0 (auto). Depth 3 adds a 1/16-resolution
-    pass that only helps when the object is small relative to the scene; leave
-    at 2 for large templates. With 0 (auto) the depth is chosen from the first
-    template's size at shm_add_template time: any side < 96 px -> depth 3,
-    otherwise depth 2; the model file always stores the resolved concrete depth
-    (2 or 3), never 0. Call before shm_add_template / shm_load. Stored in the
-    model file and restored by shm_load.
+    pyramid_depth 2 (default), 3, or 0 (auto). Depth 3 adds a coarser
+    (1/4-resolution) first pass that prunes far more full-resolution refinements,
+    so it is usually faster - but only if the template still has enough edges at
+    that scale to match reliably. With 0 (auto) the depth is inspected at
+    shm_add_template time: the deepest level is chosen whose coarsest template
+    still yields at least max(8, num_features/16) model points, so a template too
+    small to survive the coarse pass stays at depth 2 instead of being missed.
+    The model file always stores the resolved concrete depth (2 or 3), never 0.
+    Call before shm_add_template / shm_load. Stored in the model file and
+    restored by shm_load.
 
 shm_set_subpixel(handle, I32 enable) -> I32
     enable 0 (default) or 1. With 1, the reported x/y get a sub-pixel
@@ -99,6 +102,17 @@ shm_set_score_relax(handle, Single factor) -> I32
     Not stored in the model file; re-applied automatically after shm_load /
     shm_clear, but per-instance — set it again after shm_create in a new
     session. Any time is safe (does not invalidate templates).
+
+shm_set_auto_contrast(handle, I32 enable) -> I32
+    enable 0 (default) keeps the fixed gradient thresholds (weak 30 / strong 60,
+    squared-gradient units). With 1, both thresholds are estimated from each
+    template's own gradient histogram at training time (strong = 90th percentile
+    of the gradient magnitude, weak = 55th, clamped to [10, 200]), which suits
+    low-contrast or reflective parts the fixed values under- or over-segment.
+    Call BEFORE shm_add_template / shm_train_from_samples — it affects training,
+    not matching, so it has no effect on an already-trained model. Per-instance,
+    not stored in the model file, so re-apply it after shm_create in a new
+    session if you rely on it. Default 0 is bit-identical to earlier builds.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)
@@ -180,6 +194,46 @@ shm_find(
 coordinates (0-based; fractional when `shm_set_subpixel` is on). `angles` uses
 the same sign convention as `angle_start/angle_extent`. `scales` is relative to
 the trained template.
+
+## shm_score_visualization (optional diagnostic — why did it score what it scored?)
+
+Takes one pose back from `shm_find` and reports which model features actually found
+their edge in the scene. Use it to find out *where* a match is weak (shadow, texture,
+a neighbouring part covering it) instead of guessing from a single scalar score, and
+as a free occlusion / missing-part measure.
+
+```
+shm_score_visualization(
+  handle            Pointer
+  gray              Pointer   <- same image shm_find was called on
+  width height      I32
+  step              I32       <- 0
+  class_id          C string
+  x y angle scale   Double    <- one pose from shm_find
+  max_unmatched     I32       <- capacity of the two arrays below (0 = counts only)
+  out_matched       I32*      <- features found with the modelled orientation
+  out_partial       I32*      <- found one orientation bin off (pass NULL if unused)
+  out_total         I32*      <- all level-0 model features
+  out_unmatched_x   Double array  <- scene coords of features with NO edge found
+  out_unmatched_y   Double array
+  out_unmatched_count I32*    <- how many coordinates were written
+) -> I32 error
+```
+
+The counts reproduce the score exactly, because they *are* the score's own per-feature
+credit (4 = right orientation, 3 = adjacent bin, 0 = no edge):
+
+```
+score = (4*out_matched + 3*out_partial) * 100 / (4*out_total)
+```
+
+So `out_matched/out_total*100` alone sits *below* the score whenever some contours are
+one bin off — that is expected, not a bug. The occlusion signal is
+`out_total - out_matched - out_partial` (features with no edge at all) together with
+their coordinates. Read-only: safe to call from a worker thread alongside `shm_find`.
+Measured on the test scene: reported 98.0469 vs recomputed 98.0469; with a patch of
+background painted over the part, presence drops 100% -> 89.8% and all 13 missing
+features land inside the painted patch.
 
 ## shm_save / shm_load
 

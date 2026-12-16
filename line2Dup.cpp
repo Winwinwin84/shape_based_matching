@@ -1145,6 +1145,30 @@ void Detector::setPyramidDepth(int depth)
         T_at_level.push_back(4 << l); // {4, 8} or {4, 8, 16}
 }
 
+int Detector::inspectPyramidDepth(const cv::Mat &source, const cv::Mat &mask,
+                                  int num_features, int min_points) const
+{
+    // Mirror addTemplate's per-level feature extraction (process + pyrDown +
+    // extractTemplate) and count how many model points survive at each level.
+    // depth d searches at level d-1, so depth 3 is only safe when level 2 still
+    // yields >= min_points features; otherwise fall back to depth 2 (the floor).
+    Ptr<ColorGradientPyramid> qp = modality->process(source, mask);
+    if (num_features > 0)
+        qp->num_features = num_features;
+
+    int features_at_level2 = 0;
+    for (int l = 0; l < 3; ++l)
+    {
+        if (l > 0)
+            qp->pyrDown();
+        Template tmp;
+        const bool ok = qp->extractTemplate(tmp);
+        if (l == 2)
+            features_at_level2 = ok ? static_cast<int>(tmp.features.size()) : 0;
+    }
+    return features_at_level2 >= min_points ? 3 : 2;
+}
+
 // Build the 8 linear memories from a quantized orientation map.
 // With sc, every buffer comes from the per-level scratch pool: the lm[j]
 // headers are pre-sized on the caller thread (so the chunk threads below

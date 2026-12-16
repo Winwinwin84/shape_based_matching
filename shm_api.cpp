@@ -44,6 +44,7 @@ struct Instance
     int refine_mode = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float score_relax = 1.0f;
     float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
+    bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -122,6 +123,43 @@ cv::Mat warp(const cv::Mat &src, cv::Point2f center, float angle, float scale)
     cv::Mat dst;
     cv::warpAffine(src, dst, rot, src.size());
     return dst;
+}
+
+// Estimate the gradient thresholds from a template's own gradient distribution
+// (HALCON-style automatic contrast). `magnitude` is dx^2+dy^2 (CV_32F); the
+// thresholds are in linear-gradient units (compared as threshold^2). Returns
+// false when the image has too little gradient structure to estimate from.
+bool estimateThresholds(line2Dup::Detector &det, const cv::Mat &base, const cv::Mat &mask,
+                        float &weak_out, float &strong_out)
+{
+    cv::Ptr<line2Dup::ColorGradientPyramid> qp = det.getModalities()->process(base, mask);
+    const cv::Mat mag = qp->magnitude;
+    std::vector<float> vals;
+    vals.reserve(size_t(mag.rows) * mag.cols);
+    for (int r = 0; r < mag.rows; ++r)
+    {
+        const float *p = mag.ptr<float>(r);
+        for (int c = 0; c < mag.cols; ++c)
+            if (p[c] > 0.f)
+                vals.push_back(p[c]);
+    }
+    if (vals.size() < 16)
+        return false;
+    std::sort(vals.begin(), vals.end());
+    auto pct = [&](double q) -> float {
+        size_t i = static_cast<size_t>(q * (vals.size() - 1));
+        return vals[i];
+    };
+    // percentiles of squared magnitude -> linear-gradient thresholds
+    float strong = std::sqrt(pct(0.90));
+    float weak = std::sqrt(pct(0.55));
+    strong = std::min(std::max(strong, 10.f), 200.f);
+    weak = std::min(std::max(weak, 10.f), 200.f);
+    if (weak >= strong)
+        weak = strong * 0.6f;
+    weak_out = weak;
+    strong_out = strong;
+    return true;
 }
 } // namespace
 
@@ -292,6 +330,28 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor)
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_auto_contrast: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->auto_contrast = (enable != 0);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_auto_contrast: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -339,17 +399,6 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
             return SHM_ERR_INVALID_ARG;
         }
 
-        // Auto pyramid depth (shm_set_config 0): resolve once from the first
-        // template's size. A small template is down-sampled a lot before the
-        // coarse search, so the extra 1/16 level pays off; a large one already
-        // has enough coarse signal and the extra level only costs time. The
-        // resolved value is stored so shm_save / shm_clear see a concrete depth.
-        if (inst->pyramid_depth == 0)
-        {
-            inst->pyramid_depth = (width < 96 || height < 96) ? 3 : 2;
-            inst->det.setPyramidDepth(inst->pyramid_depth);
-        }
-
         cv::Mat img = wrap(gray, width, height, step);
 
         // Pad so rotated variants never clip the object (mirror of the manual
@@ -368,6 +417,33 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
         {
             padded_mask.setTo(0);
             wrap(mask, width, height, step).copyTo(padded_mask(cv::Rect(pad, pad, width, height)));
+        }
+
+        // Auto pyramid depth (shm_set_config 0): inspect how many features the
+        // template still yields at the coarsest searched level and pick the deepest
+        // level that keeps enough model points (HALCON NumLevels='auto'). The
+        // resolved value is stored so shm_save / shm_clear see a concrete depth.
+        //
+        // min_points: 8 at the very least, num_features/16 for feature-rich
+        // templates. Measured on the acceptance template: a 270 px template keeps
+        // 24-32 features at 1/4 res (depth 3 is safe and ~2.7x faster), a 90 px
+        // crop keeps 11 (depth 3 safe, ~7x faster), a 64 px crop keeps NONE - the
+        // coarse similarity map would be identically zero and the object could
+        // never be found, so depth 2 is mandatory there.
+        if (inst->pyramid_depth == 0)
+        {
+            const int nf_eff = num_features > 0 ? num_features : 63; // 63 = library default
+            const int mp = std::max(8, nf_eff / 16);
+            inst->pyramid_depth = inst->det.inspectPyramidDepth(padded_img, padded_mask, num_features, mp);
+            inst->det.setPyramidDepth(inst->pyramid_depth);
+        }
+
+        // Automatic gradient-threshold estimation (opt-in, off by default).
+        if (inst->auto_contrast)
+        {
+            float wk, st;
+            if (estimateThresholds(inst->det, padded_img, padded_mask, wk, st))
+                inst->det.setThresholds(wk, st);
         }
 
         const std::vector<float> angles = make_angles(angle_start, angle_extent, angle_step);
@@ -489,13 +565,6 @@ SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_sam
             return SHM_ERR_INVALID_ARG;
         }
 
-        // Auto pyramid depth (mirrors shm_add_template).
-        if (inst->pyramid_depth == 0)
-        {
-            inst->pyramid_depth = (width < 96 || height < 96) ? 3 : 2;
-            inst->det.setPyramidDepth(inst->pyramid_depth);
-        }
-
         const int N = static_cast<int>(num_samples);
         const int K = std::max(1, std::min(N, static_cast<int>(std::lround(min_support * N))));
         const size_t step_eff = step > 0 ? static_cast<size_t>(step) : static_cast<size_t>(width);
@@ -527,6 +596,23 @@ SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_sam
                 wrap(mbase, width, height, step).copyTo(pm(cv::Rect(pad, pad, width, height)));
             }
             padded_masks[s] = pm;
+        }
+
+        // Auto pyramid depth (mirrors shm_add_template): inspect the first sample.
+        if (inst->pyramid_depth == 0)
+        {
+            const int nf_eff = num_features > 0 ? num_features : 63; // 63 = library default
+            const int mp = std::max(8, nf_eff / 16);
+            inst->pyramid_depth = inst->det.inspectPyramidDepth(padded_imgs[0], padded_masks[0], num_features, mp);
+            inst->det.setPyramidDepth(inst->pyramid_depth);
+        }
+
+        // Automatic gradient-threshold estimation (opt-in, off by default).
+        if (inst->auto_contrast)
+        {
+            float wk, st;
+            if (estimateThresholds(inst->det, padded_imgs[0], padded_masks[0], wk, st))
+                inst->det.setThresholds(wk, st);
         }
 
         const std::vector<float> angles = make_angles(angle_start, angle_extent, angle_step);
@@ -955,6 +1041,203 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
     catch (...)
     {
         set_error("shm_find: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
+                                                const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                                const char *class_id,
+                                                double x, double y, double angle, double scale,
+                                                int32_t max_unmatched,
+                                                int32_t *out_matched, int32_t *out_partial,
+                                                int32_t *out_total,
+                                                double *out_unmatched_x, double *out_unmatched_y,
+                                                int32_t *out_unmatched_count)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_score_visualization: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!gray || width <= 0 || height <= 0 || !class_id || !class_id[0] ||
+            !out_matched || !out_total || !out_unmatched_count ||
+            (max_unmatched > 0 && (!out_unmatched_x || !out_unmatched_y)))
+        {
+            set_error("shm_score_visualization: null buffer or bad argument");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (max_unmatched < 0)
+            max_unmatched = 0;
+        *out_matched = 0;
+        *out_total = 0;
+        *out_unmatched_count = 0;
+
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx); // read-only, like shm_find
+
+        auto cd = inst->classes.find(class_id);
+        if (cd == inst->classes.end())
+        {
+            set_error(std::string("shm_score_visualization: unknown class '") + class_id + "'");
+            return SHM_ERR_INVALID_ARG;
+        }
+        const ClassData &cls = cd->second;
+        if (cls.infos.empty())
+        {
+            set_error("shm_score_visualization: class has no templates");
+            return SHM_ERR_NOT_TRAINED;
+        }
+
+        // Find the trained template this pose came from: nearest trained angle
+        // (circular), ties broken by nearest scale. shm_find reports
+        // angle = ti.angle + dangle with dangle ~ 0 (or small after ICP), so the
+        // nearest template is the right one; a pose far from every template is a
+        // caller error and would only produce meaningless diagnostics.
+        int best = -1;
+        double best_da = 1e300, best_ds = 1e300;
+        for (size_t i = 0; i < cls.infos.size(); ++i)
+        {
+            double da = std::fabs(wrap_angle_deg(angle - cls.infos[i].angle));
+            if (da > 180.0)
+                da = 360.0 - da;
+            const double ds = std::fabs(scale - cls.infos[i].scale);
+            if (da < best_da || (da == best_da && ds < best_ds))
+            {
+                best_da = da;
+                best_ds = ds;
+                best = static_cast<int>(i);
+            }
+        }
+        if (best < 0 || best_da > 10.0 || best_ds > 0.25 * std::max(1.0, std::fabs(scale)))
+        {
+            set_error("shm_score_visualization: pose matches no trained template of this class");
+            return SHM_ERR_INVALID_ARG;
+        }
+        const TemplateInfo &ti = cls.infos[size_t(best)];
+        const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(class_id, best);
+        if (tp.empty() || tp[0].features.empty())
+        {
+            set_error("shm_score_visualization: template has no level-0 features");
+            return SHM_ERR_NOT_TRAINED;
+        }
+        const line2Dup::Template &tp0 = tp[0];
+
+        // Pad the scene exactly like shm_find so the quantized orientation map is
+        // pixel-aligned with the one the scorer used.
+        cv::Mat img = wrap(gray, width, height, step);
+        cv::Mat scene = img;
+        const int align = inst->pyramid_depth >= 3 ? 64 : 16;
+        const int W2 = (width + align - 1) & ~(align - 1);
+        const int H2 = (height + align - 1) & ~(align - 1);
+        if (W2 != width || H2 != height || !img.isContinuous())
+        {
+            scene = cv::Mat::zeros(H2, W2, CV_8UC1);
+            img.copyTo(scene(cv::Rect(0, 0, width, height)));
+        }
+
+        cv::Ptr<line2Dup::ColorGradientPyramid> qp = inst->det.getModalities()->process(scene);
+        cv::Mat quantized;
+        qp->quantize(quantized); // CV_8U, one orientation bit per pixel, 0 = no edge
+
+        // Level-0 geometry. match() scores feature f against scene pixel
+        // (m.x + f.x - off, m.y + f.y - off) with off = T/2 + (T%2-1) and
+        // T = T_at_level[0] = 4 (setPyramidDepth). shm_find reports
+        // x = m.x + m.dx - tl_x + anchor_x, so the integer-plus-refined match
+        // position is m.x + m.dx = x + tl_x - anchor_x.
+        //
+        // The scorer's per-feature response (SIMILARITY_LUT, applied to the spread
+        // orientation map) is 4 when the feature's own orientation is present, 3
+        // when only an ADJACENT one is (orientations are quantized to 8 bins, so a
+        // bin either side still earns most of the credit), and 0 when no usable edge
+        // is there. So score = (4*exact + 3*adjacent) / (4*total) * 100 exactly.
+        // Verified: this reproduces shm_find's score to the last integer for every
+        // pose on the acceptance scene.
+        const int T = 4;
+        const int off = T / 2 + (T % 2 - 1);
+        const long long bx = std::llround(x + double(tp0.tl_x) - double(ti.anchor_x)) - off;
+        const long long by = std::llround(y + double(tp0.tl_y) - double(ti.anchor_y)) - off;
+
+        int matched = 0, partial = 0, total = 0, written = 0;
+        for (const line2Dup::Feature &f : tp0.features)
+        {
+            ++total;
+            const long long sx = bx + f.x;
+            const long long sy = by + f.y;
+            const int bit_exact = 1 << f.label;
+            const int bit_adj = (1 << ((f.label + 1) & 7)) | (1 << ((f.label + 7) & 7));
+
+            // The scorer OR-s the quantized orientations over the T x T block that
+            // STARTS at the feature pixel (spread()) and reads one bit out of it.
+            // A feature outside the image can never match, which is also what the
+            // scorer does (it skips it, but it still counts in the denominator).
+            bool exact = false, adj = false;
+            for (long long r = sy; r < sy + T && !exact; ++r)
+            {
+                if (r < 0 || r >= quantized.rows)
+                    continue;
+                const uchar *qr = quantized.ptr<uchar>(static_cast<int>(r));
+                for (long long c = sx; c < sx + T; ++c)
+                {
+                    if (c < 0 || c >= quantized.cols)
+                        continue;
+                    const int v = qr[c];
+                    if (!v)
+                        continue;
+                    if (v & bit_exact)
+                    {
+                        exact = true;
+                        break;
+                    }
+                    if (v & bit_adj)
+                        adj = true;
+                }
+            }
+
+            if (exact)
+            {
+                ++matched;
+                continue;
+            }
+            if (adj)
+            {
+                ++partial;
+                continue; // present but rotated: costs score, but it is not missing
+            }
+
+            // No usable edge here: this model contour is missing from the scene.
+            // That is the occlusion / defect signal, so it gets a coordinate.
+            if (written < max_unmatched)
+            {
+                out_unmatched_x[written] = double(sx);
+                out_unmatched_y[written] = double(sy);
+                ++written;
+            }
+        }
+
+        *out_matched = matched;
+        if (out_partial)
+            *out_partial = partial;
+        *out_total = total;
+        *out_unmatched_count = written;
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_score_visualization: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_score_visualization: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_score_visualization: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }

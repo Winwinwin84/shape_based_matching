@@ -207,6 +207,16 @@ public:
     void setPyramidDepth(int depth);
 
     /**
+     * \brief HALCON-style automatic pyramid depth: inspect how many features the
+     * template still yields at each pyramid level and return the deepest searched
+     * level that keeps at least \p min_points model points. depth 3 searches at
+     * level 2 (1/4 res); if level 2 has < min_points features, return 2. Never
+     * returns below 2. \p source is the (already padded/warped) base template.
+     */
+    int inspectPyramidDepth(const cv::Mat &source, const cv::Mat &mask,
+                            int num_features, int min_points) const;
+
+    /**
      * \brief Enable sub-pixel refinement of the reported centre. After the
      * integer peak is found at full resolution, a parabola is fitted to the
      * response surface around it to estimate a continuous position offset
@@ -237,6 +247,18 @@ public:
      * passes the full threshold at level 0.
      */
     void setCoarseScoreFactor(float f) { coarse_score_factor_ = f; }
+
+    /**
+     * \brief Override the gradient-magnitude thresholds used at training time
+     * (squared-gradient units: a feature survives when magnitude = dx^2+dy^2 >
+     * strong^2, and the orientation quantization uses weak^2). Used by the
+     * automatic contrast estimator; the default 30/60 is otherwise unchanged.
+     */
+    void setThresholds(float weak, float strong)
+    {
+        modality->weak_threshold = weak;
+        modality->strong_threshold = strong;
+    }
 
     const std::vector<Template> &getTemplates(const std::string &class_id, int template_id) const;
 

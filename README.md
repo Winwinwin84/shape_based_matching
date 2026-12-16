@@ -39,10 +39,23 @@ LabVIEW's Call Library Function Node. Highlights:
   (½-res) pyramid level only, so genuine objects whose context differs from
   the training crop are no longer dropped before level-0 refinement; the full
   `min_score` still applies at level 0. Default 1.0 = bit-identical.
-- `shm_set_config(handle, 0)` auto-selects the search pyramid depth from the
-  first template's size (any side < 96 px → depth 3, else 2); the model file
-  always stores the resolved concrete depth. The match path reuses per-thread
-  scratch buffers (no per-frame multi-MB heap churn); results are unchanged.
+- `shm_set_config(handle, 0)` auto-selects the search pyramid depth by inspecting
+  the template: the deepest level whose coarsest template still yields at least
+  `max(8, num_features/16)` model points is used, so a template too small to
+  survive the coarse pass stays at depth 2 instead of being missed (measured:
+  64 px → 2, 90 px → 3, 270 px → 3); the model file always stores the resolved
+  concrete depth. The match path reuses per-thread scratch buffers (no per-frame
+  multi-MB heap churn); results are unchanged.
+- `shm_score_visualization(handle, …, pose, …)` breaks a `shm_find` pose down per
+  model feature: how many found their edge, how many were one orientation bin
+  off, and the scene coordinates of the ones with no edge at all — so you can see
+  *where* a match is weak and use the missing-feature count as an occlusion /
+  missing-part measure. The counts reproduce the score exactly:
+  `score = (4·matched + 3·partial)·100 / (4·total)`, which is the scorer's own
+  per-feature credit. Pure post-hoc analysis; `shm_find` is untouched.
+- `shm_set_auto_contrast(handle, 1)` estimates the gradient thresholds from each
+  template's own gradient histogram instead of the fixed 30/60, for low-contrast
+  or reflective parts. Default 0 = bit-identical.
 - `shm_train_from_samples(handle, N, ...)` trains one class from N pre-aligned
   samples and keeps only the edge features that recur across them (automatic
   contour pruning): reflections/shadows/noise present in only some samples are

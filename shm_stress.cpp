@@ -917,7 +917,14 @@ static int read_saved_depth(const char *path)
 
 static void test_auto_depth(const cv::Mat &scene, const cv::Mat &templ)
 {
-    printf("\n[auto depth] shm_set_config(0): small -> 3, large -> 2\n");
+    // Task F replaced Task D's size heuristic (<96px -> 3, else 2) with HALCON's
+    // real rule: the deepest searched level must still keep enough model points
+    // (>= max(8, num_features/16)). Measured feature counts for this template at
+    // 1/4 resolution: 64px -> 0, 90px -> 11, 270px -> 24. So a 64px template must
+    // floor to depth 2 (with zero coarse features the coarse similarity map is
+    // identically zero and the object could never be found), while 90px and 270px
+    // take depth 3 - measured faster than depth 2 at identical score.
+    printf("\n[auto depth] shm_set_config(0): inspect-based depth (coarsest level keeps enough points)\n");
 
     // invalid value still rejected
     ShmHandle hb = shm_create();
@@ -925,37 +932,43 @@ static void test_auto_depth(const cv::Mat &scene, const cv::Mat &templ)
     CHECK(shm_set_config(hb, 1) == SHM_ERR_INVALID_ARG, "set_config(1) -> INVALID_ARG");
     shm_destroy(hb);
 
-    // small (90x90 < 96) -> depth 3. Full-angle training and a find on the real
-    // scene: the deeper pyramid is where a small template pays off most (measured
-    // ~7x faster than depth 2 at identical score), so this also proves the
-    // auto-resolved model works end-to-end (train -> find), not just that it saves.
-    // NOTE: do not name anything `small` — windows.h (rpcndr.h) #defines it to char.
-    ShmHandle hs = shm_create();
-    CHECK(shm_set_config(hs, 0) == SHM_OK, "set_config(0) accepted");
-    cv::Mat smallT = templ(cv::Rect(90, 90, 90, 90)).clone();
-    CHECK(shm_add_template(hs, smallT.data, smallT.cols, smallT.rows, smallT.step, nullptr,
-                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 96, "small") == SHM_OK,
-          "train 90x90 template under auto depth");
-    CHECK(shm_num_templates(hs, "small") > 0, "auto-depth small model has templates");
-    FindResult sf = do_find(hs, scene, "small", 50.f, 4, 0.5f);
-    CHECK(sf.count >= 1, "auto-depth small model finds the object on the real scene");
-    CHECK(shm_save(hs, "shm_stress_auto_small.yml") == SHM_OK, "save small auto model");
-    CHECK(read_saved_depth("shm_stress_auto_small.yml") == 3, "small auto model saved depth 3");
-    shm_destroy(hs);
-
-    // large (270x270 >= 96) -> depth 2
-    ShmHandle hl = shm_create();
-    CHECK(shm_set_config(hl, 0) == SHM_OK, "set_config(0) accepted (large)");
-    CHECK(shm_add_template(hl, templ.data, templ.cols, templ.rows, templ.step, nullptr,
-                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 96, "big") == SHM_OK,
-          "train 270x270 template under auto depth");
-    FindResult bf = do_find(hl, scene, "big", 50.f, 4, 0.5f);
-    CHECK(bf.count >= 1, "auto-depth large model finds the object on the real scene");
-    CHECK(shm_save(hl, "shm_stress_auto_big.yml") == SHM_OK, "save big auto model");
-    CHECK(read_saved_depth("shm_stress_auto_big.yml") == 2, "large auto model saved depth 2");
-    shm_destroy(hl);
-    std::remove("shm_stress_auto_small.yml");
-    std::remove("shm_stress_auto_big.yml");
+    struct Case
+    {
+        int x, y, size, expect;
+        bool check_find;
+        const char *what;
+    };
+    const Case cases[] = {
+        {(templ.cols - 64) / 2, (templ.rows - 64) / 2, 64, 2, false, "64x64 -> 2 (no features at 1/4 res)"},
+        {90, 90, 90, 3, true, "90x90 -> 3 (11 features at 1/4 res)"},
+        {0, 0, 270, 3, true, "270x270 -> 3 (24 features at 1/4 res)"},
+    };
+    for (const Case &c : cases)
+    {
+        cv::Mat t = (c.size == templ.cols && c.x == 0)
+                        ? templ
+                        : templ(cv::Rect(c.x, c.y, c.size, c.size)).clone();
+        char name[32];
+        std::snprintf(name, sizeof(name), "auto%d", c.size);
+        ShmHandle h = shm_create();
+        CHECK(shm_set_config(h, 0) == SHM_OK, "set_config(0) accepted");
+        CHECK(shm_add_template(h, t.data, t.cols, t.rows, t.step, nullptr,
+                               0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 96, name) == SHM_OK,
+              "train template under auto depth");
+        CHECK(shm_num_templates(h, name) > 0, "auto-depth model has templates");
+        if (c.check_find)
+        {
+            FindResult fr = do_find(h, scene, name, 50.f, 4, 0.5f);
+            CHECK(fr.count >= 1, "auto-depth model finds the object on the real scene");
+        }
+        const char *file = "shm_stress_auto_depth.yml";
+        CHECK(shm_save(h, file) == SHM_OK, "save auto-depth model");
+        const int depth = read_saved_depth(file);
+        printf("  %-28s resolved depth %d\n", c.what, depth);
+        CHECK(depth == c.expect, c.what);
+        shm_destroy(h);
+        std::remove(file);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,6 +1071,176 @@ static void test_multi_sample(const cv::Mat &templ)
     shm_destroy(h1); shm_destroy(h1s); shm_destroy(hl);
 }
 
+// ---------------------------------------------------------------------------
+// Score visualization + occlusion estimate (Task F1). The hard gate is stronger
+// than "close to the score": the per-feature counts must reproduce shm_find's
+// score EXACTLY, because the scorer's own per-feature credit is 4 (edge with the
+// modelled orientation) / 3 (edge one orientation bin off) / 0 (no edge), i.e.
+//   score == (4*matched + 3*partial) * 100 / (4*total).
+// Note matched/total*100 alone sits BELOW the score by 3*partial/(4*total)*100 -
+// the score deliberately pays most of its credit to a contour one bin off - so
+// the exact identity, not the bare matched fraction, is what is checked here.
+// ---------------------------------------------------------------------------
+static void test_score_visualization(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[score visualization] feature counts reproduce the score; occlusion localises\n");
+
+    ShmHandle h = shm_create();
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 1.f, 0.f, 0.f, 0.f, 128, "sv") == SHM_OK,
+          "train score-visualization model");
+
+    FindResult fr = do_find(h, scene, "sv", 0.f, 4, 0.5f);
+    CHECK(fr.count >= 1, "model finds the object on the acceptance scene");
+    if (fr.count >= 1)
+    {
+        int32_t mt = -1, pt = -1, tt = -1, un = -1;
+        std::vector<double> ux(2048), uy(2048);
+        const int rc = shm_score_visualization(h, scene.data, scene.cols, scene.rows, scene.step,
+                                               "sv", fr.x[0], fr.y[0], fr.angle[0], fr.scale[0],
+                                               2048, &mt, &pt, &tt, ux.data(), uy.data(), &un);
+        CHECK(rc == SHM_OK && tt > 0, "score visualization runs on the found pose");
+        const double recomputed = tt > 0 ? (4.0 * mt + 3.0 * pt) * 100.0 / (4.0 * tt) : -1.0;
+        printf("  pose(%.1f,%.1f,%.0f): shm_find=%.4f recomputed=%.4f | exact=%d adj=%d missing=%d/%d\n",
+               fr.x[0], fr.y[0], fr.angle[0], fr.score[0], recomputed, mt, pt, tt - mt - pt, tt);
+        CHECK(std::fabs(recomputed - fr.score[0]) < 0.05,
+              "feature counts reproduce shm_find's score exactly");
+        CHECK(un == tt - mt - pt, "unmatched coordinates cover exactly the missing features");
+    }
+
+    // Occlusion demo: flat synthetic scene, object dead centre, then a patch of
+    // background painted over part of it. The missing features must be exactly the
+    // ones under the patch - that is the whole point of the feature.
+    const int S = 640, CX = 320, CY = 320;
+    const int ox0 = CX + 10, oy0 = CY - 60, ow = 90, oh = 120;
+    ShmHandle h0 = shm_create();
+    shm_add_template(h0, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "occ");
+    cv::Mat clean = place_object(templ, CX, CY, S);
+    cv::Mat occluded = clean.clone();
+    cv::rectangle(occluded, cv::Rect(ox0, oy0, ow, oh), cv::Scalar(128), cv::FILLED);
+
+    double present_clean = -1.0, present_occ = -1.0;
+    int missing_clean = -1, missing_occ = -1, un_occ = -1, inside_occ = -1;
+    for (int which = 0; which < 2; ++which)
+    {
+        const cv::Mat &sc = which ? occluded : clean;
+        FindResult f2 = do_find(h0, sc, "occ", 0.f, 4, 0.5f);
+        CHECK(f2.count >= 1, "synthetic object found");
+        if (f2.count < 1)
+            continue;
+        int32_t mt = 0, pt = 0, tt = 0, un = 0;
+        std::vector<double> ux(2048), uy(2048);
+        shm_score_visualization(h0, sc.data, sc.cols, sc.rows, sc.step, "occ",
+                                f2.x[0], f2.y[0], f2.angle[0], f2.scale[0], 2048,
+                                &mt, &pt, &tt, ux.data(), uy.data(), &un);
+        const double present = tt ? 100.0 * (mt + pt) / tt : 0.0;
+        int in = 0;
+        for (int i = 0; i < un; ++i)
+            if (ux[i] >= ox0 && ux[i] < ox0 + ow && uy[i] >= oy0 && uy[i] < oy0 + oh)
+                ++in;
+        printf("  %s: score=%.2f present=%.1f%% missing=%d/%d unmatched-in-patch=%d/%d\n",
+               which ? "occluded" : "clean   ", f2.score[0], present, tt - mt - pt, tt, in, un);
+        if (which == 0) { present_clean = present; missing_clean = tt - mt - pt; }
+        else { present_occ = present; missing_occ = tt - mt - pt; un_occ = un; inside_occ = in; }
+    }
+    CHECK(present_clean > present_occ, "occlusion lowers the model-feature presence fraction");
+    CHECK(missing_occ > missing_clean, "occlusion increases the count of missing features");
+    CHECK(un_occ > 0 && inside_occ == un_occ,
+          "every unmatched coordinate lies inside the occluded patch");
+
+    // API surface: nullable out, zero capacity, bad pose, bad class, bad handle
+    {
+        int32_t mt = 0, pt = 0, tt = 0, un = 0;
+        CHECK(shm_score_visualization(h0, clean.data, clean.cols, clean.rows, clean.step, "occ",
+                                      CX, CY, 0.0, 1.0, 0, &mt, nullptr, &tt,
+                                      nullptr, nullptr, &un) == SHM_OK,
+              "null out_partial and zero-capacity arrays accepted");
+        CHECK(shm_score_visualization(h0, clean.data, clean.cols, clean.rows, clean.step, "occ",
+                                      CX, CY, 77.0, 1.0, 0, &mt, &pt, &tt,
+                                      nullptr, nullptr, &un) == SHM_ERR_INVALID_ARG,
+              "pose matching no trained template is rejected");
+        CHECK(shm_score_visualization(h0, clean.data, clean.cols, clean.rows, clean.step, "nosuch",
+                                      CX, CY, 0.0, 1.0, 0, &mt, &pt, &tt,
+                                      nullptr, nullptr, &un) == SHM_ERR_INVALID_ARG,
+              "unknown class rejected");
+        CHECK(shm_score_visualization(0, clean.data, clean.cols, clean.rows, clean.step, "occ",
+                                      CX, CY, 0.0, 1.0, 0, &mt, &pt, &tt,
+                                      nullptr, nullptr, &un) == SHM_ERR_INVALID_HANDLE,
+              "invalid handle rejected");
+    }
+    shm_destroy(h);
+    shm_destroy(h0);
+}
+
+// ---------------------------------------------------------------------------
+// Automatic gradient-threshold estimation (Task F3). Off by default, and the
+// default path must stay bit-identical; on, weak/strong come from the template's
+// own gradient histogram instead of the fixed 30/60.
+// ---------------------------------------------------------------------------
+static void test_auto_contrast(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[auto contrast] shm_set_auto_contrast: off = bit-identical, on = trains and finds\n");
+
+    CHECK(shm_set_auto_contrast(0, 1) == SHM_ERR_INVALID_HANDLE, "invalid handle rejected");
+
+    // reference: an instance the switch was never touched on
+    ShmHandle href = shm_create();
+    CHECK(shm_add_template(href, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 128, "ref") == SHM_OK,
+          "train reference model");
+    FindResult ref = do_find(href, scene, "ref", 0.f, 4, 0.5f);
+    CHECK(ref.count >= 1, "reference model finds the object");
+
+    ShmHandle hoff = shm_create();
+    CHECK(shm_set_auto_contrast(hoff, 0) == SHM_OK, "auto contrast OFF accepted");
+    CHECK(shm_add_template(hoff, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 128, "ref") == SHM_OK,
+          "train with auto contrast OFF");
+    FindResult off = do_find(hoff, scene, "ref", 0.f, 4, 0.5f);
+    CHECK(same_result(ref, off), "auto contrast OFF is bit-identical to the default path");
+
+    ShmHandle hon = shm_create();
+    CHECK(shm_set_auto_contrast(hon, 1) == SHM_OK, "auto contrast ON accepted");
+    CHECK(shm_add_template(hon, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 10.f, 0.f, 0.f, 0.f, 128, "ac") == SHM_OK,
+          "train with auto contrast ON");
+    CHECK(shm_num_templates(hon, "ac") > 0, "auto-contrast model has templates");
+    FindResult on = do_find(hon, scene, "ac", 0.f, 4, 0.5f);
+    CHECK(on.count >= 1, "auto-contrast model finds the object");
+    if (on.count >= 1 && ref.count >= 1)
+    {
+        printf("  reference score=%.2f at (%.0f,%.0f) | auto-contrast score=%.2f at (%.0f,%.0f)\n",
+               ref.score[0], ref.x[0], ref.y[0], on.score[0], on.x[0], on.y[0]);
+        CHECK(std::fabs(on.x[0] - ref.x[0]) <= 5 && std::fabs(on.y[0] - ref.y[0]) <= 5,
+              "auto-contrast model localises the same object as the fixed thresholds");
+    }
+
+    // a deliberately low-contrast copy must still train (the case the switch is for)
+    cv::Mat lowc;
+    templ.convertTo(lowc, CV_8U, 0.35, 80);
+    ShmHandle hlc = shm_create();
+    shm_set_auto_contrast(hlc, 1);
+    CHECK(shm_add_template(hlc, lowc.data, lowc.cols, lowc.rows, lowc.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "lc") == SHM_OK,
+          "low-contrast template trains under auto contrast");
+    CHECK(shm_num_templates(hlc, "lc") > 0, "low-contrast model has templates");
+
+    // the estimator is hooked into the multi-sample path too
+    std::vector<uint8_t> stack(size_t(3) * templ.rows * templ.cols);
+    for (int s = 0; s < 3; ++s)
+        std::memcpy(stack.data() + size_t(s) * templ.rows * templ.cols, templ.data,
+                    size_t(templ.rows) * templ.cols);
+    ShmHandle hms = shm_create();
+    shm_set_auto_contrast(hms, 1);
+    CHECK(shm_train_from_samples(hms, 3, stack.data(), templ.cols, templ.rows, templ.cols, nullptr,
+                                 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 96, 1.0f, "acms") == SHM_OK,
+          "auto contrast works with multi-sample training");
+
+    shm_destroy(href); shm_destroy(hoff); shm_destroy(hon);
+    shm_destroy(hlc); shm_destroy(hms);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1095,6 +1278,8 @@ int main(int argc, char **argv)
     test_icp_refine(scene, templ);
     test_auto_depth(scene, templ);
     test_multi_sample(templ);
+    test_score_visualization(scene, templ);
+    test_auto_contrast(scene, templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

@@ -163,6 +163,49 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                                  double* xs, double* ys, double* angles, double* scales, double* scores,
                                  int32_t* out_count);
 
+/*
+ * Score visualization / occlusion estimate for one pose returned by shm_find()
+ * (opt-in diagnostic; it does not change shm_find() in any way).
+ *
+ * Re-checks every level-0 model feature at the supplied pose and reports how
+ * many of them actually find their edge in the scene. The counts say WHERE the
+ * model contour is present and where it is missing, which a single scalar score
+ * cannot tell you: a part with a chunk missing, or covered by a shadow or by
+ * another part, drops exactly the features of that region.
+ *
+ * x, y, angle, scale : one pose from shm_find() (same conventions).
+ * max_unmatched      : capacity of out_unmatched_x/y; 0 is allowed (counts only).
+ * out_matched        : features whose edge was found with the modelled orientation.
+ * out_partial        : features that found an edge one orientation bin off
+ *                      (nullable). Orientation is quantized to 8 bins of 45 deg,
+ *                      so these are present-but-rotated contours.
+ * out_total          : all level-0 model features.
+ * out_unmatched_x/y  : scene coordinates of the features that found NO usable edge
+ *                      (the missing contour = the occlusion / defect signal), up to
+ *                      max_unmatched of them; *out_unmatched_count receives how
+ *                      many were written. The full missing count is
+ *                      out_total - out_matched - out_partial.
+ *
+ * The three counts reproduce shm_find's score EXACTLY:
+ *      score == (4*out_matched + 3*out_partial) * 100 / (4*out_total)
+ * because that is the scorer's own per-feature credit (4 = right orientation,
+ * 3 = adjacent one, 0 = no edge). Note that out_matched/out_total*100 alone sits
+ * BELOW the score by 3*out_partial/(4*out_total)*100 - the score deliberately
+ * gives most of its credit to a contour whose orientation is one bin off.
+ *
+ * Returns SHM_ERR_INVALID_ARG if the pose does not correspond to a trained
+ * template of this class (angle more than 10 deg or scale more than 25% off).
+ */
+SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
+                                                const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                                const char* class_id,
+                                                double x, double y, double angle, double scale,
+                                                int32_t max_unmatched,
+                                                int32_t* out_matched, int32_t* out_partial /* nullable */,
+                                                int32_t* out_total,
+                                                double* out_unmatched_x, double* out_unmatched_y,
+                                                int32_t* out_unmatched_count);
+
 /* Human-readable message for the most recent error on this thread. */
 SHM_EXPORT const char* SHM_CALL shm_last_error(void);
 
@@ -252,6 +295,16 @@ SHM_EXPORT int SHM_CALL shm_set_max_deformation(ShmHandle handle, float px);
  * automatically after shm_load/shm_clear).
  */
 SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
+
+/*
+ * Estimate the gradient-magnitude thresholds from each template's own gradient
+ * distribution at training time, instead of the fixed defaults (weak 30 /
+ * strong 60, squared-gradient units). Helps low-contrast or reflective parts
+ * that the fixed thresholds under- or over-segment. enable: 0 = off (default,
+ * bit-identical), non-zero = on. Per-instance, not stored in the model file;
+ * call before shm_add_template / shm_train_from_samples.
+ */
+SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable);
 
 #ifdef __cplusplus
 }
