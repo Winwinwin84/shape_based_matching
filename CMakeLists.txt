@@ -60,9 +60,14 @@ target_link_libraries(shm PUBLIC ${OpenCV_LIBS})
 
 # --- Track A: vendored zxing-cpp (A1) ---------------------------------------
 # Pinned source under third_party/zxing/ (v2.3.0, Apache-2.0, readers only).
+# ZXING_EXPERIMENTAL_API is enabled so Barcode exposes symbol(), the decoded
+# module matrix the A16-A18 grading engine compares sampled modules against.
+# It is a PUBLIC flag in the vendored build, so the library and every consumer
+# in this tree compile with the identical Result layout.
+set(ZXING_EXPERIMENTAL_API ON)
+add_subdirectory(third_party/zxing EXCLUDE_FROM_ALL)
 # Built as a static library with the project's shared MSVC flags
 # (/MT /O2 /arch:AVX2 /utf-8); its include dirs propagate to shm for code2d/.
-add_subdirectory(third_party/zxing EXCLUDE_FROM_ALL)
 target_link_libraries(shm PRIVATE ZXing)
 
 # --- ONNX Runtime (CORE C6) -------------------------------------------------
@@ -170,13 +175,17 @@ if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIB)
     target_include_directories(shm_code_pipeline_test PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
 endif()
 
+# Track A AI A/B benchmark + tolerance tests (A14/A15), public API only.
+add_executable(shm_code_ab code2d/code_ab.cpp code2d/code_synth.cpp)
+target_link_libraries(shm_code_ab PRIVATE shm ${OpenCV_LIBS})
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe shm_code_api_test shm_code_matrix shm_code_baseline shm_code_data shm_code_pipeline_test shm_code_ab)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)

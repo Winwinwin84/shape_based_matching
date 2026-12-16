@@ -1,0 +1,2 @@
+# A14 tolerance / fallback tests
+GPU leg SKIPPED with reason: shm_set_device(GPU) -> -9: shm_set_device: bundled onnxruntime.dll is CPU-only (no CUDA provider; deploy GPU ORT 1.32.0)
