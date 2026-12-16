@@ -303,6 +303,28 @@ typedef struct ShmRuntimeInfo
  */
 SHM_EXPORT int SHM_CALL shm_runtime_info(ShmRuntimeInfo* out_info);
 
+/*
+ * Select the compute device for the AI-enhanced vision modules (2D decode,
+ * OCR/OCV) on this handle. Shape matching (shm_find) always stays on CPU.
+ *
+ * Per-instance, callable any time, NOT stored in model files; the selection
+ * survives shm_load()/shm_clear(). Default after shm_create(): SHM_DEVICE_AUTO
+ * (GPU used only when the GPU inference runtime is usable, else CPU).
+ *
+ *   mode         SHM_DEVICE_AUTO (0): GPU if usable, silently falls back to
+ *                CPU — never fails because of a missing/unusable GPU.
+ *                SHM_DEVICE_CPU  (1): force CPU (bit-reproducible).
+ *                SHM_DEVICE_GPU  (2): require GPU `device_index`; returns
+ *                SHM_ERR_DEVICE and leaves the previous selection untouched
+ *                if the GPU, index, or inference runtime is unusable.
+ *   device_index 0-based GPU index; used only for SHM_DEVICE_GPU (must be
+ *                < ShmRuntimeInfo.gpu_count), ignored otherwise.
+ *
+ * Warm-up (session/runtime initialization) happens inside this call when a
+ * GPU is selected, never inside a per-frame decode/OCR call.
+ */
+SHM_EXPORT int SHM_CALL shm_set_device(ShmHandle handle, int32_t mode, int32_t device_index);
+
 #ifdef __cplusplus
 static_assert(sizeof(ShmVerifyResult) == 1044, "ShmVerifyResult ABI layout changed");
 static_assert(sizeof(ShmGpuInfo) == 88, "ShmGpuInfo ABI layout changed");

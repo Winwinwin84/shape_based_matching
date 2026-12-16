@@ -28,7 +28,8 @@ set(SHM_CORE_SOURCES
     shm_api.cpp
     nms.cpp)
 set(SHM_AI_SOURCES
-    ai/runtime_info.cpp)
+    ai/runtime_info.cpp
+    ai/device.cpp)
 set(SHM_CODE2D_SOURCES)
 set(SHM_OCR_SOURCES)
 

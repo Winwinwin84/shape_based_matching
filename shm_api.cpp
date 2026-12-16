@@ -1,5 +1,6 @@
 #define SHM_BUILDING_DLL
 #include "shm_api.h"
+#include "shm_internal.h"
 #include "line2Dup.h"
 #include "nms.h"
 
@@ -42,6 +43,10 @@ struct Instance
     int pyramid_depth = 2;
     bool subpixel = false;
     float score_relax = 1.0f;
+    /* C5 device selection for AI vision modules (not touched by find/load/clear). */
+    int32_t device_mode = SHM_DEVICE_AUTO;
+    int32_t device_gpu_index = 0;
+    bool device_gpu_active = false;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -218,6 +223,45 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor)
     catch (...)
     {
         set_error("shm_set_score_relax: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_device(ShmHandle handle, int32_t mode, int32_t device_index)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_device: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        bool gpu_active = false;
+        char why[SHM_RUNTIME_REASON_LEN] = {};
+        int rc = shm_internal::resolve_device(mode, device_index, &gpu_active, why, sizeof(why));
+        if (rc != SHM_OK)
+        {
+            std::string msg = "shm_set_device: ";
+            msg += (why[0] ? why : "device unavailable");
+            set_error(msg);
+            return rc;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->device_mode = mode;
+        inst->device_gpu_active = gpu_active;
+        inst->device_gpu_index = gpu_active ? (mode == SHM_DEVICE_GPU ? device_index : 0) : 0;
+        return SHM_OK;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_set_device: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_set_device: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -688,4 +732,19 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n)
 namespace shm_internal
 {
 void set_last_error(const char *msg) { set_error(msg ? msg : ""); }
+
+bool get_device_state(ShmHandle handle, DeviceState *out)
+{
+    if (!out)
+        return false;
+    auto sp = lookup(handle);
+    if (!sp)
+        return false;
+    Instance *inst = sp.get();
+    std::shared_lock<std::shared_mutex> lk(inst->mtx);
+    out->mode = inst->device_mode;
+    out->gpu_index = inst->device_gpu_index;
+    out->gpu_active = inst->device_gpu_active;
+    return true;
+}
 }

@@ -232,3 +232,26 @@ NVIDIA driver (no CUDA toolkit), never creates a CUDA context.
 present but the GPU inference runtime is not usable (see `fallback_reason`) —
 the library runs on CPU. Use this report in the LabVIEW startup log to
 distinguish CPU-only stations from GPU-capable ones.
+
+## shm_set_device — device for AI modules (decode / OCR / OCV)
+
+```
+shm_set_device(handle Pointer, mode I32, device_index I32) -> I32
+```
+
+Selects where the AI-enhanced vision modules run on this handle. Shape
+matching (`shm_find`) always stays on CPU. Per-instance, callable any time,
+not stored in model files; the selection survives `shm_load` / `shm_clear`.
+Default after `shm_create` is AUTO.
+
+| mode | value | behaviour |
+|---|---|---|
+| `SHM_DEVICE_AUTO` | 0 | GPU if usable, otherwise CPU. Never fails for missing/unusable GPU. |
+| `SHM_DEVICE_CPU` | 1 | Force CPU (bit-reproducible on every machine). |
+| `SHM_DEVICE_GPU` | 2 | Require GPU `device_index` (0-based, < `gpu_count`). Returns `-9` (`SHM_ERR_DEVICE`) with `shm_last_error()` reason if unusable; previous selection stays. |
+
+Warm-up (GPU runtime init) runs inside this call when a GPU is selected, not
+per frame, so expect a one-time startup delay on GPU stations. `device_index`
+is ignored unless mode is `SHM_DEVICE_GPU`. Check `shm_runtime_info()` first
+to log whether a GPU is available; on stations with an RTX card but no GPU
+inference runtime yet, AUTO runs CPU and explicit GPU selection returns `-9`.
