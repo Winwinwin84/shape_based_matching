@@ -1,0 +1,82 @@
+# A13 pre-filter sweep (deterministic A10 conditions, oracle rectification)
+columns: reads out of 16 frames; t_* median milliseconds
+condition=clean
+  prefilter=none         full=16/16 rect=16/16 t_full=0.35ms t_rect=2.72ms
+  prefilter=unsharp      full=16/16 rect=16/16 t_full=0.71ms t_rect=3.61ms
+  prefilter=otsu         full=16/16 rect=16/16 t_full=0.32ms t_rect=2.60ms
+  prefilter=adaptive     full=16/16 rect= 3/16 t_full=0.65ms t_rect=3.74ms
+  prefilter=denoise      full=16/16 rect=16/16 t_full=110.73ms t_rect=294.93ms
+  prefilter=scale2       full=16/16 rect=16/16 t_full=1.09ms t_rect=5.64ms
+  prefilter=morph_close  full=16/16 rect=16/16 t_full=0.39ms t_rect=2.76ms
+condition=speckle
+  prefilter=none         full= 2/16 rect= 3/16 t_full=0.39ms t_rect=2.74ms
+  prefilter=unsharp      full= 2/16 rect= 2/16 t_full=0.70ms t_rect=3.92ms
+  prefilter=otsu         full=10/16 rect= 7/16 t_full=0.35ms t_rect=2.80ms
+  prefilter=adaptive     full= 6/16 rect= 0/16 t_full=0.68ms t_rect=3.74ms
+  prefilter=denoise      full= 2/16 rect= 4/16 t_full=113.03ms t_rect=306.28ms
+  prefilter=scale2       full= 5/16 rect= 4/16 t_full=1.26ms t_rect=6.43ms
+  prefilter=morph_close  full= 5/16 rect= 3/16 t_full=0.43ms t_rect=2.75ms
+condition=glare
+  prefilter=none         full=15/16 rect=16/16 t_full=0.30ms t_rect=3.00ms
+  prefilter=unsharp      full=14/16 rect=15/16 t_full=0.55ms t_rect=3.56ms
+  prefilter=otsu         full=10/16 rect=11/16 t_full=0.29ms t_rect=2.68ms
+  prefilter=adaptive     full=16/16 rect= 1/16 t_full=0.62ms t_rect=3.52ms
+  prefilter=denoise      full=14/16 rect=16/16 t_full=134.81ms t_rect=304.19ms
+  prefilter=scale2       full=16/16 rect=15/16 t_full=1.15ms t_rect=5.99ms
+  prefilter=morph_close  full=14/16 rect=16/16 t_full=0.35ms t_rect=2.67ms
+condition=dot_matrix
+  prefilter=none         full=10/16 rect= 0/16 t_full=0.33ms t_rect=2.53ms
+  prefilter=unsharp      full=10/16 rect= 0/16 t_full=0.65ms t_rect=3.63ms
+  prefilter=otsu         full=10/16 rect= 1/16 t_full=0.37ms t_rect=2.69ms
+  prefilter=adaptive     full=10/16 rect= 0/16 t_full=0.59ms t_rect=3.48ms
+  prefilter=denoise      full=10/16 rect= 0/16 t_full=107.81ms t_rect=294.66ms
+  prefilter=scale2       full= 3/16 rect= 1/16 t_full=1.17ms t_rect=6.24ms
+  prefilter=morph_close  full=10/16 rect= 0/16 t_full=0.33ms t_rect=2.81ms
+condition=low_res_x3
+  prefilter=none         full= 6/16 rect= 0/16 t_full=0.34ms t_rect=2.59ms
+  prefilter=unsharp      full= 0/16 rect= 0/16 t_full=0.75ms t_rect=3.64ms
+  prefilter=otsu         full= 6/16 rect= 1/16 t_full=0.35ms t_rect=2.61ms
+  prefilter=adaptive     full= 0/16 rect= 0/16 t_full=0.73ms t_rect=4.52ms
+  prefilter=denoise      full= 6/16 rect= 0/16 t_full=118.96ms t_rect=291.58ms
+  prefilter=scale2       full= 6/16 rect= 3/16 t_full=1.46ms t_rect=6.95ms
+  prefilter=morph_close  full= 7/16 rect= 2/16 t_full=0.40ms t_rect=2.87ms
+condition=defocus_7
+  prefilter=none         full=16/16 rect=16/16 t_full=0.38ms t_rect=3.19ms
+  prefilter=unsharp      full=16/16 rect=14/16 t_full=0.53ms t_rect=3.41ms
+  prefilter=otsu         full=16/16 rect=16/16 t_full=0.49ms t_rect=2.60ms
+  prefilter=adaptive     full=16/16 rect= 8/16 t_full=0.88ms t_rect=3.32ms
+  prefilter=denoise      full=16/16 rect=16/16 t_full=108.13ms t_rect=297.19ms
+  prefilter=scale2       full=16/16 rect=16/16 t_full=1.50ms t_rect=5.86ms
+  prefilter=morph_close  full=16/16 rect=16/16 t_full=0.45ms t_rect=2.60ms
+condition=motion_blur_9
+  prefilter=none         full=16/16 rect=10/16 t_full=0.26ms t_rect=2.43ms
+  prefilter=unsharp      full=16/16 rect= 7/16 t_full=0.57ms t_rect=2.94ms
+  prefilter=otsu         full=16/16 rect=12/16 t_full=0.30ms t_rect=2.41ms
+  prefilter=adaptive     full=11/16 rect= 1/16 t_full=0.61ms t_rect=3.42ms
+  prefilter=denoise      full=16/16 rect=11/16 t_full=106.78ms t_rect=292.44ms
+  prefilter=scale2       full=16/16 rect=14/16 t_full=1.00ms t_rect=6.34ms
+  prefilter=morph_close  full=16/16 rect= 9/16 t_full=0.33ms t_rect=2.57ms
+condition=perspective_strong
+  prefilter=none         full=16/16 rect=16/16 t_full=0.27ms t_rect=2.51ms
+  prefilter=unsharp      full=16/16 rect=16/16 t_full=0.53ms t_rect=3.56ms
+  prefilter=otsu         full=16/16 rect=15/16 t_full=0.31ms t_rect=2.70ms
+  prefilter=adaptive     full=16/16 rect= 4/16 t_full=0.53ms t_rect=3.81ms
+  prefilter=denoise      full=16/16 rect=16/16 t_full=115.88ms t_rect=294.68ms
+  prefilter=scale2       full=16/16 rect=16/16 t_full=1.07ms t_rect=5.98ms
+  prefilter=morph_close  full=16/16 rect=16/16 t_full=0.34ms t_rect=3.15ms
+condition=print_bleed
+  prefilter=none         full=16/16 rect=14/16 t_full=0.34ms t_rect=3.00ms
+  prefilter=unsharp      full=16/16 rect=16/16 t_full=0.50ms t_rect=2.99ms
+  prefilter=otsu         full=16/16 rect=16/16 t_full=0.40ms t_rect=2.50ms
+  prefilter=adaptive     full=16/16 rect=11/16 t_full=0.75ms t_rect=3.20ms
+  prefilter=denoise      full=16/16 rect=16/16 t_full=110.78ms t_rect=302.13ms
+  prefilter=scale2       full=16/16 rect=16/16 t_full=1.39ms t_rect=5.47ms
+  prefilter=morph_close  full=16/16 rect=15/16 t_full=0.42ms t_rect=2.50ms
+condition=speckle_glare
+  prefilter=none         full= 6/16 rect= 8/16 t_full=0.32ms t_rect=2.60ms
+  prefilter=unsharp      full= 7/16 rect= 7/16 t_full=0.62ms t_rect=2.91ms
+  prefilter=otsu         full=10/16 rect= 8/16 t_full=0.35ms t_rect=2.76ms
+  prefilter=adaptive     full= 7/16 rect= 0/16 t_full=0.60ms t_rect=3.58ms
+  prefilter=denoise      full= 6/16 rect= 7/16 t_full=115.30ms t_rect=306.22ms
+  prefilter=scale2       full= 9/16 rect= 7/16 t_full=1.15ms t_rect=6.04ms
+  prefilter=morph_close  full= 5/16 rect= 7/16 t_full=0.40ms t_rect=2.81ms

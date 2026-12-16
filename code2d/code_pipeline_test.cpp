@@ -21,8 +21,10 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -491,12 +493,103 @@ int run_onnx_model(const std::string &path, bool probmap)
     return 0;
 }
 
+/* A13: pre-filter / restoration sweep. For every A10 condition and every
+ * pre-filter, measure the read rate (a) applied to the full frame before the
+ * classical decode and (b) applied to the oracle-rectified crop, plus median
+ * latency. This is the evidence base for RESTORATION_DECISION.md. */
+double median(std::vector<double> v)
+{
+    if (v.empty())
+        return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+int run_sweep(const std::string &report_path)
+{
+    using clk = std::chrono::steady_clock;
+    const auto variants = shm_code2d_synth::build_variants();
+    const shm_code2d_pipeline::PrefilterKind kinds[] = {
+        shm_code2d_pipeline::PREFILTER_NONE,   shm_code2d_pipeline::PREFILTER_UNSHARP,
+        shm_code2d_pipeline::PREFILTER_OTSU,   shm_code2d_pipeline::PREFILTER_ADAPTIVE,
+        shm_code2d_pipeline::PREFILTER_DENOISE, shm_code2d_pipeline::PREFILTER_SCALE2,
+        shm_code2d_pipeline::PREFILTER_MORPH_CLOSE};
+
+    std::vector<std::string> lines;
+    auto emit = [&](const std::string &s) {
+        lines.push_back(s);
+        std::printf("%s\n", s.c_str());
+    };
+    emit("# A13 pre-filter sweep (deterministic A10 conditions, oracle rectification)");
+    emit("columns: reads out of 16 frames; t_* median milliseconds");
+
+    for (int ci = 0; ci < shm_code2d_synth::kA10ConditionCount; ++ci)
+    {
+        const shm_code2d_synth::Condition &cond = shm_code2d_synth::kA10Conditions[ci];
+        emit("condition=" + std::string(cond.name));
+        for (auto pk : kinds)
+        {
+            int full_read = 0, rect_read = 0;
+            std::vector<double> t_full, t_rect;
+            for (size_t vi = 0; vi < variants.size(); ++vi)
+            {
+                const auto &var = variants[vi];
+                const auto frame =
+                    shm_code2d_synth::render_frame(var, cond, static_cast<int>(vi), ci);
+
+                /* (a) full frame -> pre-filter -> classical decode */
+                cv::Mat processed;
+                auto t0 = clk::now();
+                shm_code2d_pipeline::apply_prefilter(frame.img, &processed, pk);
+                shm_code2d::DecodeOptions d;
+                d.max_symbols = 1;
+                std::vector<shm_code2d::DecodeResult> rs;
+                shm_code2d::decode_gray(processed.data, processed.cols, processed.rows,
+                                        static_cast<int32_t>(processed.step), d, &rs, nullptr);
+                t_full.push_back(std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+                full_read += decodes_to(rs, var.payload) ? 1 : 0;
+
+                /* (b) oracle rectify -> pre-filter -> decode */
+                shm_code2d_pipeline::Quad gt = quad_from_synth(frame.quad);
+                shm_code2d_pipeline::Rectification r;
+                t0 = clk::now();
+                if (compute_rectification(gt, shm_code2d_pipeline::RectifyOptions(), &r))
+                {
+                    cv::Mat crop = shm_code2d_pipeline::rectify(frame.img, r);
+                    cv::Mat pcrop;
+                    shm_code2d_pipeline::apply_prefilter(crop, &pcrop, pk);
+                    std::vector<shm_code2d::DecodeResult> rs2;
+                    shm_code2d::decode_gray(pcrop.data, pcrop.cols, pcrop.rows,
+                                            static_cast<int32_t>(pcrop.step), d, &rs2, nullptr);
+                    rect_read += decodes_to(rs2, var.payload) ? 1 : 0;
+                }
+                t_rect.push_back(std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+            }
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "  prefilter=%-12s full=%2d/%d rect=%2d/%d t_full=%.2fms t_rect=%.2fms",
+                          shm_code2d_pipeline::prefilter_name(pk), full_read,
+                          static_cast<int>(variants.size()), rect_read,
+                          static_cast<int>(variants.size()), median(t_full), median(t_rect));
+            emit(buf);
+        }
+    }
+    if (!report_path.empty())
+    {
+        std::ofstream f(report_path, std::ios::binary);
+        for (const auto &l : lines)
+            f << l << "\n";
+        std::printf("sweep report written: %s\n", report_path.c_str());
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    std::string onnx_path;
-    bool probmap = true;
+    std::string onnx_path, report_path;
+    bool probmap = true, sweep = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -506,12 +599,20 @@ int main(int argc, char **argv)
             probmap = true;
         else if (a == "--boxes")
             probmap = false;
+        else if (a == "--sweep")
+            sweep = true;
+        else if (a == "--report" && i + 1 < argc)
+            report_path = argv[++i];
         else
         {
-            std::printf("usage: shm_code_pipeline_test [--onnx MODEL.onnx [--probmap|--boxes]]\n");
+            std::printf("usage: shm_code_pipeline_test [--onnx MODEL.onnx [--probmap|--boxes]]\n"
+                        "       shm_code_pipeline_test --sweep [--report PATH]\n");
             return 2;
         }
     }
+
+    if (sweep)
+        return run_sweep(report_path);
 
     std::printf("shm_code_pipeline_test (A12)\n");
     test_rectify();
