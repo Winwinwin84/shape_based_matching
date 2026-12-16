@@ -17,7 +17,7 @@ endif()
 
 find_package(OpenCV 4 REQUIRED)
 
-add_library(shm SHARED line2Dup.cpp shm_api.cpp nms.cpp)
+add_library(shm SHARED line2Dup.cpp shm_api.cpp nms.cpp icp_refine.cpp)
 target_include_directories(shm PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/MIPP

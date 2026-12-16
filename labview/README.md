@@ -51,7 +51,24 @@ shm_set_subpixel(handle, I32 enable) -> I32
     (measured: position error RMS ~1.2 px -> ~0.4 px). Angle/scale stay at the
     trained template resolution; score, count and determinism are unchanged,
     and the time cost is negligible. Not stored in the model file — call it
-    after shm_load too (any time is safe; per-instance).
+    after shm_load too (any time is safe; per-instance). This is an alias for
+    shm_set_refine(handle, enable ? 1 : 0); last call of the two wins.
+
+shm_set_refine(handle, I32 mode) -> I32
+    mode 0 (default) = report the integer template match unchanged;
+    mode 1 = parabolic sub-pixel position (identical to shm_set_subpixel(1));
+    mode 2 = ICP SE(2) refinement: sub-pixel position AND sub-degree angle.
+    Mode 2 fits the template's edge points to the scene gradients around the
+    match (translation + rotation only; scale is NOT refined and the score
+    stays the template-match score). Measured on rotated synthetic
+    composites: angle RMS 1.68 deg -> 0.09 deg, position RMS 0.76 px ->
+    0.08 px. Corrections are bounded (+-3 deg / +-3 px) and rejected
+    silently — falling back to the mode-1 result — when the fit is not
+    trustworthy (pure-noise scene, heavy occlusion). Cost <= 1 ms per
+    returned match. mode < 0 or > 2 -> SHM_ERR_INVALID_ARG. Last call wins
+    (over shm_set_subpixel too); not stored in the model file; re-applied
+    automatically after shm_load / shm_clear; per-instance; callable any
+    time (does not invalidate templates).
 
 shm_set_score_relax(handle, Single factor) -> I32
     factor 0.3..1.0, default 1.0 = current behavior (full min_score at every

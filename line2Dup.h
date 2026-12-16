@@ -20,7 +20,7 @@ struct Feature
     void read(const cv::FileNode &fn);
     void write(cv::FileStorage &fs) const;
 
-    Feature() : x(0), y(0), label(0) {}
+    Feature() : x(0), y(0), label(0), theta(0.f) {}
     Feature(int x, int y, int label);
 };
 inline Feature::Feature(int _x, int _y, int _label) : x(_x), y(_y), label(_label) {}
@@ -135,6 +135,9 @@ struct Match
     // The refined centre is (x + dx, y + dy).
     float dx = 0.f;
     float dy = 0.f;
+    // Angle correction (degrees) applied by ICP in template frame; 0 unless
+    // refine mode 2 accepted. Not part of operator== (dedup runs before ICP).
+    float dangle = 0.f;
     float similarity;
     std::string class_id;
     int template_id;
@@ -194,9 +197,23 @@ public:
      * response surface around it to estimate a continuous position offset
      * (Match::dx/dy). Position-only: angle/scale remain at the trained template
      * resolution. Off by default (results stay integer, bit-identical).
+     *
+     * Compatibility shim for setRefineMode(): true == mode 1, false == mode 0.
      */
-    void setSubpixel(bool enable) { subpixel_ = enable; }
-    bool subpixel() const { return subpixel_; }
+    void setSubpixel(bool enable) { refine_mode_ = enable ? 1 : 0; }
+    bool subpixel() const { return refine_mode_ >= 1; }
+
+    /**
+     * \brief Select the final-pose refinement mode for every match.
+     * 0 = off (integer peak only, default; bit-identical to the original
+     * detector). 1 = parabolic sub-pixel position fit (Match::dx/dy).
+     * 2 = parabolic fit plus point-to-line ICP SE(2) refinement of position
+     * and angle (Match::dx/dy/dangle); angle stays bounded to +/-3 degrees
+     * and rejected refinements fall back to the mode-1 result.
+     * Per-instance, not serialized; does not affect scores.
+     */
+    void setRefineMode(int mode) { refine_mode_ = mode; }
+    int refineMode() const { return refine_mode_; }
 
     /**
      * \brief Relax the score gate of the coarse search at the lowest pyramid
@@ -228,7 +245,7 @@ protected:
     cv::Ptr<ColorGradient> modality;
     int pyramid_levels;
     std::vector<int> T_at_level;
-    bool subpixel_ = false;
+    int refine_mode_ = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float coarse_score_factor_ = 1.0f;
 
     typedef std::vector<Template> TemplatePyramid;

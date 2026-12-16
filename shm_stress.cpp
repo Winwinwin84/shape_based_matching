@@ -60,13 +60,15 @@ struct FindResult
 };
 
 static FindResult do_find(ShmHandle h, const cv::Mat &scene, const char *cls,
-                          float min_score, int max_matches, float max_overlap)
+                          float min_score, int max_matches, float max_overlap,
+                          float score_relax = 1.0f)
 {
     FindResult r;
     r.x.assign(max_matches, 0); r.y.assign(max_matches, 0);
     r.angle.assign(max_matches, 0); r.scale.assign(max_matches, 0);
     r.score.assign(max_matches, 0);
     int32_t n = 0;
+    if (score_relax != 1.0f) shm_set_score_relax(h, score_relax); // else leave instance default
     r.rc = shm_find(h, scene.data, scene.cols, scene.rows, scene.step, cls,
                     min_score, max_matches, max_overlap,
                     r.x.data(), r.y.data(), r.angle.data(), r.scale.data(), r.score.data(), &n);
@@ -106,11 +108,12 @@ static void test_determinism(ShmHandle h, const cv::Mat &scene, const char *cls)
 // ---------------------------------------------------------------------------
 // 2. Thread determinism: N workers hammering one shared handle
 // ---------------------------------------------------------------------------
-static void test_thread_determinism(ShmHandle h, const cv::Mat &scene, const char *cls)
+static void test_thread_determinism(ShmHandle h, const cv::Mat &scene, const char *cls,
+                                    float min_score = 90.f, float score_relax = 1.0f)
 {
     const int NT = 6, IT = 20;
     printf("\n[threads] %d workers x %d finds on one handle\n", NT, IT);
-    FindResult base = do_find(h, scene, cls, 90.f, 16, 0.5f);
+    FindResult base = do_find(h, scene, cls, min_score, 16, 0.5f, score_relax);
     std::vector<FindResult> out(size_t(NT * IT));
     double t0 = now_ms();
     {
@@ -118,7 +121,7 @@ static void test_thread_determinism(ShmHandle h, const cv::Mat &scene, const cha
         for (int t = 0; t < NT; ++t)
             th.emplace_back([&, t] {
                 for (int i = 0; i < IT; ++i)
-                    out[size_t(t * IT + i)] = do_find(h, scene, cls, 90.f, 16, 0.5f);
+                    out[size_t(t * IT + i)] = do_find(h, scene, cls, min_score, 16, 0.5f, score_relax);
             });
         for (auto &x : th) x.join();
     }
@@ -154,6 +157,46 @@ static cv::Mat composite(const cv::Mat &templ, double cx, double cy, int S)
     cv::Mat warped, ones(templ.size(), CV_8UC1, cv::Scalar(255)), wmask;
     cv::warpAffine(templ, warped, M, scene.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
     cv::warpAffine(ones, wmask, M, scene.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                   cv::Scalar(0));
+    warped.copyTo(scene, wmask > 0);
+    return scene;
+}
+
+// Wrap an angle residual into (-45, 45] (mod 90; the residuals here are small).
+static double wrap90(double a)
+{
+    while (a >= 45.0) a -= 90.0;
+    while (a < -45.0) a += 90.0;
+    return a;
+}
+
+// Rotated composite: `templ` is rotated `angle` degrees about its own centre
+// (the training-style warp) and placed with its centre at fractional (cx, cy).
+// Same replicated-border background trick as composite(); pixels outside the
+// rotated template stay black, matching shm_add_template's zero padding.
+static cv::Mat composite_rot(const cv::Mat &templ, double cx, double cy, int S, double angle)
+{
+    const cv::Point2f ctr(float(templ.cols) / 2.f, float(templ.rows) / 2.f);
+    const cv::Mat M = cv::getRotationMatrix2D(ctr, angle, 1.0);
+    cv::Mat ones(templ.size(), CV_8UC1, cv::Scalar(255));
+    cv::Mat rot, rmask;
+    cv::warpAffine(templ, rot, M, templ.size(), cv::INTER_CUBIC, cv::BORDER_CONSTANT,
+                   cv::Scalar(0));
+    cv::warpAffine(ones, rmask, M, templ.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                   cv::Scalar(0));
+
+    const double tx = cx - templ.cols / 2.0;
+    const double ty = cy - templ.rows / 2.0;
+    const int padL = int(std::floor(tx));
+    const int padT = int(std::floor(ty));
+    cv::Mat scene;
+    cv::copyMakeBorder(templ, scene, padT, S - padT - templ.rows, padL, S - padL - templ.cols,
+                       cv::BORDER_REPLICATE);
+    const cv::Mat M2 = (cv::Mat_<double>(2, 3) << 1, 0, tx, 0, 1, ty);
+    cv::Mat warped, wmask;
+    cv::warpAffine(rot, warped, M2, scene.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                   cv::Scalar(0));
+    cv::warpAffine(rmask, wmask, M2, scene.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
                    cv::Scalar(0));
     warped.copyTo(scene, wmask > 0);
     return scene;
@@ -516,6 +559,229 @@ static void test_score_relax(const cv::Mat &scene, const cv::Mat &templ)
     shm_destroy(h);
 }
 
+// RMS of a residual vector, optionally reporting max |value|.
+static double rms_raw(const std::vector<double> &e, double *maxabs)
+{
+    if (e.empty()) return 1e9;
+    double s = 0;
+    for (double v : e)
+    {
+        s += v * v;
+        if (maxabs) *maxabs = std::max(*maxabs, std::fabs(v));
+    }
+    return std::sqrt(s / e.size());
+}
+
+// Same, after removing the constant bias (mean). Position residuals carry a
+// constant anchor-convention offset (same convention as the subpixel test),
+// so spread is compared bias-free; angle residuals are checked raw.
+static double rms_demean(std::vector<double> e, double *maxabs)
+{
+    if (e.empty()) return 1e9;
+    double m = 0;
+    for (double v : e) m += v;
+    m /= double(e.size());
+    double s = 0;
+    for (double &v : e)
+    {
+        v -= m;
+        s += v * v;
+        if (maxabs) *maxabs = std::max(*maxabs, std::fabs(v));
+    }
+    return std::sqrt(s / e.size());
+}
+
+// ---------------------------------------------------------------------------
+// 12. ICP SE(2) refinement (shm_set_refine mode 2): mode aliasing and invalid
+// args, angle/position accuracy on rotated composites with known ground truth,
+// occlusion and noise guards, determinism, per-find runtime cost, and config
+// persistence across shm_clear / shm_load.
+// ---------------------------------------------------------------------------
+static void test_icp_refine(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[icp refine] mode 2: position + sub-degree angle\n");
+    const int S = 640;
+
+    ShmHandle h = shm_create();
+    // Two models: a 1-degree-step 0..90 deg model (91 templates) for the
+    // rotated composites below, and the full 0..360 deg model for the real
+    // scene (its object sits at angle 341, outside 0..90).
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 90.f, 1.f, 0.f, 0.f, 0.f, 128, "rot90") == SHM_OK,
+          "train 1-degree-step rotation model");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 1.f, 0.f, 0.f, 0.f, 128, "rot") == SHM_OK,
+          "train full-rotation model for real scene");
+
+    // --- invalid args are rejected ---
+    CHECK(shm_set_refine(h, 3) == SHM_ERR_INVALID_ARG, "mode 3 -> INVALID_ARG");
+    CHECK(shm_set_refine(h, -1) == SHM_ERR_INVALID_ARG, "mode -1 -> INVALID_ARG");
+    CHECK(shm_set_refine(nullptr, 1) == SHM_ERR_INVALID_HANDLE, "null handle -> INVALID_HANDLE");
+
+    // --- mode aliasing: mode 0 == plain integer, set_subpixel(1) == set_refine(1) ---
+    cv::Mat comp = composite_rot(templ, 320.375, 311.625, S, 4.5);
+    FindResult i0 = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f); // default mode 0
+    shm_set_refine(h, 0);
+    FindResult i0b = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(same_result(i0, i0b), "mode 0 == plain integer result");
+    shm_set_subpixel(h, 1);
+    FindResult i1a = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f);
+    shm_set_refine(h, 1);
+    FindResult i1b = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(same_result(i1a, i1b), "shm_set_subpixel(1) == shm_set_refine(1)");
+    CHECK(i1b.count >= 1, "rotated composite found at min_score 80 (relax 0.5)");
+
+    // --- headline: fractional-angle composites, known ground truth ---
+    const double angles[] = {0.4, 1.3, 2.7, 3.6, 4.5, 8.8, 12.2, 17.9};
+    const int NA = int(sizeof(angles) / sizeof(angles[0]));
+    const double cx = 301.375, cy = 301.625; // fixed fractional placement
+    std::vector<double> ang1, ang2, pos1, pos2; // residuals vs ground truth
+    int n1 = 0, n2 = 0;
+    for (int k = 0; k < NA; ++k)
+    {
+        cv::Mat sc = composite_rot(templ, cx, cy, S, angles[k]);
+        shm_set_refine(h, 1);
+        FindResult r1 = do_find(h, sc, "rot90", 80.f, 4, 0.5f, 0.5f);
+        shm_set_refine(h, 2);
+        FindResult r2 = do_find(h, sc, "rot90", 80.f, 4, 0.5f, 0.5f);
+        if (r1.count >= 1)
+        {
+            ++n1;
+            ang1.push_back(wrap90(r1.angle[0] - angles[k]));
+            pos1.push_back(r1.x[0] - cx);
+            pos1.push_back(r1.y[0] - cy);
+        }
+        if (r2.count >= 1)
+        {
+            ++n2;
+            ang2.push_back(wrap90(r2.angle[0] - angles[k]));
+            pos2.push_back(r2.x[0] - cx);
+            pos2.push_back(r2.y[0] - cy);
+        }
+    }
+    double ma1 = 0, ma2 = 0, mp1 = 0, mp2 = 0;
+    double ra1 = rms_raw(ang1, &ma1); // mode-1 angle residual = 1-deg grid quantization
+    double ra2 = rms_raw(ang2, &ma2);
+    double rp1 = rms_demean(pos1, &mp1);
+    double rp2 = rms_demean(pos2, &mp2);
+    printf("  composites found: mode1=%d/%d  mode2=%d/%d\n", n1, NA, n2, NA);
+    printf("  angle RMS (deg, raw):      mode1=%.3f  mode2=%.3f   max: %.3f / %.3f\n",
+           ra1, ra2, ma1, ma2);
+    printf("  position RMS (px, demean): mode1=%.3f  mode2=%.3f   max: %.3f / %.3f\n",
+           rp1, rp2, mp1, mp2);
+    CHECK(n2 >= NA * 3 / 4, "most rotated composites detected at mode 2");
+    CHECK(ra2 <= 0.2, "mode-2 angle RMS <= 0.2 deg");
+    CHECK(rp2 <= 0.2, "mode-2 position RMS <= 0.2 px");
+    CHECK(ra2 < ra1, "mode-2 angle RMS beats mode-1 grid quantization");
+
+    // --- guard: ~30% of the object occluded by a black rect ---
+    // The rect covers 148x148 px at the object's top-left corner: 30.0% of
+    // the 270x270 template bbox. The occluded match scores 70.7 (measured),
+    // so min_score 60 keeps the guard test meaningful. ICP must still find
+    // it and its correction must stay bounded vs the mode-1 result
+    // (<= 3 px / <= 3 deg; rejecting the refinement is bounded by design).
+    cv::Mat occ = composite_rot(templ, cx, cy, S, 8.8);
+    cv::rectangle(occ, cv::Rect(166, 166, 148, 148), cv::Scalar(0), cv::FILLED);
+    shm_set_refine(h, 1);
+    FindResult o1 = do_find(h, occ, "rot90", 60.f, 4, 0.5f, 0.5f);
+    shm_set_refine(h, 2);
+    FindResult o2 = do_find(h, occ, "rot90", 60.f, 4, 0.5f, 0.5f);
+    CHECK(o2.count >= 1, "30%-occluded composite still found at mode 2");
+    bool bounded = true;
+    if (o1.count >= 1 && o2.count >= 1)
+    {
+        bounded = std::fabs(o2.x[0] - o1.x[0]) <= 3.0 &&
+                  std::fabs(o2.y[0] - o1.y[0]) <= 3.0 &&
+                  std::fabs(wrap90(o2.angle[0] - o1.angle[0])) <= 3.0;
+    }
+    CHECK(bounded, "mode-2 correction bounded (<=3 px / <=3 deg vs mode 1)");
+    printf("  occluded: mode1 count=%d, mode2 count=%d\n", o1.count, o2.count);
+
+    // --- guard: pure-noise scene (fixed seed -> identical across runs) ---
+    // No crash, and the ICP fallback path must leave mode-2 results equal to
+    // mode-1 results (ICP rejects, pose unchanged).
+    std::mt19937 rng(54321);
+    std::uniform_int_distribution<int> bd(0, 255);
+    cv::Mat noise(S, S, CV_8UC1);
+    for (int y = 0; y < S; ++y)
+        for (int x = 0; x < S; ++x)
+            noise.at<uchar>(y, x) = uchar(bd(rng));
+    shm_set_refine(h, 1);
+    FindResult z1 = do_find(h, noise, "rot90", 40.f, 4, 0.5f, 0.5f);
+    shm_set_refine(h, 2);
+    FindResult z2 = do_find(h, noise, "rot90", 40.f, 4, 0.5f, 0.5f);
+    CHECK(z1.rc == SHM_OK && z2.rc == SHM_OK, "noise scene: no crash, valid codes");
+    CHECK(same_result(z1, z2), "noise scene: mode-2 result == mode-1 (fallback path)");
+    printf("  noise scene: mode1 count=%d, mode2 count=%d\n", z1.count, z2.count);
+
+    // --- determinism at mode 2 ---
+    shm_set_refine(h, 2);
+    FindResult d0 = do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(d0.count >= 1, "mode-2 baseline composite find");
+    bool det_ok = true;
+    for (int k = 0; k < 5; ++k)
+        if (!same_result(do_find(h, comp, "rot90", 80.f, 4, 0.5f, 0.5f), d0)) det_ok = false;
+    CHECK(det_ok, "5 mode-2 repeats bit-identical");
+
+    // The 6-worker thread-determinism routine again, now with mode 2 active
+    // on the real scene (same min_score/relax as the default-mode run above).
+    test_thread_determinism(h, scene, "rot");
+
+    // --- runtime cost on the real scene: mode 0 vs mode 2 ---
+    // Reset score relax to the default 1.0: this section measures the
+    // refinement cost per returned match; the coarse-relax candidate grind
+    // (inherited from the composite tests) only inflates both timings and
+    // their noise without changing what is being compared.
+    shm_set_score_relax(h, 1.0f);
+    const int N = 20;
+    shm_set_refine(h, 0);
+    for (int k = 0; k < 5; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f); // warm-up
+    double t0 = now_ms();
+    for (int k = 0; k < N; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f);
+    double t_off = (now_ms() - t0) / N;
+    shm_set_refine(h, 2);
+    for (int k = 0; k < 5; ++k) do_find(h, scene, "rot", 90.f, 16, 0.5f); // warm-up
+    int nmatch = 0;
+    t0 = now_ms();
+    for (int k = 0; k < N; ++k) nmatch += do_find(h, scene, "rot", 90.f, 16, 0.5f).count;
+    double t_on = (now_ms() - t0) / N;
+    double avg_n = double(nmatch) / N;
+    double per_match = avg_n > 0.0 ? (t_on - t_off) / avg_n : (t_on - t_off);
+    printf("  per-find real scene: mode0=%.2f ms  mode2=%.2f ms"
+           "  (avg %.2f matches -> %+.3f ms/match)\n",
+           t_off, t_on, avg_n, per_match);
+    CHECK(per_match <= 1.0, "mode-2 runtime delta <= +1 ms per returned match");
+
+    // --- config survives shm_clear and shm_load ---
+    cv::Mat comp2 = composite_rot(templ, 301.375, 311.625, S, 12.2);
+    shm_set_refine(h, 2);
+    shm_clear(h);
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 90.f, 1.f, 0.f, 0.f, 0.f, 128, "rot90") == SHM_OK,
+          "retrain rotation model after clear");
+    FindResult p_on = do_find(h, comp2, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(p_on.count >= 1, "mode-2 setting survives shm_clear (composite still refined)");
+    // Non-vacuity: with mode 0 the same find reports the unrefined pose.
+    shm_set_refine(h, 0);
+    FindResult p_off = do_find(h, comp2, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(p_off.count >= 1, "mode-0 find after clear also detects the composite");
+    CHECK(p_on.x[0] != p_off.x[0] || p_on.y[0] != p_off.y[0] || p_on.angle[0] != p_off.angle[0],
+          "mode 0 after clear gives the unrefined result (non-vacuous)");
+
+    // Same for shm_load: set the mode before load, it must survive the
+    // detector replacement and reproduce the refined result exactly.
+    shm_set_refine(h, 2);
+    CHECK(shm_save(h, "shm_stress_icp_model.yml") == SHM_OK, "save retrained model");
+    ShmHandle h2 = shm_create();
+    shm_set_refine(h2, 2);
+    CHECK(shm_load(h2, "shm_stress_icp_model.yml") == SHM_OK, "load succeeds");
+    FindResult l_on = do_find(h2, comp2, "rot90", 80.f, 4, 0.5f, 0.5f);
+    CHECK(l_on.count >= 1 && l_on.x[0] == p_on.x[0] && l_on.angle[0] == p_on.angle[0],
+          "mode-2 setting survives shm_load (identical refined result)");
+    shm_destroy(h2);
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -549,6 +815,7 @@ int main(int argc, char **argv)
     test_clear_config(scene, templ);
     test_multi_model(scene, templ);
     test_score_relax(scene, templ);
+    test_icp_refine(scene, templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

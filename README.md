@@ -28,6 +28,11 @@ LabVIEW's Call Library Function Node. Highlights:
 - `shm_set_subpixel(handle, 1)` adds a parabolic sub-pixel correction to the
   reported centre (measured RMS 1.2 px → 0.4 px on synthetic ground truth);
   off by default so integer results stay bit-identical.
+- `shm_set_refine(handle, 2)` adds ICP SE(2) refinement: sub-pixel position
+  and sub-degree angle (measured on rotated composites: angle RMS 1.68° →
+  0.09°, position RMS 0.76 px → 0.08 px); corrections bounded ±3°/±3 px and
+  silently rejected on untrustworthy fits; ≤ 1 ms per returned match. Modes:
+  0 off (default, bit-identical), 1 = `shm_set_subpixel(1)`, 2 = ICP.
 - `shm_set_score_relax(handle, 0.7)` relaxes the score gate at the coarse
   (½-res) pyramid level only, so genuine objects whose context differs from
   the training crop are no longer dropped before level-0 refinement; the full

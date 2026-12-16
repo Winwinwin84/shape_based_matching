@@ -1,6 +1,7 @@
 #define SHM_BUILDING_DLL
 #include "shm_api.h"
 #include "line2Dup.h"
+#include "icp_refine.h"
 #include "nms.h"
 
 #include <opencv2/core.hpp>
@@ -40,10 +41,19 @@ struct Instance
     line2Dup::Detector det; // default: 2 pyramid levels, T = {4, 8}
     std::map<std::string, ClassData> classes;
     int pyramid_depth = 2;
-    bool subpixel = false;
+    int refine_mode = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float score_relax = 1.0f;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
+
+/* Normalize an angle in degrees to [0, 360). */
+static double wrap_angle_deg(double a)
+{
+    a = std::fmod(a, 360.0);
+    if (a < 0.0)
+        a += 360.0;
+    return a;
+}
 
 std::shared_mutex g_handles_mtx;
 std::map<uintptr_t, std::shared_ptr<Instance>> g_handles;
@@ -183,13 +193,41 @@ SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable)
         }
         Instance *inst = sp.get();
         std::unique_lock<std::shared_mutex> lk(inst->mtx);
-        inst->subpixel = (enable != 0);
-        inst->det.setSubpixel(inst->subpixel);
+        inst->refine_mode = (enable != 0) ? 1 : 0;
+        inst->det.setRefineMode(inst->refine_mode);
         return SHM_OK;
     }
     catch (...)
     {
         set_error("shm_set_subpixel: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_refine(ShmHandle handle, int32_t mode)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_refine: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (mode != 0 && mode != 1 && mode != 2)
+        {
+            set_error("shm_set_refine: mode must be 0, 1 or 2");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->refine_mode = mode;
+        inst->det.setRefineMode(mode);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_refine: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -444,7 +482,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         if (inst->pyramid_depth != 2 && inst->pyramid_depth != 3)
             inst->pyramid_depth = 2;
         inst->det.setPyramidDepth(inst->pyramid_depth);
-        inst->det.setSubpixel(inst->subpixel);
+        inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
 
         cv::FileNode classes = fs["classes"];
@@ -494,7 +532,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         // Re-apply instance-level config that the fresh detector lost
         // (same as shm_load does after replacing the detector).
         inst->det.setPyramidDepth(inst->pyramid_depth);
-        inst->det.setSubpixel(inst->subpixel);
+        inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->classes.clear();
         return SHM_OK;
@@ -594,12 +632,16 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         {
             double x, y, angle, scale, score;
             cv::RotatedRect rect;
+            size_t match_idx = 0;              // index into matches (for ICP)
+            const line2Dup::Template *tp0 = nullptr; // level-0 template (for ICP)
+            const TemplateInfo *ti = nullptr;  // training-time metadata (for ICP)
         };
         std::vector<Result> results;
         results.reserve(matches.size());
 
-        for (const line2Dup::Match &m : matches)
+        for (size_t mi = 0; mi < matches.size(); ++mi)
         {
+            const line2Dup::Match &m = matches[mi];
             auto cd = inst->classes.find(m.class_id);
             if (cd == inst->classes.end() || m.template_id < 0 ||
                 size_t(m.template_id) >= cd->second.infos.size())
@@ -610,13 +652,18 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             Result r;
             r.x = double(m.x) + double(m.dx) - tp[0].tl_x + ti.anchor_x;
             r.y = double(m.y) + double(m.dy) - tp[0].tl_y + ti.anchor_y;
-            r.angle = ti.angle;
+            // ICP (refine mode 2) may have corrected the template angle; the
+            // score stays the template-match score and the scale is not refined.
+            r.angle = wrap_angle_deg(double(ti.angle) + double(m.dangle));
             r.scale = ti.scale;
             r.score = m.similarity;
             r.rect = cv::RotatedRect(cv::Point2f(float(r.x), float(r.y)),
                                      cv::Size2f(float(tp[0].width) * ti.scale,
                                                 float(tp[0].height) * ti.scale),
-                                     -ti.angle);
+                                     -float(r.angle));
+            r.match_idx = mi;
+            r.tp0 = &tp[0];
+            r.ti = &ti;
             results.push_back(r);
         }
 
@@ -641,6 +688,39 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                   [&](int a, int b) { return results[size_t(a)].score > results[size_t(b)].score; });
 
         const int32_t n = std::min<int32_t>(int32_t(keep.size()), max_matches);
+
+        // Opt-in ICP SE(2) pose refinement (refine mode 2), applied only to
+        // the matches that are actually returned, after NMS. Runs in the
+        // template frame; scale and score are untouched. Sequential on
+        // purpose: shm_find() is called concurrently from LabVIEW workers,
+        // so the refinement must stay per-call local. Rejections fall back
+        // to the un-refined (parabolic) result (dangle stays 0).
+        if (inst->det.refineMode() == 2)
+        {
+            for (int32_t i = 0; i < n; ++i)
+            {
+                Result &r = results[size_t(keep[size_t(i)])];
+                if (!r.tp0 || !r.ti)
+                    continue;
+                line2Dup::Match &m = matches[r.match_idx];
+                // ICP works in absolute scene coords: seed with the
+                // parabolic result, write the refined absolute pose back
+                // as offsets from the integer peak.
+                float dX = static_cast<float>(m.x) + m.dx;
+                float dY = static_cast<float>(m.y) + m.dy;
+                float dA = 0.f;
+                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA))
+                {
+                    m.dx = dX - static_cast<float>(m.x);
+                    m.dy = dY - static_cast<float>(m.y);
+                    m.dangle = dA;
+                    r.x = double(m.x) + double(m.dx) - r.tp0->tl_x + r.ti->anchor_x;
+                    r.y = double(m.y) + double(m.dy) - r.tp0->tl_y + r.ti->anchor_y;
+                    r.angle = wrap_angle_deg(double(r.ti->angle) + double(m.dangle));
+                }
+            }
+        }
+
         for (int32_t i = 0; i < n; ++i)
         {
             const Result &r = results[size_t(keep[size_t(i)])];

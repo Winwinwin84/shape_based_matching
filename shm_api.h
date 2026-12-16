@@ -167,6 +167,24 @@ SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth);
 SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable);
 
 /*
+ * Select the final-pose refinement mode for this instance (default 0).
+ *   0 = off: integer peak position, trained-template angle only.
+ *       Bit-identical to the original detector.
+ *   1 = parabolic sub-pixel position fit (alias of shm_set_subpixel(enable=1)):
+ *       continuous (x, y); angle stays at the trained template resolution.
+ *   2 = parabolic fit PLUS a point-to-line ICP SE(2) refinement of position
+ *       and angle: reports a continuous (x, y) and an angle correction of up
+ *       to +/-3 degrees around the matched template's nominal angle. Scale is
+ *       never refined and the score is always the template-match score.
+ *       Refinements that fail its safety guards (too few correspondences,
+ *       unbounded correction, ... ) fall back to the mode-1 result.
+ * Last call wins; per-instance, NOT stored in the model file; callable any
+ * time; re-applied after shm_load()/shm_clear(). Mode 2 adds measurable time
+ * per find (see benchmark in the stress harness).
+ */
+SHM_EXPORT int SHM_CALL shm_set_refine(ShmHandle handle, int32_t mode);
+
+/*
  * Relax the score gate at the lowest (coarse) pyramid level only (opt-in).
  * factor: 0.3..1.0 inclusive, default 1.0 = full min_score at every level
  * (current behaviour). Coarse-level scores are systematically lower than

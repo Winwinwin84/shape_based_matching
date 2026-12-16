@@ -86,11 +86,17 @@ void Feature::read(const FileNode &fn)
 {
     FileNodeIterator fni = fn.begin();
     fni >> x >> y >> label;
+    // theta (continuous gradient orientation, needed by ICP refine) is the
+    // 4th element; model files written before ICP lack it -> theta stays 0
+    // and ICP simply rejects (parabolic fallback) for those old models.
+    theta = 0.f;
+    if (fni != fn.end())
+        fni >> theta;
 }
 
 void Feature::write(FileStorage &fs) const
 {
-    fs << "[:" << x << y << label << "]";
+    fs << "[:" << x << y << label << theta << "]";
 }
 
 void Template::read(const FileNode &fn)
@@ -1287,6 +1293,11 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     std::vector<Match>::iterator new_end = std::unique(matches.begin(), matches.end());
     matches.erase(new_end, matches.end());
 
+    // ICP SE(2) refinement (refine mode 2) is deliberately NOT done here:
+    // match() returns every above-threshold match, before shm_find()'s NMS
+    // merges the many neighbouring-angle candidates that hit one object, and
+    // refining all of them costs tens of ms per find. shm_find() refines
+    // only the matches it actually returns (see shm_api.cpp).
     return matches;
 }
 
@@ -1511,7 +1522,7 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         // Guarded to genuine concave peaks; flat/edge cases keep the integer pos.
         match2.dx = 0.f;
         match2.dy = 0.f;
-        if (subpixel_ && best_r > 0 && best_r < similarities2.rows - 1 &&
+        if (refine_mode_ >= 1 && best_r > 0 && best_r < similarities2.rows - 1 &&
             best_c > 0 && best_c < similarities2.cols - 1)
         {
             const ushort *pc = similarities2.ptr<ushort>(best_r);
