@@ -29,7 +29,8 @@ def main():
     ap.add_argument("--name", default="ocr-chip-marks")
     ap.add_argument("--version", default="0.1.0-synth")
     ap.add_argument("--prob-thresh", type=float, default=0.5)
-    ap.add_argument("--max-side", type=int, default=640)
+    ap.add_argument("--max-side", type=int, default=320,
+                    help="must match the detector training input (TextNet: 320)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)

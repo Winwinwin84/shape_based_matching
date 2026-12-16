@@ -41,7 +41,7 @@ struct Config
     std::string det_file = "textdet.onnx";
     std::string det_input = "input";
     std::string det_output = "probmap";
-    int32_t max_side = 640;      /* image long side is downscaled to <= this */
+    int32_t max_side = 320;      /* image long side downscaled to <= this (training size) */
     float prob_thresh = 0.50f;   /* probmap binarisation threshold */
     int32_t min_box_px = 6;      /* ignore boxes with a side below this (px) */
 

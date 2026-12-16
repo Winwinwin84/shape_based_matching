@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -220,6 +221,45 @@ int main(int argc, char **argv)
         CHECK(shm_ocr_read(h, pad.data(), img.cols, img.rows, img.cols + 7, &r2) == SHM_OK &&
                   r2.line_count == ref.line_count && memcmp(&r2, &ref, sizeof(r2)) == 0,
               "padded stride same result");
+
+        /* mild rotation (+3 deg): >=80% of the GT lines still read exactly */
+        cv::Mat rot;
+        cv::Point2f c(img.cols / 2.0f, img.rows / 2.0f);
+        cv::warpAffine(img, rot, cv::getRotationMatrix2D(c, 3.0, 1.0), img.size(),
+                       cv::BORDER_REPLICATE);
+        ShmOcrResult r3;
+        int hits = 0;
+        if (shm_ocr_read(h, rot.data, rot.cols, rot.rows, (int32_t) rot.step, &r3) == SHM_OK)
+            for (const auto &t : gt[0])
+                for (int k = 0; k < r3.line_count; k++)
+                    if (t == r3.lines[k].text)
+                    {
+                        hits++;
+                        break;
+                    }
+        CHECK(!gt[0].empty() && hits * 5 >= (int) gt[0].size() * 4, "rotation +3deg >=80% lines read");
+
+        /* glare blob: >=80% of the GT lines still read exactly */
+        cv::Mat glare = img.clone();
+        cv::Point2f gc(img.cols * 0.45f, img.rows * 0.4f);
+        for (int y = 0; y < glare.rows; y++)
+            for (int x = 0; x < glare.cols; x++)
+            {
+                float d2 = ((x - gc.x) * (x - gc.x) + (y - gc.y) * (y - gc.y));
+                glare.at<uint8_t>(y, x) =
+                    (uint8_t) std::min(255.0f, glare.at<uint8_t>(y, x) + 90.0f * std::exp(-d2 / 2200.0f));
+            }
+        ShmOcrResult r4;
+        hits = 0;
+        if (shm_ocr_read(h, glare.data, glare.cols, glare.rows, (int32_t) glare.step, &r4) == SHM_OK)
+            for (const auto &t : gt[0])
+                for (int k = 0; k < r4.line_count; k++)
+                    if (t == r4.lines[k].text)
+                    {
+                        hits++;
+                        break;
+                    }
+        CHECK(!gt[0].empty() && hits * 5 >= (int) gt[0].size() * 4, "glare blob >=80% lines read");
     }
 
     /* ---- latency ---- */
