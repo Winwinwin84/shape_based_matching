@@ -36,7 +36,9 @@ def crop(img, q, h=48):
     bh = max(np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1]))
     if bh < 2 or bw < 2:
         return None
-    rw = max(8, int(round(h * bw / bh)))
+    # cap at the rec width budget (to_blob truncates beyond 320, so shrink
+    # very wide lines instead of losing their tail)
+    rw = max(8, min(320, int(round(h * bw / bh))))
     dst = np.array([[0, 0], [rw, 0], [rw, h], [0, h]], np.float32)
     m = cv2.getPerspectiveTransform(q, dst)
     return cv2.warpPerspective(img, m, (rw, h))
@@ -53,6 +55,7 @@ def main():
     rng = np.random.default_rng(args.seed)
     os.makedirs(os.path.join(args.out, "strips"), exist_ok=True)
     rows = []
+    seen = set()
     n = 0
     with open(os.path.join(args.data, "annotations.jsonl"), encoding="utf-8") as f:
         for i, line in enumerate(f):
@@ -60,14 +63,16 @@ def main():
             img = cv2.imread(os.path.join(args.data, a["file"]), cv2.IMREAD_COLOR)
             if img is None:
                 continue
-            for l in a["lines"]:
+            for j, l in enumerate(a["lines"]):
                 q0 = np.asarray(l["quad"], np.float32).reshape(4, 2)
                 variants = [q0] + [jitter(q0, rng) for _ in range(args.jitter)]
                 for v, q in enumerate(variants):
                     s = crop(img, q)
                     if s is None:
                         continue
-                    name = f"strips/s_{i:05d}_{v}.png"
+                    name = f"strips/s_{i:05d}_{j:02d}_{v}.png"
+                    assert name not in seen, f"duplicate strip name {name}"
+                    seen.add(name)
                     cv2.imwrite(os.path.join(args.out, name), s)
                     rows.append({"file": name, "text": l["text"], "h": s.shape[0], "w": s.shape[1]})
                     n += 1
