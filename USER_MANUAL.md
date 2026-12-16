@@ -1,0 +1,706 @@
+# shm.dll — User Manual
+
+HALCON-style shape-based matching as a Windows x64 DLL, called from LabVIEW (or any
+x64 process that can load a `__stdcall` C DLL).
+
+* **Audience:** the engineer wiring the DLL into a production vision VI, and the
+  engineer maintaining the models. No C++ required.
+* **API reference:** `shm_api.h` (authoritative, with full parameter docs) and
+  [labview/README.md](labview/README.md) (per-function LabVIEW wiring). This manual
+  is the task-oriented guide; the two others are the detail reference.
+* **Build / source:** see § 14. Repo: `Winwinwin84/shape_based_matching`,
+  branch `feature/shm-dll-api`.
+
+---
+
+## Contents
+
+1. [What it does — and what it does not](#1-what-it-does--and-what-it-does-not)
+2. [What you need](#2-what-you-need)
+3. [Quick start](#3-quick-start)
+4. [Calling from LabVIEW](#4-calling-from-labview)
+5. [Core concepts](#5-core-concepts)
+6. [Training a model that works](#6-training-a-model-that-works)
+7. [Finding reliably](#7-finding-reliably)
+8. [Getting sub-pixel position and angle](#8-getting-sub-pixel-position-and-angle)
+9. [Speed and memory](#9-speed-and-memory)
+10. [Threading model](#10-threading-model)
+11. [Model files](#11-model-files)
+12. [Diagnosing problems](#12-diagnosing-problems)
+13. [Recipes](#13-recipes)
+14. [Building the DLL from source](#14-building-the-dll-from-source)
+15. [API summary](#15-api-summary)
+16. [Error codes](#16-error-codes)
+17. [Measured performance reference](#17-measured-performance-reference)
+18. [Limitations and gotchas](#18-limitations-and-gotchas)
+
+---
+
+## 1. What it does — and what it does not
+
+`shm.dll` locates a **textureless, rigid, 2D part** in a grayscale image by matching
+its **edge orientation pattern** — the same algorithm family as HALCON's
+`find_shape_matching` / LineMod. You give it one crop of the part (the *template*),
+it finds every occurrence of that part in a scene, reporting **position, rotation,
+scale and a 0–100 match score**.
+
+**Good at**
+
+- Parts with clean, stable edges on a busier or varying background.
+- Full 360° rotation invariance, and moderate scale variation, in real time.
+- Lighting that varies in *brightness* (orientation matching is largely
+  contrast-shift tolerant).
+- Many parts in one image, and many different models searched in one pass.
+- Running N LabVIEW workers on one trained model at the same time.
+
+**Not for**
+
+- Texture-based matching (wood grain, printed text as the identifier) — use
+  intensity/pixel matching.
+- Non-rigid / deformable parts, or parts seen in strong perspective (foreshortened).
+  Small local deformation is tolerated by the ICP refinement (§ 8), not perspective.
+- Colour discrimination (input is 8-bit grayscale; convert before calling).
+- 3D pose. The output is a 2D pose `(x, y, angle)` plus a scale factor.
+- Sub-pixel *dimensional metrology*. It reports pose accurately enough to guide a
+  robot or gate a pass/fail, not to replace a gauge.
+
+---
+
+## 2. What you need
+
+| Item | Requirement |
+|---|---|
+| `shm.dll` | **x64 only**, built `/MT` (static CRT — no VC++ redist of its own) |
+| `opencv_world4140.dll` | must sit in the **same folder** as `shm.dll` (or on `PATH`) |
+| VC++ runtime | `opencv_world4140.dll` needs the **VC++ 2015–2022 x64 redistributable** — present on any machine that has run LabVIEW 2020+ |
+| LabVIEW | 2020 or newer (**64-bit**). LabVIEW ≤ 2019 is 32-bit and **cannot load this DLL** |
+| Images | **8-bit grayscale**, row-major. Colour or 16-bit must be converted by the caller |
+
+**Bitness is the #1 deployment failure.** A 32-bit LabVIEW calling an x64 DLL gives a
+generic "cannot find the file / could not load the library" from the Call Library
+Function Node, even when the file is right there. Check *Help ▸ About* in LabVIEW.
+
+Deploy folder layout:
+
+```
+<your app folder>\
+    shm.dll
+    opencv_world4140.dll
+    models.yml            <- your trained models (see § 11)
+```
+
+---
+
+## 3. Quick start
+
+The whole production pattern is five calls. Train once, save, then load-and-find.
+
+**Training (offline, or once at first startup):**
+
+```
+h = shm_create()
+shm_add_template(h, template_pixels, 270, 270, 0, NULL,
+                 0, 360, 1,          # angle_start, extent, step (deg)
+                 0, 0, 0,            # scale: 0,0,0 = single scale 1.0
+                 128, "part_a")
+shm_save(h, "models.yml")
+shm_destroy(h)
+```
+
+**Production (every process start):**
+
+```
+h = shm_create()
+shm_load(h, "models.yml")
+shm_set_refine(h, 2)                 # sub-pixel position + sub-degree angle (optional)
+... spawn workers ...
+shm_find(h, scene_pixels, W, H, 0, "part_a", 90.0, 16, 0.5,
+         x[], y[], angle[], scale[], score[], &n)
+... per frame, from every worker ...
+shm_destroy(h)                       # at shutdown
+```
+
+In LabVIEW that is: one **training VI** you run when you set the station up, and one
+**inspection VI** with a Call Library Function Node per call, run in your worker
+loops. Wiring details: § 4 and [labview/README.md](labview/README.md).
+
+---
+
+## 4. Calling from LabVIEW
+
+### 4.1 Call Library Function Node settings
+
+For every function:
+
+- **Settings ▸ Library:** `shm.dll` (relative to the VI, or an absolute path).
+- **Settings ▸ Calling convention:** **`Standard Windows`** (that is `__stdcall`).
+- **Settings ▸ Thread usage:** **`Run in any thread`** (the API is reentrant). This
+  is required if more than one worker VI calls the DLL.
+- **Return type:** 4-byte signed integer (except `shm_create`, which returns a
+  pointer, and `shm_last_error`, which returns a C string pointer).
+
+### 4.2 Type mapping
+
+| C type | CLFN configuration |
+|---|---|
+| `ShmHandle` (`void*`) | class **Pointer**, wired from the `shm_create` output |
+| `int32_t` | class **Numeric**, type **4-byte signed integer** |
+| `float` | class **Numeric**, type **Single** |
+| `double` | class **Numeric**, type **Double** |
+| `const char*` | class **String**, type **C string pointer (ANSI)** |
+| `const uint8_t*` (image) | class **Array handle**, storage **Pass as pointer**, element type U8 |
+| `double*` (result arrays) | class **Array handle**, storage **Pass as pointer**, element type Double, pre-allocated to `max_matches` |
+| `int32_t*` (out_count) | class **Array handle**, storage **Pass as pointer**, a 1-element I32 array; read element 0 afterwards |
+| `int32_t*` (nullable) | pass a **NULL constant pointer** when you do not want the value |
+
+Pre-allocate every output array to exactly `max_matches` elements **before** the call
+(`Array Size` node). Passing an undersized array is a buffer overrun, not an error the
+DLL can detect.
+
+### 4.3 Feeding pixels
+
+**NI-IMAQ image (preferred, zero copy):**
+
+- `IMAQ GetImagePixelPtr` (U8) → the `gray` pointer.
+- `IMAQ GetImageSize` → `width` (cols) and `height` (rows).
+- `step` = **0** — IMAQ mono8 images are tightly packed.
+
+**Plain 2D U8 array:** also zero copy. `step` = 0 if the array is packed (the normal
+case). If you sliced rows out of a larger buffer, pass the real byte stride instead.
+
+**Colour or 16-bit:** convert in LabVIEW first (`IMAQ Color to Gray`, or
+`IMAQ Convert` for 16→8). The DLL does not accept them.
+
+### 4.4 Reading errors
+
+Every call returns 0 on success or a negative code. On any negative return, call
+`shm_last_error()` (no arguments) and show the C string — it names the function and
+the reason. `shm_last_error` is **per thread**, so a worker only ever sees its own
+last error.
+
+---
+
+## 5. Core concepts
+
+**Handle (`ShmHandle`).** One matcher instance: a set of trained models plus the
+per-instance settings. Create it once at startup, share it with all workers, destroy
+it at shutdown. Handles are opaque integers/pointers — never construct one yourself.
+
+**`class_id`.** The name of one model, e.g. `"part_a"`. One handle can hold many
+classes. `shm_find` with `class_id = ""` (or NULL) searches **all** classes at once —
+that is the fast way to look for several parts (see § 9).
+
+**Template image and the reported origin.** You train from a crop. The `(x, y)` that
+`shm_find` reports is **the centre of that crop**, in scene pixel coordinates
+(0-based, pixel centres). If you want the reported point somewhere else on the part,
+re-crop the template so the crop's centre is where you want the point — or add the
+constant offset in LabVIEW. Fractional `x/y` appear only when sub-pixel refinement is
+on (§ 8).
+
+**Angle convention.** `angle_start / angle_extent / angle_step` follow OpenCV's
+`getRotationMatrix2D`: **positive = counter-clockwise on screen**. Endpoints are
+inclusive, and a negative `angle_extent` walks backwards. `shm_find` reports the
+trained angle that matched, normalised to `[0, 360)`, plus the ICP correction when
+refine mode 2 is on.
+
+**Scale.** `scale_min/max/step` relative to the template crop. `scale_min <= 0` means
+a single scale of 1.0. `scale_step <= 0` means 0.5.
+
+**Score.** 0–100. It is the fraction of the model's edge features that found their
+orientation in the scene — with **¾ credit** when the edge found is one orientation
+bin (45°/2) off. So a score of 98 does not mean "2 features missing"; see
+§ 12 for reading it.
+
+**`min_score`.** The gate, 0–100. Typical production value 80–95.
+
+**`step` (row stride).** Bytes between the start of consecutive rows. 0 = packed.
+Never guess this: a wrong stride reads the image diagonally and produces garbage
+matches rather than an error.
+
+**`num_features`.** How many edge features the model keeps (0 = library default 63).
+More features = more accurate and more robust, but slower and more sensitive to
+occlusion. 64–256 is the useful range; 128 is a good default.
+
+---
+
+## 6. Training a model that works
+
+Training quality is decided here, not by tuning later.
+
+### 6.1 The template crop
+
+- Crop **tightly around the part**, but include every edge that will always be
+  there. Edges that only appear sometimes (a reflection, a neighbouring part
+  intruding) become model features that fail in the field — that is the single most
+  common cause of a mediocre score.
+- Keep the part **upright and unoccluded** in the template, at the same working
+  distance you will inspect at.
+- Do not include the background you want to reject: the model will happily learn it.
+- If the part sits on a conveyor with a moving background, crop so the crop edges
+  are inside the part's own silhouette wherever possible.
+- A crop smaller than about 32×32 px has too few edges to be reliable; below ~24 px
+  training fails (`SHM_ERR_TRAIN_FAILED`).
+
+The DLL pads the crop internally so rotated variants never clip, so you do **not**
+need to add margin yourself.
+
+### 6.2 Parameters
+
+| Parameter | Start here | Notes |
+|---|---|---|
+| `angle_extent` | the real pose range, not 360 | Every degree costs a template. Training 0–360 when the part only ever rotates ±30° wastes most of the search time. |
+| `angle_step` | `2` if you refine, `1` for raw integer angle | Halving the step roughly doubles training time, model size and find time. With `shm_set_refine(h,2)` the reported angle is continuous, so a coarser step costs far less accuracy than it used to. |
+| `scale_*` | `0,0,0` (single scale) unless the part really changes size | Each scale step adds a full set of rotated templates. |
+| `num_features` | `128` | Raise to 192–256 for large, edge-rich parts; drop to 64 for small ones or when you are short on cycle time. |
+| `mask` | NULL, or a mask when the crop contains a neighbour | Non-zero mask pixels = the object region. Use it to cut a neighbouring part out of the crop. |
+| `shm_set_config(h, 0)` | `0` (auto) | Lets the library pick the search pyramid depth from the template (§ 6.4). |
+
+### 6.3 Masks
+
+Pass a mask when the crop unavoidably contains something that is not the part:
+non-zero = part, zero = ignore. Without a mask the whole crop is the object.
+
+### 6.4 Search pyramid depth
+
+`shm_set_config(handle, depth)` must be called **after `shm_create` and before
+training/loading**:
+
+- `2` (default) — coarsest search image is ½ resolution.
+- `3` — coarsest search image is ¼ resolution. Usually **faster** (the coarse pass
+  prunes far more full-resolution refinements): measured ~2.7× faster for a 270 px
+  template and ~7× for a 90 px one, at an identical match and score.
+- `0` (**auto, recommended**) — the library inspects the template and picks the
+  deepest level whose coarsest template still keeps at least
+  `max(8, num_features/16)` model points. A template too small to survive the coarse
+  pass stays at depth 2 instead of silently never matching. Measured on the test
+  template: 64 px → 2, 90 px → 3, 270 px → 3.
+
+The resolved value (2 or 3) is stored in the model file, so a loaded model always has
+a concrete depth.
+
+### 6.5 Low-contrast or reflective parts
+
+`shm_set_auto_contrast(handle, 1)` **before training** derives the gradient
+thresholds from the template's own gradient histogram instead of the fixed defaults
+(weak 30 / strong 60). Use it when the part is dark, shiny or low-contrast and the
+model comes out with too few (or too many, mostly-noise) features. It affects
+**training only** — it does nothing to an already-trained model, and it is not stored
+in the model file, so re-apply it in every session where you retrain.
+
+### 6.6 Several samples of the same part
+
+If you have 3+ crops of the same part with the part in the **same position and
+orientation** in each, `shm_train_from_samples` trains one model from all of them and
+keeps only the features that recur across the samples. Reflections, shadows and
+noise bursts that appear in only some samples are dropped automatically — the part's
+real contour survives.
+
+- Samples must be **pre-aligned** (same size, same pose). This function does not
+  register them.
+- `min_support = 1.0` is the strict, recommended setting (feature must appear in
+  every sample). Pruning only bites for `num_samples >= 3`.
+- In LabVIEW, stack the crops back-to-back into one 1D byte array and pass its
+  pointer.
+- `num_samples = 1` is exactly `shm_add_template`.
+
+---
+
+## 7. Finding reliably
+
+```
+shm_find(handle, gray, W, H, 0, class_id, min_score, max_matches, max_overlap,
+         x[], y[], angle[], scale[], score[], &out_count)
+```
+
+- **`class_id`**: name one model, or `""`/NULL to search **all** models in one pass.
+  Prefer one call with all models over one call per model — the expensive per-image
+  work is shared inside a single call (§ 9).
+- **`min_score`**: set it from the *lowest acceptable* match you observed on good
+  parts, not from the highest score you got. If good parts score 96–99 and junk
+  scores 60–80, gate at ~90.
+- **`max_matches`**: the capacity of your output arrays. Extra matches above it are
+  dropped.
+- **`max_overlap`**: duplicate suppression (rotated-rectangle overlap of the
+  template). `0.5` is the recommended default; `0` disables it. Without suppression a
+  single object can be reported several times at neighbouring angles.
+- Results come back **sorted by score, best first**. `out_count` may be 0 — that is a
+  normal "not found", not an error.
+- The scene is padded automatically to a multiple of 16 (depth 2) or 64 (depth 3)
+  pixels per side; you do not have to size your images.
+- A scene smaller than the template cannot produce a match.
+
+---
+
+## 8. Getting sub-pixel position and angle
+
+By default the reported pose is the integer template match at the trained angle step
+— typically ~1 px and ~1° of error. Two opt-in refinements:
+
+```
+shm_set_refine(handle, mode)
+```
+
+| mode | What you get | Measured (synthetic ground truth) | Cost |
+|---|---|---|---|
+| `0` (default) | integer position, trained-template angle | position RMS 1.17 px, angle ≈ angle step | none (bit-identical to the original detector) |
+| `1` | continuous `(x, y)` via a parabolic fit to the response surface | position RMS **0.46 px** | negligible |
+| `2` | continuous `(x, y)` **and** continuous angle via ICP SE(2) | position RMS **0.08 px**, angle RMS **0.09°** | ≤ 1 ms per **returned** match |
+
+Notes that matter in practice:
+
+- **Scale is never refined** in any mode, and the **score is always the template-match
+  score** — refinement does not change count, score or determinism.
+- Mode 2 corrections are bounded (±3°, ±3 px) and are **silently rejected** — falling
+  back to the mode-1 result — when the fit is not trustworthy (pure-noise scene,
+  heavy occlusion). A rejected fit is not an error.
+- `shm_set_subpixel(h, 1)` is an alias for `shm_set_refine(h, 1)`; last call wins.
+- **Refine mode is not stored in the model file.** Set it in every process, after
+  `shm_create` (before or after `shm_load` — `shm_load` re-applies it).
+- `shm_set_max_deformation(h, px)` (mode 2 only, default 3.0) caps how far a model
+  point may travel to find its correspondence. Raise it only for genuinely deformed
+  parts: on clean parts a larger cap was measured to **reduce** accuracy, because
+  distant parallel edges can win the correspondence test.
+
+---
+
+## 9. Speed and memory
+
+Where the time goes: one per-image pass (gradient orientation + response maps) plus a
+cheap lookup per template. So:
+
+1. **Batch models into one `shm_find` call** (`class_id = ""`). The expensive
+   per-image work happens once per call regardless of how many models you search.
+   Calling `shm_find` once per part repeats it N times.
+2. **Do not train angles you will never see.** Find time grows roughly linearly with
+   the number of trained templates (`extent/step`).
+3. **Prefer depth 3 / auto** (§ 6.4) — it is usually a large speed win, not a cost.
+4. **`shm_set_num_threads(n)`** sets how many internal worker threads one `shm_find`
+   may use (process-wide, default 4, call once at startup). If LabVIEW already runs N
+   parallel workers, set this to **1** to avoid oversubscribing the CPU.
+5. **Memory**: each concurrent `shm_find` needs on the order of 20–30 MB at
+   1024×1024. Per-thread scratch buffers are reused between calls, so the working set
+   stays flat instead of churning the heap per frame (measured: process working set
+   ~53 MB with 6 concurrent workers, no growth across the soak). Budget RAM per
+   worker anyway.
+
+Measured on this machine (Ryzen 7940H), 1024×1024 scene, 361-template full-rotation
+model: **~6.6 ms per find** single-threaded, **~5.2–5.4 ms per find** with 6
+concurrent workers, results bit-identical to single-threaded.
+
+---
+
+## 10. Threading model
+
+- **`shm_find` is fully concurrent.** Any number of LabVIEW workers may call it on
+  **one shared handle** at the same time. This is the intended usage, and it is
+  validated: 6 workers × 20 finds, 0 result mismatches against the single-threaded
+  baseline.
+- **Training, loading and clearing take an exclusive lock.** They serialize against
+  in-flight finds internally, but the supported pattern is: **train or load once at
+  startup, then only find.** Do not retrain from a worker loop.
+- **`shm_destroy` is safe even while other threads are inside `shm_find`** — in-flight
+  calls finish on a still-valid object. Do not call it *and then* call `shm_find`.
+- Per-instance settings (`shm_set_*`) take the exclusive lock too: set them at
+  startup, not per frame.
+- `shm_last_error()` is thread-local: each worker sees its own last error.
+- Results are **bit-deterministic**: the same image and settings always produce
+  byte-identical output, single- or multi-threaded.
+
+---
+
+## 11. Model files
+
+`shm_save(handle, path)` writes **all** classes of one handle into one YAML file;
+`shm_load(handle, path)` **replaces everything** currently in the handle.
+
+Stored in the file:
+
+- the trained templates (features, positions, orientations) for every class;
+- per-template pose metadata (trained angle, scale, anchor point);
+- the resolved `pyramid_depth`;
+- a format marker (`shm_model: 1`).
+
+**Not stored** — these are per-process settings you must re-apply after `shm_create`
+in every session:
+
+| Setting | Function |
+|---|---|
+| refine mode (sub-pixel / ICP) | `shm_set_refine` |
+| ICP deformation cap | `shm_set_max_deformation` |
+| coarse score relaxation | `shm_set_score_relax` |
+| auto contrast (training-time only) | `shm_set_auto_contrast` |
+| internal thread count (process-wide) | `shm_set_num_threads` |
+
+The file is plain YAML — you can open it to check which classes are in it, but do not
+hand-edit it. It is portable across machines and OSes (no absolute paths, no
+machine-dependent data).
+
+Standard startup:
+
+```
+h = shm_create()
+shm_set_num_threads(1)          # if LabVIEW drives its own parallelism
+shm_load(h, "models.yml")
+shm_set_refine(h, 2)            # whatever your station needs
+... start workers ...
+```
+
+---
+
+## 12. Diagnosing problems
+
+### 12.1 First moves
+
+1. **Read the return code and `shm_last_error()`** on every failure. It names the
+   function and the reason.
+2. **`shm_num_templates(h, class_id)`** — 0 means the class was never trained or
+   loaded in this handle; negative means a bad handle/argument.
+3. **`shm_score_visualization`** — the real diagnostic. Give it a pose back from
+   `shm_find` and it tells you *which* model features found their edge and *where*
+   the ones that did not are located:
+
+   ```
+   shm_score_visualization(h, gray, W, H, 0, "part_a", x, y, angle, scale,
+                           512, &matched, &partial, &total,
+                           ux[], uy[], &unmatched_count)
+   ```
+
+   - `matched` — features found with the modelled orientation.
+   - `partial` — found, but one orientation bin off (present-but-rotated contour).
+   - `total - matched - partial` — features with **no edge at all**: the missing
+     contour. Their coordinates are in `ux/uy` — plot them over the image and you can
+     see exactly what is covered, missing, or wrongly modelled.
+   - The counts reproduce the score **exactly**:
+     `score = (4·matched + 3·partial)·100 / (4·total)`. That is the scorer's own
+     credit, so this is a consistency check you can always run.
+
+### 12.2 Symptom table
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| CLFN "cannot load the library" although the file exists | **bitness mismatch** (32-bit LabVIEW vs x64 DLL), or `opencv_world4140.dll` missing from the folder | Check LabVIEW bitness; put both DLLs in one folder |
+| `SHM_ERR_TRAIN_FAILED` (-3) | crop too small, too little edge content, or mask excludes everything | Bigger/tighter-but-complete crop; check the mask polarity (non-zero = part); try `shm_set_auto_contrast(1)` |
+| Trains fine, never finds anything | wrong `step`/stride, colour image passed as gray, template trained from a different working distance, or `min_score` too high | Verify stride = 0 for packed; lower `min_score` to 0 to see what it does find; check the crop scale matches the scene |
+| Finds the object at a low `min_score` but not at the one you want | the coarse pass rejects it before full-resolution refinement | `shm_set_score_relax(h, 0.7)` |
+| One object reported several times | duplicate suppression off | `max_overlap = 0.5` |
+| Score stuck around 80–90 on good parts | model learned edges that are not always there (reflection, neighbour, background) | `shm_score_visualization` to see which features fail; re-crop tighter, or train with `shm_train_from_samples` from 3+ samples to prune them |
+| Score drops when the part is partly covered | expected — that is occlusion | Use the missing-feature count/coordinates as the inspection signal instead of fighting it, or re-crop to the always-visible region |
+| Angle quantised to the trained step | refine mode 0 | `shm_set_refine(h, 2)` |
+| Position off by ~1 px | refine mode 0 or 1 | `shm_set_refine(h, 2)` |
+| ICP result looks worse on deformed parts | correspondence cap too tight | `shm_set_max_deformation(h, 4..6)` — and only for those parts |
+| Slow | too many trained angles, depth 2 on a big template, per-model `shm_find` calls, thread oversubscription | Train only the real angle range; `shm_set_config(h,0)`; batch all classes in one call; `shm_set_num_threads(1)` when LabVIEW runs N workers |
+| Results differ from the PC that trained them | different `shm.dll` build, or a setting not re-applied after load | Same build on both machines; re-apply the § 11 "not stored" settings |
+| Garbage / diagonally sheared detections | wrong `step` | Pass 0 for packed images, or the true byte stride |
+
+---
+
+## 13. Recipes
+
+### 13.1 Part rotates freely
+
+```
+shm_add_template(h, crop, w, h, 0, NULL, 0, 360, 2, 0,0,0, 128, "part_a")
+shm_set_refine(h, 2)     # continuous angle, so the 2° step costs nothing
+```
+
+### 13.2 Part rotates only ±30°
+
+```
+shm_add_template(h, crop, w, h, 0, NULL, -30, 60, 2, 0,0,0, 128, "part_a")
+```
+Much faster than 360° and just as accurate. Reported angles come back in `[0,360)`,
+so `-10°` is reported as `350°`.
+
+### 13.3 Part size varies ±10 %
+
+```
+shm_add_template(h, crop, w, h, 0, NULL, 0, 360, 2, 0.9, 1.1, 0.1, 128, "part_a")
+```
+Each scale is a full extra set of rotated templates — use the narrowest range that
+works.
+
+### 13.4 Several parts in one image, one call
+
+```
+shm_add_template(h, ..., "part_a")
+shm_add_template(h, ..., "part_b")
+shm_save(h, "models.yml")
+...
+shm_find(h, gray, W, H, 0, "", min_score, 32, 0.5, ...)   # "" = all classes
+```
+Match each returned pose to its class by comparing `x/y/angle/scale` against your
+expected layout, or call per class if you need per-class output arrays (slower).
+
+### 13.5 Low-contrast / shiny part
+
+```
+shm_set_auto_contrast(h, 1)
+shm_add_template(h, crop, w, h, 0, NULL, 0, 360, 2, 0,0,0, 128, "part_a")
+```
+If the model still looks noisy, the crop contains too much varying background —
+re-crop or mask it.
+
+### 13.6 Reflections/shadows that come and go
+
+Take 3–5 crops of the part in the same pose under the varying conditions, stack them
+into one byte buffer, and:
+
+```
+shm_train_from_samples(h, 5, stack, w, h, 0, NULL, 0, 360, 2, 0,0,0, 128, 1.0, "part_a")
+```
+
+### 13.7 Occlusion / missing-part inspection
+
+Use a match as a locator, then grade the part with the feature breakdown:
+
+```
+shm_find(h, gray, W, H, 0, "part_a", 80, 1, 0.5, x, y, a, s, score, &n)
+shm_score_visualization(h, gray, W, H, 0, "part_a", x[0], y[0], a[0], s[0],
+                        512, &matched, &partial, &total, ux, uy, &un)
+missing = total - matched - partial
+```
+
+Gate on `missing` (and on where those coordinates fall — e.g. "no missing feature
+inside the sealing area"), which is far more specific than gating on the scalar score.
+Measured example: painting background over part of the object dropped feature
+presence 100 % → 89.8 % and all 13 missing features landed inside the painted region.
+
+### 13.8 Debugging a weak score
+
+1. `shm_score_visualization` on a known-good part at a known pose.
+2. Plot `ux/uy` over the scene image (a simple scatter on the IMAQ display).
+3. Wherever the missing features sit on **your part**, that edge is not always there —
+   remove it from the crop or mask it out and retrain.
+4. Re-check: `score` should now rise, and `matched/total` should approach 1.
+
+### 13.9 Four LabVIEW workers, one model
+
+```
+startup VI:   h = shm_create(); shm_set_num_threads(1); shm_load(h,"models.yml");
+              shm_set_refine(h,2)          # store h in a global/shared variable
+worker 1..4:  shm_find(h, ...)             # same handle, "Run in any thread"
+shutdown VI:  shm_destroy(h)
+```
+
+---
+
+## 14. Building the DLL from source
+
+Prerequisites: **Visual Studio 2022 Build Tools** (C++ workload), **CMake ≥ 3.20**,
+**OpenCV 4.x prebuilt Windows** (this project uses 4.14.0).
+
+```
+git clone https://github.com/Winwinwin84/shape_based_matching
+cd shape_based_matching
+git checkout feature/shm-dll-api
+cmake -S . -B ../build -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR=<path-to-opencv-build>
+cmake --build ../build --config Release
+```
+
+Output: `<build>\Release\shm.dll` (plus the console harnesses `shm_test.exe` and
+`shm_stress.exe`). Copy `shm.dll` and `opencv_world4140.dll` together.
+
+Build flags that matter: `/O2 /arch:AVX2 /MT /utf-8`. `/MT` is required — the DLL must
+not depend on a CRT of its own across the LabVIEW boundary.
+
+**Verify a build before deploying it:**
+
+- `shm_test.exe` — acceptance. Must print `ALL TESTS PASSED (0 failures)` with
+  `x=263.0 y=239.0 angle=341.0 scale=1.00 score=98.0` and `... 345 ... 80.7`.
+- `shm_stress.exe` — full validation suite (determinism, threads, sub-pixel accuracy,
+  edge cases, fuzz, memory, multi-sample, score visualization, auto-depth, auto
+  contrast). Ends with `==== STRESS PASSED: 140/140 checks passed, 0 failures ====`.
+  Takes ~15–20 minutes.
+
+If the acceptance numbers move, the build is not equivalent — do not deploy it.
+
+---
+
+## 15. API summary
+
+| Function | Purpose |
+|---|---|
+| `shm_create()` | new instance (returns handle, NULL on failure) |
+| `shm_destroy(h)` | free it (safe with in-flight finds) |
+| `shm_add_template(h, img, …, class_id)` | train one model from one crop |
+| `shm_train_from_samples(h, N, stack, …, min_support, class_id)` | train one model from N aligned crops, pruning unstable features |
+| `shm_save(h, path)` / `shm_load(h, path)` | persist / restore all models (YAML) |
+| `shm_clear(h)` | drop all models from the handle |
+| `shm_num_templates(h, class_id)` | how many templates a class has (NULL = total) |
+| `shm_find(h, img, …)` | locate models in a scene — the hot, concurrent call |
+| `shm_score_visualization(h, img, pose, …)` | per-feature breakdown of one pose (occlusion / weak-contour diagnostic) |
+| `shm_last_error()` | human-readable reason for this thread's last error |
+| `shm_set_num_threads(n)` | process-wide internal threads per find (default 4) |
+| `shm_set_config(h, depth)` | search pyramid depth: 2, 3, or 0 = auto |
+| `shm_set_subpixel(h, on)` | alias of `shm_set_refine(h, on ? 1 : 0)` |
+| `shm_set_refine(h, mode)` | 0 off / 1 sub-pixel position / 2 sub-pixel position + angle |
+| `shm_set_max_deformation(h, px)` | ICP correspondence cap (mode 2), default 3.0 |
+| `shm_set_score_relax(h, factor)` | relax the coarse-level gate only, 0.3–1.0, default 1.0 |
+| `shm_set_auto_contrast(h, on)` | derive gradient thresholds from the template at training time |
+
+Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
+[labview/README.md](labview/README.md).
+
+---
+
+## 16. Error codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0` | `SHM_OK` | success |
+| `-1` | `SHM_ERR_INVALID_HANDLE` | handle is NULL or already destroyed |
+| `-2` | `SHM_ERR_INVALID_ARG` | null pointer, bad size, out-of-range parameter, unknown class |
+| `-3` | `SHM_ERR_TRAIN_FAILED` | no usable features in the template (too small / too little edge content) |
+| `-4` | `SHM_ERR_IO` | model file could not be read or written |
+| `-5` | `SHM_ERR_NOT_TRAINED` | `shm_find` on a handle with no models |
+| `-6` | `SHM_ERR_INTERNAL` | unexpected internal error — read `shm_last_error()` |
+
+No C++ exception ever crosses the DLL boundary; every failure is one of the codes
+above plus a message from `shm_last_error()`.
+
+---
+
+## 17. Measured performance reference
+
+Same machine throughout (Ryzen 7940H, AVX2 build). Treat these as expectations, not
+guarantees — your numbers depend on scene size, angle range and feature count.
+
+| Measurement | Value |
+|---|---|
+| Find, 1024×1024, 361-template full-rotation model, 1 worker | ~6.6 ms |
+| Find, same, 6 concurrent workers on one handle | ~5.2–5.4 ms each, 0 mismatches / 120 |
+| Jitter soak, 4 workers (p50 / p95 / max) | 21.2 / 25.2 / 39.8 ms |
+| Process working set, 6 concurrent workers | ~53 MB, flat across the soak |
+| Position error, integer match (refine 0) | RMS 1.17 px |
+| Position error, refine 1 | RMS 0.46 px |
+| Position error, refine 2 | RMS 0.08 px |
+| Angle error, refine 2 | RMS 0.09° |
+| Refine mode 2 cost | ≤ 1 ms per returned match |
+| Depth 3 vs depth 2 speed (auto-depth) | ~2.7× faster (270 px template), ~7× (90 px), identical score |
+| Score-visualization consistency | reported 98.0469 vs recomputed 98.0469 |
+
+---
+
+## 18. Limitations and gotchas
+
+- **x64 only.** A 32-bit host cannot load it. No 32-bit build is provided.
+- **8-bit grayscale only.** Convert colour/16-bit before calling.
+- **`step` is a silent killer.** A wrong stride produces wrong results, not an error.
+- **Scale is never refined**, in any mode. If you need scale better than the trained
+  scale step, train a finer scale grid (costly) or measure scale some other way.
+- **The reported origin is the centre of your template crop.** Move the origin by
+  re-cropping, not by hoping for a different anchor.
+- **Settings are not in the model file** (§ 11). Most "it worked on the other PC"
+  reports are a missing `shm_set_refine` / `shm_set_score_relax` after `shm_load`.
+- **Train once, then only find.** Training from a worker while others are finding is
+  supported (it locks) but is not the intended pattern and will stall the line.
+- **Memory scales with concurrent workers and scene size** — budget ~20–30 MB per
+  worker at 1024×1024.
+- **Very small templates** (< ~32 px) have too few edges to be dependable; below
+  ~24 px training fails outright.
+- **The score is not a quality percentage.** It is a feature-match fraction with
+  partial credit for near orientations; use `shm_score_visualization` when the number
+  itself is what you are reasoning about.
+- **Results are deterministic for a given build.** They are *not* guaranteed identical
+  across different builds or CPU SIMD levels; deploy the same `shm.dll` everywhere a
+  model is used.

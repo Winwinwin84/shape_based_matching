@@ -92,8 +92,9 @@ shm_set_max_deformation(handle, Single px) -> I32
 
 shm_set_score_relax(handle, Single factor) -> I32
     factor 0.3..1.0, default 1.0 = current behavior (full min_score at every
-    pyramid level). Coarse-level (1/8-res) scores are systematically lower
-    than full-resolution scores, so a genuine object can be dropped by the
+    pyramid level). Coarse-level scores are systematically lower than
+    full-resolution scores (the coarsest search image is 1/2 resolution at
+    depth 2, 1/4 at depth 3), so a genuine object can be dropped by the
     coarse pass before level-0 refinement ever sees it — symptom: the part is
     found at a low min_score but not at the one you want. 0.7 is a good
     starting point; the relaxation only adds coarse-level candidates, every

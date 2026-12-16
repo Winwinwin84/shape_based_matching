@@ -222,20 +222,31 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n);
  * Tune the search pyramid for this instance. Call after shm_create() and
  * before shm_add_template()/shm_load().
  *
- * pyramid_depth    2 (default): search at 1/8 resolution, refine at full res.
- *                  3: adds a 1/16-resolution pass. Only helps when the object
- *                  is small relative to the scene (large templates score too
- *                  noisily at 1/16). Scenes must be at least 128x128.
- *                  0 (auto): the depth is chosen from the first template's
- *                  size at shm_add_template time -- templates with any side
- *                  < 96 px use depth 3 (the extra coarse level is a large
- *                  speed win for small templates -- measured ~7x faster than
- *                  depth 2 at identical score), larger ones keep depth 2 (the
- *                  conservative default). The resolved value (2 or 3) is what
- *                  shm_save() stores, so a loaded model always has a concrete
- *                  depth regardless of how it was trained.
+ * The search runs on a down-sampled copy of the scene first (level 0 = full
+ * resolution, level 1 = 1/2, level 2 = 1/4) and refines only the surviving
+ * candidates at full resolution.
  *
- * The setting is stored with shm_save() and restored by shm_load().
+ * pyramid_depth    2 (default): coarsest search image is 1/2 resolution.
+ *                  3: adds the 1/4-resolution pass. Usually faster, because the
+ *                  coarser first pass prunes far more full-resolution
+ *                  refinements (measured on the test scene: identical match and
+ *                  score, ~2.7x faster for a 270 px template, ~7x for a 90 px
+ *                  one) - but only if the template still has enough edges at
+ *                  that scale to match reliably.
+ *                  0 (auto): inspected at shm_add_template time - the deepest
+ *                  level is used whose coarsest template still yields at least
+ *                  max(8, num_features/16) model points. A template too small
+ *                  to survive the coarse pass stays at depth 2 instead of being
+ *                  missed entirely (with zero features at the coarsest level the
+ *                  coarse similarity map is identically zero and nothing can
+ *                  ever be found). Measured on the test template: 64 px -> 2,
+ *                  90 px -> 3, 270 px -> 3.
+ *
+ * Scenes are padded automatically to a multiple of 16 (depth 2) or 64 (depth 3)
+ * pixels per side; a scene smaller than the template cannot produce a match.
+ * The resolved value (2 or 3) is what shm_save() stores, so a loaded model always
+ * has a concrete depth regardless of how it was trained, and shm_load() restores
+ * it.
  */
 SHM_EXPORT int SHM_CALL shm_set_config(ShmHandle handle, int32_t pyramid_depth);
 

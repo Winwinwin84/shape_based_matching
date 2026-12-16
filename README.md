@@ -63,6 +63,8 @@ LabVIEW's Call Library Function Node. Highlights:
   `shm_add_template`. Produces standard templates (no file-format change).
 - `shm_test.cpp` (acceptance) and `shm_stress.cpp` (determinism, threads,
   sub-pixel accuracy, edge cases, fuzz, memory) are built as console harnesses.
+- **User manual**: [USER_MANUAL.md](USER_MANUAL.md) — deployment, quick start,
+  training/finding guidance, symptom table, recipes, measured performance.
 - LabVIEW wiring: see [labview/README.md](labview/README.md).
 
 ## steps
