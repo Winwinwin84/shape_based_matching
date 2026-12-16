@@ -37,7 +37,8 @@ set(SHM_AI_SOURCES
     ai/model_loader.cpp
     ai/cuda_pack.cpp
     ai/gpu_guard.cpp)
-set(SHM_CODE2D_SOURCES)
+set(SHM_CODE2D_SOURCES
+    code2d/code_decode.cpp)
 set(SHM_OCR_SOURCES)
 
 add_library(shm SHARED
@@ -117,13 +118,21 @@ target_link_libraries(shm_stress PRIVATE shm)
 add_executable(shm_vision_stress shm_vision_stress.cpp)
 target_link_libraries(shm_vision_stress PRIVATE shm)
 
+# Track A internal decode probe (A2): exercises code_decode.cpp directly
+# before the public shm_code_decode C API exists (A3).
+add_executable(shm_code_probe code2d/code_decode_test.cpp code2d/code_decode.cpp)
+target_include_directories(shm_code_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/code2d)
+target_link_libraries(shm_code_probe PRIVATE ZXing ${OpenCV_LIBS})
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll
               HINTS "${OpenCV_DIR}"
               PATH_SUFFIXES x64/vc16/bin x64/vc17/bin ../x64/vc16/bin ../x64/vc17/bin)
     if(OPENCV_WORLD_DLL)
-        foreach(_tgt shm_test shm_vision_stress)
+        foreach(_tgt shm_test shm_vision_stress shm_code_probe)
             add_custom_command(TARGET ${_tgt} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${OPENCV_WORLD_DLL}" $<TARGET_FILE_DIR:${_tgt}>)
