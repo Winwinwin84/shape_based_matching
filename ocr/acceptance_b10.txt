@@ -1,0 +1,59 @@
+B10 acceptance report — OCR/OCV pipeline (Track B)
+run 2026-12-17, idle CPU (i-class laptop), build_r1/Release + build_ocr_ocv/Release, ORT 1.32 CPU
+
+IMPORTANT SCOPE NOTE: all numbers are on the SYNTHETIC IC-chip marking set
+(ocr/DATASET.md, synth_chip.py seeds; eval_b3 = 240 images / 498 GT lines,
+80 easy + 80 medium + 80 hard images). Real customer samples are still
+pending; this acceptance must be re-run on them before production sign-off.
+
+== FINAL ENGINE NUMBERS (shm_ocr_test, 47/47 checks passed) ==
+eval: 240 imgs, 498 gt lines, read=0.570 CER=0.1571
+  easy   : 206 lines, read=0.777 CER=0.0379   [gate CER<0.05 PASS]
+  medium : 142 lines, read=0.648 CER=0.1130   [gate CER<0.12 PASS]
+  hard   : 150 lines, read=0.213 CER=0.3478   [report-only; det recall 0.53 caps it]
+robustness (20 imgs): plain=0.596 rot+3deg=0.553 (93% kept) glare=0.553 (93% kept)
+latency: read median 20.4 ms p95 33.5 | verify median 21.7 ms p95 26.0
+determinism: 5x byte-identical; 8x5 concurrency identical; stride/ROI exact
+OCV cases: correct-text PASS (score 100), wrong-text FAIL (mismatch located),
+  unreadable REJECT (never a false PASS); wildcard + confusable policies pass
+embed round-trip: train/save/load/verify sim=100.0
+
+KNOWN LIMITATION (stated, not hidden): exact-line read on easy is 0.777 vs the
+aspirational 0.90 target. Exact match over ~7-char lines needs CER ~1.5%; the
+13 MB self-trained CRNN (hold CER 0.056) cannot reach it on this synthetic
+degradation model. PP-OCRv5's much larger rec reaches 0.971 easy read but at
+far worse CER on hard (0.90) and 6.5x latency (see baseline below).
+
+== BASELINE COMPARISON (same eval set) ==
+PP-OCRv5 mobile zero-shot (RapidOCR python pipeline, zeroshot_b3_report.txt):
+  read=0.733 CER=0.3606 detR=0.763 detP=0.852 IoU=0.616  ms med=132.9 p95=199.9
+  per-difficulty read: easy 0.971 / medium 0.845 / hard 0.300
+ours (C++ engine, trained det 0.7 MB + rec 13 MB):
+  read=0.570 CER=0.1571 detR=0.811 detP=0.951 IoU=0.682  ms med=20.4 p95=33.5
+  per-difficulty read: easy 0.777 / medium 0.648 / hard 0.213
+Honest read: PP-OCR's recognizer still reads more lines exactly (esp. easy);
+our pipeline wins on detection quality (recall/precision/IoU), CER (fewer
+spurious boxes; PP-OCR CER explodes on hard: 0.90 vs our 0.35), and ~6.5x
+latency. Closing the exact-read gap needs a larger recognizer and/or fine-tune
+on real samples (blocked on samples).
+
+== OCV A/B (B15, ocr/ocv_ab_b15.txt) ==
+EMBED (template) mode: 342/360 correct (95.0%), median 43.0 ms
+TEXT (pattern) mode:   313/360 correct (86.9%), median 23.6 ms
+ZERO false-PASS decisions in both modes (safety-critical property).
+
+== QUANTIZATION (B6, ocr/quant_curve_b6.txt) ==
+INT8 dynamic: accuracy parity holds (det identical, rec CER +0.001) but CPU
+latency WORSE (det 16.4 vs 7.4 ms; rec 4.9 vs 3.9 ms @4 threads).
+Decision: ship fp32.
+
+== MODEL PROVENANCE (kept out of git; ocr/MODELS.md convention) ==
+textdet.onnx       695077 B  sha256 6c7c7f7e41e91c87e66cc1df730cef4b1db2db1fa05a581a63da76650a43137c
+chiprec.onnx    13178809 B  sha256 5e8b42ef23f6c99359cdd870227d4ec684f0730f266beccb6bd01cedfec7d0f0
+ocv_embed.onnx   2474949 B  sha256 73339a6371560780fdf9cd377104b57eddc017665ade067f81a586fc4aaebd7b
+Package: make_package.py --unclip 0 (TextNet probmap boxes already tight).
+
+== REGRESSION (release tree, merged code2d + ocr-ocv) ==
+shm_test ALL PASSED | shm_stress 140/140 | shm_vision_stress 3/3
+shm_code_api 120/120 | shm_code_grade 30/30 | shm_code_pipeline 26/26
+shm_ocr_test 47/47 | pattern unit 15/15
