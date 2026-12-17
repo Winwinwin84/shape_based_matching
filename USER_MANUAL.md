@@ -442,6 +442,7 @@ in every session:
 | refine mode (sub-pixel / ICP) | `shm_set_refine` |
 | ICP deformation cap | `shm_set_max_deformation` |
 | coarse score relaxation | `shm_set_score_relax` |
+| per-template candidate cap | `shm_set_max_candidates` |
 | auto contrast (training-time only) | `shm_set_auto_contrast` |
 | internal thread count (process-wide) | `shm_set_num_threads` |
 
@@ -502,7 +503,7 @@ shm_set_refine(h, 2)            # whatever your station needs
 | Angle quantised to the trained step | refine mode 0 | `shm_set_refine(h, 2)` |
 | Position off by ~1 px | refine mode 0 or 1 | `shm_set_refine(h, 2)` |
 | ICP result looks worse on deformed parts | correspondence cap too tight | `shm_set_max_deformation(h, 4..6)` — and only for those parts |
-| Slow | too many trained angles, depth 2 on a big template, per-model `shm_find` calls, thread oversubscription | Train only the real angle range; `shm_set_config(h,0)`; batch all classes in one call; `shm_set_num_threads(1)` when LabVIEW runs N workers |
+| Slow | too many trained angles, depth 2 on a big template, per-model `shm_find` calls, thread oversubscription, or a low `min_score` letting thousands of coarse candidates through | Train only the real angle range; `shm_set_config(h,0)`; batch all classes in one call; `shm_set_num_threads(1)` when LabVIEW runs N workers; `shm_set_max_candidates(h, 16..64)` for wide-angle / low-threshold searches |
 | Results differ from the PC that trained them | different `shm.dll` build, or a setting not re-applied after load | Same build on both machines; re-apply the § 11 "not stored" settings |
 | Garbage / diagonally sheared detections | wrong `step` | Pass 0 for packed images, or the true byte stride |
 
@@ -651,6 +652,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_max_deformation(h, px)` | ICP correspondence cap (mode 2), default 3.0 |
 | `shm_set_score_relax(h, factor)` | relax the coarse-level gate only, 0.3–1.0, default 1.0 |
 | `shm_set_auto_contrast(h, on)` | derive gradient thresholds from the template at training time |
+| `shm_set_max_candidates(h, K)` | keep only the K best candidates per template in the funnel; 0 = unlimited (default). Speeds up wide-angle / low-threshold searches (measured: full-rotation F435 283→83 ms at K=16) |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).
