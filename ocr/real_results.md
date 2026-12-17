@@ -42,18 +42,19 @@ Full domain shift confirmed: engine hallucinates synthetic-charset text
 | default | try-harder+rotate+invert+downscale | 29/54 | 6 | 3.3 ms | 6.6 ms |
 | fast | FAST + DM-only | 27/54 | 6 | 2.7 ms | 5.9 ms |
 | AI (code2d synth-trained) | FLAG_AI | 29/54 | 6 | 3.7 ms | 26.1 ms |
-| **default + rescue pass** (2x upscale → CLAHE+2x on miss) | | **34/54** | 6 | 4.6 ms* | 65.9 ms* |
+| rescue v1 | + 2x upscale → CLAHE+2x on miss | 34/54 | 6 | 4.6 ms* | 65.9 ms* |
+| **rescue v2** | + close9/close5 @1x, close3+up2, close9+CLAHE+up2 | **37/54** | 8 | 4.3 ms* | 128.0 ms* |
+| fast (with v2 built) | FAST + DM-only | 27/54 | 6 | 3.1 ms | 6.0 ms |
 
 \* measured while the GPU training job was running (CPU not idle) — success-case
 latency is structurally unchanged (rescue only runs on a first-pass miss);
-re-measure on idle CPU. FAST path unchanged at 27/54.
-Payload disagreements default-vs-fast: 0. The AI stage rescued 0 misses
-(also synthetic-trained). Of the 25 misses, 24 are codes that phone readers
-decode without trouble (see §0) — a localization/robustness gap in our
-pipeline, not unreadable samples. Only `113715.87_Fail_Im1.2DID_Cap2_B.png`
-is genuinely unreadable (phone app fails too).
-Rescue pass implemented in `code2d/code_decode.cpp` on branch
-`feature/dm-real-robustness` (commit 22d83fe).
+re-measure on idle CPU. Payload disagreements default-vs-fast: 0 in every run.
+The AI stage rescued 0 misses (also synthetic-trained). Of the 17 remaining
+misses, 16 are codes phone readers decode (see §0) — they need localisation +
+rectification (real-domain code2d detector), not global preprocessing; only
+`113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails too).
+Rescue passes implemented in `code2d/code_decode.cpp` on branch
+`feature/dm-real-robustness` (commits 22d83fe, feb643c).
 
 ## 3. DM preprocessing probe (25 decode misses, Python-side variants)
 
