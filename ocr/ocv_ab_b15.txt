@@ -1,0 +1,14 @@
+
+== TEXT-mode OCV (120 images x 3 cases) ==
+rows=expected, cols=returned   PASS FAIL REJECT
+  expect PASS      74    41       5
+  expect FAIL       0   119       1
+  expect REJECT     0     0     120
+  correct decisions: 313/360  latency median=21.9 ms
+
+== EMBED-mode OCV (120 images x 3 cases) ==
+rows=expected, cols=returned   PASS FAIL REJECT
+  expect PASS     102    15       3
+  expect FAIL       0   120       0
+  expect REJECT     0     0     120
+  correct decisions: 342/360  latency median=45.9 ms

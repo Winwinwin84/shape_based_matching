@@ -1,6 +1,6 @@
 # OCR/OCV project status — session handoff
 
-Last updated: 2026-12-17 ~09:55 (laptop powering off; B5c training intentionally killed)
+Last updated: 2026-12-17 ~11:55 (B5c training RUNNING since 10:57, ETA ~14:15–14:30; epoch 5 CTC 0.2079 = healthy steep descent)
 
 Read-to-run status for continuing Track B (B1–B15) + RELEASE (R1–R3) on
 `feature/ocr-ocv`. Companion docs: `ocr/USAGE.md` (how to use),
@@ -32,26 +32,31 @@ why `feature/shm-dll-api` was NOT fast-forwarded yet.
 | B4 detector | ✅ recall 0.811 / prec 0.951 / mIoU 0.682; `ocr/train_det/textdet.onnx` sha `6c7c7f7e…` |
 | B5 baseline rec | ✅ PP-OCR strip CER 0.0211 (`bb0cf93`) |
 | B5b rec (GT-quad crops) | ✅ trained but weak: hold CER 0.0872 exact 0.699; engine read 0.293 CER 0.345. Model on disk now: `chiprec.onnx` sha `f967ed2f…` |
-| **B5c rec (det-box crops)** | 🔄 **KILLED at epoch 4/25 — RESTART FIRST** (command §3) |
+| **B5c rec (det-box crops)** | 🔄 **RUNNING** since 10:57 (shell `sh_281ef5fe0001JmR4nOPcPu52lC`, PID python); epoch 5 CTC 0.2079 = healthy; ETA ~14:15–14:30. Output file: `C:\Users\Winston\.local\share\opencode\shell\7b539540b82ea1a71139f586663acdd9b04aef6a\sh_281ef5fe0001JmR4nOPcPu52lC.out` |
 | B6 quantization | ⬜ harness ready `ocr/bench/quantize_b6.py`, needs final model |
 | B10 acceptance run | ⬜ needs final model; idle CPU only |
 | B15 OCV A/B | ⬜ harness ready `ocr/bench/ocv_ab_b15.py`, needs final model |
-| R1 merge | 🔄 `release/r1-merge` has code2d + ocr-ocv@`36d6fac` merged & green (shm_test ALL PASSED, stress 140/140, code api 120/120, grade 30/30, pipeline 26/26, ocr --pattern 15/15). Needs re-merge of `feature/ocr-ocv` (5 newer commits) + final shm_ocr_test leg |
-| R2 packaging | 🔄 `tools/make_release.ps1` + `THIRD-PARTY-NOTICES.md` committed; run with final pkg |
+| R1 merge | 🔄 `release/r1-merge` @ `698ffd6` (code2d + ocr-ocv synced thru `064b984`), rebuilt green: shm_test ALL PASSED, code api 120/120, grade 30/30, pipeline 26/26, ocr --pattern 15/15. Still pending: shm_stress + shm_vision_stress on idle CPU, full shm_ocr_test with final model |
+| R2 packaging | 🔄 `tools/make_release.ps1` + `THIRD-PARTY-NOTICES.md` committed; **dry-run verified** (complete CPU pack: dlls+models+docs+VERSION+SHA256SUMS). Final run pending B5c model |
 | R3 sign-off | ⬜ numbers + roadmap snapshot at the end |
 
-## 3. NEXT ACTION — restart B5c training (~5 h)
+## 3. NEXT ACTION — B5c is RUNNING; wait for completion (~14:15–14:30)
 
+Training is live (do NOT relaunch). Check the output file / report on disk
+when the completion notification lands — and **verify against disk** (report
+mtime + `chiprec.onnx` SHA) because the harness has delivered fake
+"completed" notifications before.
+
+If it died mid-run, relaunch WITH resume (checkpoint `<out>.ckpt.pt` saved
+every epoch):
 ```
 cd D:\OpenCode\Projects\Bitmap_Vision\ocr_ocv
 $b="C:\Users\Winston\AppData\Local\Temp\opencode\b1data"
-python -u ocr\train_rec\train_rec.py --train $b\rec_crop_train2 --val $b\rec_crop_val2 --hold $b\rec_crop_hold2 --epochs 25 --out ocr\train_rec\chiprec.onnx --embed-out ocr\train_rec\chiprec_embed.onnx --report ocr\train_rec\rec_train_report.txt
+python -u ocr\train_rec\train_rec.py --train $b\rec_crop_train2 --val $b\rec_crop_val2 --hold $b\rec_crop_hold2 --epochs 25 --resume --out ocr\train_rec\chiprec.onnx --embed-out ocr\train_rec\chiprec_embed.onnx --report ocr\train_rec\rec_train_report.txt
 ```
 
 - Data: `rec_crop_train2` = 25456 strips (tight GT + **actual det-box crop**
   + 1 jitter per line, from 4500 full images), val2 1827, hold2 3661.
-- `--resume` exists now (per-epoch checkpoint `<out>.ckpt.pt`); the killed run
-  predated it so this restarts from epoch 0. If it dies again: add `--resume`.
 - Health check: epoch 0 CTC ~2.8 then steep fall (epoch 5 ~0.3). **A plateau
   near 1.87 = data bug** (happened twice: filename collision, width cap).
 - `rec_full_train2` is INCOMPLETE (synth_chip was killed; no annotations.jsonl)
@@ -118,5 +123,5 @@ Real IC-chip samples still pending from user — all numbers are synthetic
 `bb0cf93` B5 baseline · `740770a` B9 · `b43dbef` B11–B15 · `214303a` B14/B15
 docs+bench · `88a2fb3` USAGE.md · `492818c` gitignore · `44930c8` crop --det
 mode · `2b1c4ab` B5b report · `77d13f9` per-difficulty gates · `2ecd1c4`
-train checkpoint/resume. Release: `fbbe95a` code2d merge, `524f7aa` ocr-ocv
-merge.
+train checkpoint/resume · `064b984` ocr_status.md. Release `release/r1-merge`:
+`fbbe95a` code2d merge, `524f7aa` ocr-ocv merge, `698ffd6` Track B sync.

@@ -1,0 +1,15 @@
+B6 quantization / latency report
+
+[det] fp32=679 KiB int8=188 KiB (0.28x)
+  parity recall/prec/IoU: fp32 0.8114/0.9511/0.6815  int8 0.8114/0.9511/0.6814
+  threads=1: fp32 16.95 ms  int8 25.60 ms
+  threads=2: fp32 9.47 ms  int8 18.37 ms
+  threads=4: fp32 7.41 ms  int8 16.42 ms
+  threads=8: fp32 5.04 ms  int8 14.56 ms
+
+[rec] fp32=12870 KiB int8=11019 KiB (0.86x)
+  parity CER/exact: fp32 0.0607/0.761  int8 0.0616/0.759
+  threads=1: fp32 8.19 ms  int8 8.45 ms
+  threads=2: fp32 5.27 ms  int8 6.04 ms
+  threads=4: fp32 3.91 ms  int8 4.89 ms
+  threads=8: fp32 3.09 ms  int8 4.32 ms
