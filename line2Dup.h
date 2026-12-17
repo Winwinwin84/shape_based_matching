@@ -249,6 +249,18 @@ public:
     void setCoarseScoreFactor(float f) { coarse_score_factor_ = f; }
 
     /**
+     * \brief Keep at most this many highest-scoring candidates per template after
+     * the coarse search and after intermediate refinement (HALCON-style funnel
+     * narrowing; opt-in, default 0 = unlimited = unchanged behavior). Bounds the
+     * per-candidate cost of intermediate and level-0 refinement on wide-angle
+     * models, and shrinks the level-0 patch region. Risk: a true match whose
+     * coarse score is not in the top-K of its own template is dropped before
+     * refinement; K >= 16 is safe in practice because the true match dominates
+     * its own angle template.
+     */
+    void setMaxCandidatesPerTemplate(int k) { max_cands_per_template_ = k < 0 ? 0 : k; }
+
+    /**
      * \brief Override the gradient-magnitude thresholds used at training time
      * (squared-gradient units: a feature survives when magnitude = dx^2+dy^2 >
      * strong^2, and the orientation quantization uses weak^2). Used by the
@@ -284,6 +296,7 @@ protected:
     std::vector<int> T_at_level;
     int refine_mode_ = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float coarse_score_factor_ = 1.0f;
+    int max_cands_per_template_ = 0; // 0 = unlimited (see setMaxCandidatesPerTemplate)
 
     typedef std::vector<Template> TemplatePyramid;
     typedef std::map<std::string, std::vector<TemplatePyramid>> TemplatesMap;

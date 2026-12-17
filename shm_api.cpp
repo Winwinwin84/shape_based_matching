@@ -45,6 +45,7 @@ struct Instance
     float score_relax = 1.0f;
     float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
     bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
+    int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -348,6 +349,34 @@ SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable)
     catch (...)
     {
         set_error("shm_set_auto_contrast: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_template)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_max_candidates: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (per_template < 0)
+        {
+            set_error("shm_set_max_candidates: per_template must be >= 0 (0 = unlimited)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->max_cands = per_template;
+        inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_max_candidates: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -774,6 +803,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
+        inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -827,6 +857,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
             inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
+        inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->classes.clear();
         return SHM_OK;
     }

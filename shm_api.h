@@ -317,6 +317,22 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
  */
 SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable);
 
+/*
+ * Cap the number of candidate positions kept per template at each pyramid
+ * funnel stage (opt-in runtime knob for wide search spaces). After the coarse
+ * search and after intermediate refinement, only the K highest-scoring
+ * candidates of each template are kept; K = 0 (default) keeps all of them
+ * (bit-identical to earlier behaviour). Bounds the per-candidate cost of
+ * intermediate/level-0 refinement when a low min_score or a wide angle range
+ * lets many false candidates through, and shrinks the full-resolution patch
+ * that must be built. Risk: a true match whose coarse score is not in the top-K
+ * of its own template is dropped before refinement; K >= 16 is safe in practice
+ * because the true match dominates its own angle template. Typical: 32..128.
+ * per_template >= 0. Last call wins; per-instance, not stored in the model
+ * file; callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_template);
+
 #ifdef __cplusplus
 }
 #endif

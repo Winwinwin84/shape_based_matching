@@ -1282,10 +1282,29 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         }
     }
 
+    // Funnel narrowing (opt-in, see setMaxCandidatesPerTemplate): keep only the
+    // top-K scoring candidates per template. Match::operator< orders by score
+    // descending with template_id as the tie-break, and the input order is the
+    // deterministic raster scan of coarseSearchTemplate, so the kept set is
+    // deterministic. 0 (default) leaves every candidate in place.
+    const int cap = max_cands_per_template_;
+    auto cap_group = [cap](std::vector<Match> &cands)
+    {
+        if (cap > 0 && static_cast<int>(cands.size()) > cap)
+        {
+            std::sort(cands.begin(), cands.end());
+            cands.resize(static_cast<size_t>(cap));
+        }
+    };
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+        cap_group(groups[gi].cands);
+
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
     for (size_t gi = 0; gi < groups.size(); ++gi)
         refineIntermediate(lm_pyramid, sizes, threshold,
                            (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+        cap_group(groups[gi].cands);
 
     // ---- Phase 3: level 0. Build full-resolution linear memories only over the union
     // of the local search windows of the surviving candidates; fall back to the whole
