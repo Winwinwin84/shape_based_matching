@@ -44,6 +44,38 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
 5. **code2d real detector** — self-labeled 37 ECC-valid quads (`selflabel_real.py`),
    `detector_real.onnx` (17ab2dd0…): synth eval 152/152, 0 FP, no regression.
 
+## Detection verification (Line overlays) — new tool
+
+`ocr/tools/det_overlay.py` reproduces the exact detection stage of
+`ocr_read.cpp` (same model + manifest thresholds) and writes
+`<product>/Line/<name>.png` for all 33 real OCR images: the detected text
+quads drawn on the **downscaled (320 px) det-input image**, each labelled
+`<index>:<mean-prob>`. Use it to verify detection independently of recognition.
+Run: `python ocr/tools/det_overlay.py` (defaults to the customer OCR folder +
+`textdet_ft.onnx` + `pkg_mix` manifest). Output lives in the customer image
+folders under each product's `Line\` subfolder.
+
+Findings (spot-checked):
+- **AZI149150/021823.60** → 3 lines detected correctly (`AZI`,`149`,`229`,
+  all prob 0.99); the `°` logo and the DataMatrix code are correctly ignored.
+- **AHOK/052733.17** → the two lines `AH` + `OK` are merged into ONE box
+  (prob 0.99). Detection granularity issue: the recognizer then sees two
+  lines in a single crop → misread. This is a det/rec crop problem to address
+  in WS-B (line-split / unclip tuning), not a recognition failure.
+- Net: detection is largely correct on real images; the OCR misses are a mix of
+  (a) line-merge in det and (b) recognizer dot-matrix misreads.
+
+## PAUSED 2026-12-17 ~19:45 — resume here
+
+- All work committed on `feature/ocr-ocv` (this worktree) and
+  `feature/dm-real-robustness` (release_r1 worktree). Nothing pushed.
+- Forward plan is in `ocr/FORWARD_STRATEGY.md`. Next action = **P1** (CPU
+  latency trims: ORT opts/threads, det input size, rec batching) and the
+  **WS-C step-0 probe** (is zxing failing at DM corner geometry or per-module
+  sampling?).
+- Open detection lead from the Line overlays: AHOK line-merge → try line-split /
+  unclip in det (WS-B).
+
 ## Honest limitations (do not present numbers without these)
 
 1. **OCR real accuracy still low** (2/33 exact). Detector localizes real text
