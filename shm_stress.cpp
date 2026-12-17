@@ -1309,6 +1309,89 @@ static void test_verify_ncc(const cv::Mat &scene, const cv::Mat &templ)
     shm_destroy(h2);
 }
 
+// ---------------------------------------------------------------------------
+// Interior-structure verification (shm_set_verify_shape)
+// ---------------------------------------------------------------------------
+static void test_verify_shape()
+{
+    printf("\n[verify] shm_set_verify_shape ring-vs-blob\n");
+    CHECK(shm_set_verify_shape(nullptr, 1, 4.f, 0.3f, 8.f, 12.f, 20.f) == SHM_ERR_INVALID_HANDLE,
+          "shape: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_verify_shape(h, 2, 4.f, 0.3f, 8.f, 12.f, 20.f) == SHM_ERR_INVALID_ARG,
+          "shape: enable=2 -> INVALID_ARG");
+    CHECK(shm_set_verify_shape(h, 1, 4.f, 2.f, 8.f, 12.f, 20.f) == SHM_ERR_INVALID_ARG,
+          "shape: dark_margin=2 -> INVALID_ARG");
+    CHECK(shm_set_verify_shape(h, 1, 4.f, 0.3f, 15.f, 12.f, 20.f) == SHM_ERR_INVALID_ARG,
+          "shape: hole_r>=ann_r0 -> INVALID_ARG");
+
+    // Synthetic scene: a ring (dark annulus 12..20 with bright hole r<8) and a
+    // confuser blob (same dark disk with a small bright speck: same edge
+    // silhouette, wrong interior). Template = exact crop of the ring.
+    cv::Mat sc(400, 400, CV_8U, cv::Scalar(180));
+    for (int y = 0; y < 400; ++y)
+        for (int x = 0; x < 400; ++x)
+        {
+            double dr = std::hypot(x - 100.0, y - 100.0);
+            if (dr <= 20.0)
+                sc.at<uchar>(y, x) = dr < 8.0 ? 220 : 40;
+            double db = std::hypot(x - 300.0, y - 300.0);
+            if (db <= 20.0)
+                sc.at<uchar>(y, x) = db < 5.0 ? 200 : 40;
+        }
+    cv::Mat templ = sc(cv::Rect(100 - 28, 100 - 28, 56, 56)).clone();
+    shm_set_config(h, 2);
+    shm_set_refine(h, 2);
+    shm_set_feature_sensitivity(h, 25.f, 3); // small part: default sensitivity is too coarse
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 0, 1, 0, 0, 0, 128, "r");
+    FindResult base = do_find(h, sc, "r", 40.f, 16, 0.5f);
+    CHECK(base.count >= 1, "shape: baseline finds the ring");
+    bool ring0 = std::hypot(base.x[0] - 100.0, base.y[0] - 100.0) <= 3.0;
+    CHECK(ring0, "shape: baseline finds the ring first");
+    bool blob0 = false;
+    for (int i = 0; i < base.count; ++i)
+        if (std::hypot(base.x[i] - 300.0, base.y[i] - 300.0) <= 10.0)
+            blob0 = true;
+
+    // Off (default) and huge margins must both be bit-identical to baseline.
+    shm_set_verify_shape(h, 1, 1000.f, 1.f, 8.f, 12.f, 20.f);
+    FindResult loose = do_find(h, sc, "r", 40.f, 16, 0.5f);
+    CHECK(same_result(base, loose), "shape: loose margins bit-identical to baseline");
+
+    // Tight margins: ring survives (it IS the template), blob must not. The
+    // margin must exceed the bilinear-warp edge smoothing on these razor-sharp
+    // synthetic edges (~10 gray levels) while staying far below the blob's
+    // contrast deficit (template 180 vs blob ~62).
+    shm_set_verify_shape(h, 1, 30.f, 0.3f, 8.f, 12.f, 20.f);
+    FindResult strict = do_find(h, sc, "r", 40.f, 16, 0.5f);
+    bool ring_kept = false, blob_kept = false;
+    for (int i = 0; i < strict.count; ++i)
+    {
+        if (std::hypot(strict.x[i] - 100.0, strict.y[i] - 100.0) <= 3.0)
+            ring_kept = true;
+        if (std::hypot(strict.x[i] - 300.0, strict.y[i] - 300.0) <= 10.0)
+            blob_kept = true;
+    }
+    CHECK(ring_kept, "shape: true ring kept by tight margins");
+    if (blob0)
+        CHECK(!blob_kept, "shape: blob confuser rejected");
+    else
+        printf("    (blob not matched at baseline; rejection check skipped)\n");
+
+    // Save/load persists the shape config (refine/feat-sensitivity are runtime
+    // settings, not model state, so they must be re-applied on the new handle).
+    shm_save(h, "shm_stress_shape.yml");
+    shm_destroy(h);
+    ShmHandle h2 = shm_create();
+    shm_set_refine(h2, 2);
+    shm_set_feature_sensitivity(h2, 25.f, 3);
+    CHECK(shm_load(h2, "shm_stress_shape.yml") == SHM_OK, "shape: save/load succeeds");
+    FindResult lb = do_find(h2, sc, "r", 40.f, 16, 0.5f);
+    CHECK(same_result(strict, lb), "shape: loaded model reproduces verified results");
+    shm_destroy(h2);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1349,6 +1432,7 @@ int main(int argc, char **argv)
     test_score_visualization(scene, templ);
     test_auto_contrast(scene, templ);
     test_verify_ncc(scene, templ);
+    test_verify_shape();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

@@ -54,6 +54,12 @@ struct Instance
     int verify_ncc = 0;           // NCC pose verification: 0 off (see shm_set_verify_ncc)
     float verify_min = 0.f;       // NCC gate in [-1,1]
     int verify_rescore = 0;       // non-zero: report ncc*100 as the score
+    int verify_shape = 0;         // interior-structure verification: 0 off (see shm_set_verify_shape)
+    float shape_hole_margin = 4.f;  // gray-level tolerance on hole-vs-annulus contrast deficit
+    float shape_dark_margin = 0.3f; // fraction tolerance on annulus dark-fraction deficit
+    float shape_hole_r = 0.f;     // region radii, template px (0 = unset; required when enabling)
+    float shape_ann_r0 = 0.f;
+    float shape_ann_r1 = 0.f;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -171,13 +177,12 @@ bool estimateThresholds(line2Dup::Detector &det, const cv::Mat &base, const cv::
     return true;
 }
 
-/* Sample the scene onto the template ROI grid at the given pose and compute the
- * masked normalized cross-correlation against the stored training image.
- * Deterministic (bilinear inverse mapping); read-only on all shared state.
+/* Sample the scene onto the template ROI grid at the given pose. Deterministic
+ * (bilinear inverse mapping); read-only on all shared state.
  * Returns false when the class has no stored image. */
-bool nccAtPose(const cv::Mat &scene, const ClassData &cd, double x, double y,
-               double angle, double scale, double anchor_x, double anchor_y,
-               double &ncc_out)
+bool warpAtPose(const cv::Mat &scene, const ClassData &cd, double x, double y,
+                double angle, double scale, double anchor_x, double anchor_y,
+                cv::Mat &E)
 {
     if (cd.tpl_img.empty())
         return false;
@@ -192,20 +197,23 @@ bool nccAtPose(const cv::Mat &scene, const ClassData &cd, double x, double y,
     cv::Mat M(2, 3, CV_64F);
     M.at<double>(0, 0) = al; M.at<double>(0, 1) = be;  M.at<double>(0, 2) = x - (al * acx + be * acy);
     M.at<double>(1, 0) = -be; M.at<double>(1, 1) = al; M.at<double>(1, 2) = y - (-be * acx + al * acy);
-    cv::Mat E;
     cv::warpAffine(scene, E, M, roi.size(), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
                    cv::BORDER_REPLICATE);
-    const cv::Mat T = cd.tpl_img(roi);
-    const cv::Mat V = cd.tpl_valid(roi);
-    // Fused integer accumulation over the valid pixels: exact NCC, one pass,
-    // no temporaries (this runs per candidate inside shm_find's hot path).
+    return true;
+}
+
+/* Masked NCC between a warped scene patch E and the training image T (V = valid
+ * mask). Fused integer accumulation: exact NCC, one pass, no temporaries (this
+ * runs per candidate inside shm_find's hot path). */
+void nccFromPatch(const cv::Mat &E, const cv::Mat &T, const cv::Mat &V, double &ncc_out)
+{
     int64 cnt = 0, st = 0, se = 0, stt = 0, see = 0, ste = 0;
-    for (int r = 0; r < roi.height; ++r)
+    for (int r = 0; r < T.rows; ++r)
     {
         const uchar *tr = T.ptr<uchar>(r);
         const uchar *er = E.ptr<uchar>(r);
         const uchar *vr = V.ptr<uchar>(r);
-        for (int c = 0; c < roi.width; ++c)
+        for (int c = 0; c < T.cols; ++c)
         {
             if (!vr[c])
                 continue;
@@ -216,12 +224,112 @@ bool nccAtPose(const cv::Mat &scene, const ClassData &cd, double x, double y,
     if (cnt < 16)
     {
         ncc_out = 0.0; // too little valid overlap to verify
-        return true;
+        return;
     }
     const double num = double(cnt * ste - st * se);
     const double den = std::sqrt(double(cnt * stt - st * st) * double(cnt * see - se * se));
     ncc_out = den > 0.0 ? num / den : 0.0;
-    return true;
+}
+
+/* Template-relative interior-structure reference (see shm_set_verify_shape):
+ * hole-vs-annulus contrast and annulus dark fraction measured on the template
+ * itself, so the check adapts to any part with a distinct interior. */
+struct ShapeRef
+{
+    double contrast_t;  // mean(hole) - mean(annulus) on the template
+    double ann_thr_t;   // annulus mean + 40 gray levels: "dark" cutoff
+    double dark_t;      // fraction of template annulus below ann_thr_t
+    bool   ok;          // false when the annulus region has too few valid pixels
+};
+
+void shapeRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
+                double hr, double ar0, double ar1, ShapeRef &ref)
+{
+    const double hr2 = hr * hr, ar02 = ar0 * ar0, ar12 = ar1 * ar1;
+    int64 nh = 0, na = 0; double sh = 0.0, sa = 0.0;
+    for (int r = 0; r < T.rows; ++r)
+    {
+        const uchar *tr = T.ptr<uchar>(r);
+        const uchar *vr = V.ptr<uchar>(r);
+        const double dy = r - acy;
+        for (int c = 0; c < T.cols; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const double dx = c - acx, d2 = dx * dx + dy * dy;
+            if (d2 <= hr2)
+                { ++nh; sh += tr[c]; }
+            else if (d2 >= ar02 && d2 <= ar12)
+                { ++na; sa += tr[c]; }
+        }
+    }
+    ref.ok = nh >= 16 && na >= 16;
+    if (!ref.ok)
+        return;
+    const double hm = sh / double(nh), am = sa / double(na);
+    ref.contrast_t = hm - am;
+    ref.ann_thr_t = am + 40.0;
+    int64 dark = 0;
+    for (int r = 0; r < T.rows; ++r)
+    {
+        const uchar *tr = T.ptr<uchar>(r);
+        const uchar *vr = V.ptr<uchar>(r);
+        const double dy = r - acy;
+        for (int c = 0; c < T.cols; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const double dx = c - acx, d2 = dx * dx + dy * dy;
+            if (d2 >= ar02 && d2 <= ar12 && tr[c] < ref.ann_thr_t)
+                ++dark;
+        }
+    }
+    ref.dark_t = double(dark) / double(na);
+}
+
+/* Apply the two shape checks to a warped candidate patch. pass=false when the
+ * candidate's interior structure deviates from the template's beyond margins.
+ * Patches with too little valid annulus pass (cannot verify). */
+void shapeCheck(const cv::Mat &E, const cv::Mat &V, double acx, double acy,
+                double hr, double ar0, double ar1, const ShapeRef &ref,
+                double hole_margin, double dark_margin, bool &pass)
+{
+    if (!ref.ok)
+    {
+        pass = true;
+        return;
+    }
+    const double hr2 = hr * hr, ar02 = ar0 * ar0, ar12 = ar1 * ar1;
+    int64 nh = 0, na = 0, dark = 0; double sh = 0.0, sa = 0.0;
+    for (int r = 0; r < E.rows; ++r)
+    {
+        const uchar *er = E.ptr<uchar>(r);
+        const uchar *vr = V.ptr<uchar>(r);
+        const double dy = r - acy;
+        for (int c = 0; c < E.cols; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const double dx = c - acx, d2 = dx * dx + dy * dy;
+            if (d2 <= hr2)
+                { ++nh; sh += er[c]; }
+            else if (d2 >= ar02 && d2 <= ar12)
+            {
+                ++na; sa += er[c];
+                if (er[c] < ref.ann_thr_t)
+                    ++dark;
+            }
+        }
+    }
+    if (nh < 16 || na < 16)
+    {
+        pass = true;
+        return;
+    }
+    const double contrast_c = sh / double(nh) - sa / double(na);
+    const double dark_c = double(dark) / double(na);
+    pass = contrast_c >= ref.contrast_t - hole_margin &&
+           dark_c >= ref.dark_t - dark_margin;
 }
 } // namespace
 
@@ -511,6 +619,55 @@ SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
     catch (...)
     {
         set_error("shm_set_verify_ncc: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_verify_shape(ShmHandle handle, int32_t enable,
+                                             float hole_margin, float dark_margin,
+                                             float hole_r, float ann_r0, float ann_r1)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_verify_shape: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (enable != 0 && enable != 1)
+        {
+            set_error("shm_set_verify_shape: enable must be 0 or 1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(hole_margin >= 0.f))
+        {
+            set_error("shm_set_verify_shape: hole_margin must be >= 0");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(dark_margin >= 0.f && dark_margin <= 1.f))
+        {
+            set_error("shm_set_verify_shape: dark_margin must be in [0,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (enable && !(hole_r > 0.f && hole_r < ann_r0 && ann_r0 < ann_r1))
+        {
+            set_error("shm_set_verify_shape: require 0 < hole_r < ann_r0 < ann_r1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->verify_shape = enable;
+        inst->shape_hole_margin = hole_margin;
+        inst->shape_dark_margin = dark_margin;
+        inst->shape_hole_r = hole_r;
+        inst->shape_ann_r0 = ann_r0;
+        inst->shape_ann_r1 = ann_r1;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_verify_shape: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -899,6 +1056,12 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
            << "verify_ncc" << inst->verify_ncc
            << "verify_min" << inst->verify_min
            << "verify_rescore" << inst->verify_rescore
+           << "verify_shape" << inst->verify_shape
+           << "shape_hole_margin" << inst->shape_hole_margin
+           << "shape_dark_margin" << inst->shape_dark_margin
+           << "shape_hole_r" << inst->shape_hole_r
+           << "shape_ann_r0" << inst->shape_ann_r0
+           << "shape_ann_r1" << inst->shape_ann_r1
            << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
@@ -971,6 +1134,25 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->verify_min = vm.empty() ? 0.f : static_cast<float>(vm);
         cv::FileNode vr = fs["verify_rescore"];
         inst->verify_rescore = vr.empty() ? 0 : static_cast<int>(vr);
+        // Shape verification configuration (older files lack these fields)
+        cv::FileNode vs = fs["verify_shape"];
+        inst->verify_shape = vs.empty() ? 0 : static_cast<int>(vs);
+        cv::FileNode shm_ = fs["shape_hole_margin"];
+        inst->shape_hole_margin = shm_.empty() ? 4.f : static_cast<float>(shm_);
+        cv::FileNode sdm = fs["shape_dark_margin"];
+        inst->shape_dark_margin = sdm.empty() ? 0.3f : static_cast<float>(sdm);
+        cv::FileNode shr = fs["shape_hole_r"];
+        inst->shape_hole_r = shr.empty() ? 0.f : static_cast<float>(shr);
+        cv::FileNode sa0 = fs["shape_ann_r0"];
+        inst->shape_ann_r0 = sa0.empty() ? 0.f : static_cast<float>(sa0);
+        cv::FileNode sa1 = fs["shape_ann_r1"];
+        inst->shape_ann_r1 = sa1.empty() ? 0.f : static_cast<float>(sa1);
+        // A shape config that cannot be applied (older/partial file) must never
+        // silently gate: disable rather than run with inconsistent radii.
+        if (inst->verify_shape &&
+            !(inst->shape_hole_r > 0.f && inst->shape_hole_r < inst->shape_ann_r0 &&
+              inst->shape_ann_r0 < inst->shape_ann_r1))
+            inst->verify_shape = 0;
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -1224,32 +1406,64 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             }
         }
 
-        // Opt-in NCC pose verification (shm_set_verify_ncc): re-check each
-        // returned candidate's gray appearance at its final pose and drop the
-        // ones that do not correlate. Runs after ICP so the poses are final;
-        // with rescore the reported score becomes the NCC and the kept list is
-        // re-sorted accordingly.
+        // Opt-in pose verification. shm_set_verify_ncc: masked NCC re-check of
+        // each returned candidate at its final pose (after ICP); drop below
+        // gate, optionally rescore to ncc*100 and re-sort. shm_set_verify_shape:
+        // template-relative interior-structure check (hole/annulus contrast and
+        // annulus dark fraction) that rejects ring-vs-blob style confusers.
+        // Both share one scene->template warp per candidate.
         int32_t n_out = n;
-        if (inst->verify_ncc)
+        if (inst->verify_ncc || inst->verify_shape)
         {
+            std::map<std::pair<const ClassData *, std::pair<int, int>>, ShapeRef> refs;
             std::vector<int> passed;
             passed.reserve(size_t(n));
             for (int32_t i = 0; i < n; ++i)
             {
                 Result &r = results[size_t(keep[size_t(i)])];
-                double ncc = 0.0;
+                cv::Mat E;
                 if (!r.cd || !r.ti ||
-                    !nccAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
-                               r.ti->anchor_x, r.ti->anchor_y, ncc))
+                    !warpAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
+                                r.ti->anchor_x, r.ti->anchor_y, E))
                 {
-                    set_error("shm_find: NCC verification unavailable: the model was loaded from a file "
+                    set_error("shm_find: pose verification unavailable: the model was loaded from a file "
                               "without template images; retrain and save with the current library");
                     return SHM_ERR_NOT_TRAINED;
                 }
-                if (ncc < double(inst->verify_min))
-                    continue;
-                if (inst->verify_rescore)
-                    r.score = std::max(0.0, std::min(100.0, ncc * 100.0));
+                if (inst->verify_ncc)
+                {
+                    const cv::Mat T = r.cd->tpl_img(r.cd->tpl_roi);
+                    const cv::Mat V = r.cd->tpl_valid(r.cd->tpl_roi);
+                    double ncc = 0.0;
+                    nccFromPatch(E, T, V, ncc);
+                    if (ncc < double(inst->verify_min))
+                        continue;
+                    if (inst->verify_rescore)
+                        r.score = std::max(0.0, std::min(100.0, ncc * 100.0));
+                }
+                if (inst->verify_shape)
+                {
+                    const cv::Mat V = r.cd->tpl_valid(r.cd->tpl_roi);
+                    const double acx = r.ti->anchor_x - r.cd->tpl_roi.x;
+                    const double acy = r.ti->anchor_y - r.cd->tpl_roi.y;
+                    auto key = std::make_pair(
+                        static_cast<const ClassData *>(r.cd),
+                        std::make_pair(int(std::lround(acx * 16)), int(std::lround(acy * 16))));
+                    auto it = refs.find(key);
+                    if (it == refs.end())
+                    {
+                        ShapeRef ref;
+                        shapeRefOf(r.cd->tpl_img(r.cd->tpl_roi), V, acx, acy,
+                                   inst->shape_hole_r, inst->shape_ann_r0, inst->shape_ann_r1, ref);
+                        it = refs.emplace(key, ref).first;
+                    }
+                    bool pass = true;
+                    shapeCheck(E, V, acx, acy, inst->shape_hole_r, inst->shape_ann_r0,
+                               inst->shape_ann_r1, it->second, inst->shape_hole_margin,
+                               inst->shape_dark_margin, pass);
+                    if (!pass)
+                        continue;
+                }
                 passed.push_back(keep[size_t(i)]);
             }
             if (inst->verify_rescore)

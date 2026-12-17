@@ -382,6 +382,39 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_tem
 SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
                                            float min_ncc, int32_t rescore);
 
+/*
+ * Opt-in interior-structure verification of the returned poses (opt-in;
+ * default off = bit-identical behaviour). Rejects candidates that match the
+ * template's edge silhouette but not its interior structure: the classic
+ * ring-vs-blob confusion (a filled dark blob matches a ring's outer edge but
+ * has no bright center hole; a rounded rectangle matches the center but not
+ * the closed dark annulus). Two template-relative checks run on the scene
+ * patch sampled onto the template grid at the final pose (same warp as
+ * shm_set_verify_ncc, so combining them costs little):
+ *   contrast: mean(hole disk) - mean(annulus band). A candidate must show the
+ *             template's own hole-vs-annulus contrast within hole_margin
+ *             gray levels.
+ *   darkfrac: fraction of the annulus band darker than (template annulus
+ *             mean + 40). A candidate must reach the template's own fraction
+ *             within dark_margin.
+ *   enable      0 = off (default). 1 = on: failing candidates are dropped.
+ *   hole_margin gray-level tolerance, >= 0; typical 3..6.
+ *   dark_margin fraction tolerance in [0,1]; typical 0.2..0.3.
+ *   hole_r, ann_r0, ann_r1
+ *               region radii in TEMPLATE pixels, centered on the template
+ *               anchor: hole = disk r <= hole_r, annulus = band
+ *               ann_r0 <= r <= ann_r1. Require 0 < hole_r < ann_r0 < ann_r1.
+ *               For a ring part trained from a crop of width W: hole_r is the
+ *               hole radius, ann_r0/ann_r1 bound the dark ring itself.
+ * Needs the training image like shm_set_verify_ncc (same failure mode for
+ * model files without it). Last call wins; per-instance; values ARE stored
+ * in the model file and restored by shm_load(). Cost: one extra pass over the
+ * template ROI per candidate (~10 us).
+ */
+SHM_EXPORT int SHM_CALL shm_set_verify_shape(ShmHandle handle, int32_t enable,
+                                             float hole_margin, float dark_margin,
+                                             float hole_r, float ann_r0, float ann_r1);
+
 #ifdef __cplusplus
 }
 #endif
