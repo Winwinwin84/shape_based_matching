@@ -1828,26 +1828,35 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // deterministic. 0 (default) leaves every candidate in place.
     // Sort light-weight indices with the same comparator instead of moving
     // Match objects (which carry a std::string and 60+ bytes each), and run the
-    // independent per-group caps through the parallel pool. The index sort
-    // yields the same permutation of comparator keys as sorting cands directly.
+    // independent per-group caps through the parallel pool. All candidates in a
+    // group share one template_id, so the tie-break never fires and the sort
+    // keys reduce to the similarity floats; sorting the same initial index
+    // sequence with the same comparator outcomes yields the same permutation as
+    // sorting cands directly. The scratch buffers are thread_local and reused
+    // across groups (and finds), so a capped find does no per-group allocation.
     const int cap = max_cands_per_template_;
     auto cap_group = [cap](std::vector<Match> &cands)
     {
         if (cap > 0 && static_cast<int>(cands.size()) > cap)
         {
+            thread_local std::vector<unsigned int> idx;
+            thread_local std::vector<float> keys;
+            thread_local std::vector<Match> kept;
             const size_t n = cands.size();
-            std::vector<unsigned int> idx(n);
+            idx.resize(n);
+            keys.resize(n);
             for (size_t i = 0; i < n; ++i)
-                idx[i] = static_cast<unsigned int>(i);
-            std::sort(idx.begin(), idx.end(), [&cands](unsigned int a, unsigned int b)
             {
-                const Match &A = cands[a], &B = cands[b];
-                if (A.similarity != B.similarity)
-                    return A.similarity > B.similarity;
-                return A.template_id < B.template_id;
-            });
-            std::vector<Match> kept;
-            kept.reserve(static_cast<size_t>(cap));
+                idx[i] = static_cast<unsigned int>(i);
+                keys[i] = cands[i].similarity;
+            }
+            float *const kp = keys.data();
+            std::sort(idx.begin(), idx.end(),
+                      [kp](unsigned int a, unsigned int b)
+                      { return kp[a] > kp[b]; });
+            kept.clear();
+            if (kept.capacity() < static_cast<size_t>(cap))
+                kept.reserve(static_cast<size_t>(cap));
             for (int k = 0; k < cap; ++k)
                 kept.push_back(std::move(cands[idx[k]]));
             cands.swap(kept);
@@ -1863,6 +1872,8 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     }
 
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
+    // (refineIntermediate only updates and filters candidates, so a group that
+    // was capped above can never exceed the cap again - no second cap needed.)
     if (pyramid_levels > 2)
     {
         parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
@@ -1870,14 +1881,6 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             for (int gi = a; gi < b; ++gi)
                 refineIntermediate(lm_pyramid, sizes, threshold,
                                    (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
-        });
-    }
-    if (cap > 0 && pyramid_levels > 2)
-    {
-        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
-        {
-            for (int gi = a; gi < b; ++gi)
-                cap_group(groups[gi].cands);
         });
     }
 
@@ -2181,7 +2184,21 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
         }
     }
 
-    // Find initial matches
+    // Find initial matches. Count first and reserve exactly: the coarse map is
+    // tiny compared to the number of hits it can produce, and growing the
+    // candidate vector geometrically would move (string-carrying) Match objects
+    // repeatedly for every template.
+    int n_hits = 0;
+    for (int r = 0; r < similarities.rows; ++r)
+    {
+        const ushort *row = similarities.ptr<ushort>(r);
+        for (int c = 0; c < similarities.cols; ++c)
+            if ((row[c] * 100.f) / (4 * num_features) > threshold)
+                ++n_hits;
+    }
+    if (n_hits > 0)
+        candidates.reserve(candidates.size() + static_cast<size_t>(n_hits));
+
     for (int r = 0; r < similarities.rows; ++r)
     {
         ushort *row = similarities.ptr<ushort>(r);
