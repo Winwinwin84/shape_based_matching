@@ -42,16 +42,20 @@ Full domain shift confirmed: engine hallucinates synthetic-charset text
 | default | try-harder+rotate+invert+downscale | 29/54 | 6 | 3.3 ms | 6.6 ms |
 | fast | FAST + DM-only | 27/54 | 6 | 2.7 ms | 5.9 ms |
 | AI (code2d synth-trained) | FLAG_AI | 29/54 | 6 | 3.7 ms | 26.1 ms |
-| rescue v1 | + 2x upscale → CLAHE+2x on miss | 34/54 | 6 | 4.6 ms* | 65.9 ms* |
-| **rescue v2** | + close9/close5 @1x, close3+up2, close9+CLAHE+up2 | **37/54** | 8 | 4.3 ms* | 128.0 ms* |
-| fast (with v2 built) | FAST + DM-only | 27/54 | 6 | 3.1 ms | 6.0 ms |
+| rescue v1 | + 2x upscale → CLAHE+2x on miss | 34/54 | 6 | 4.6 ms | 65.9 ms |
+| rescue v2 | + close9/close5 @1x, close3+up2, close9+CLAHE+up2 | 37/54 | 8 | 4.3 ms | 128.0 ms |
+| **rescue v2 (idle CPU)** | default flags, real-mix detector pkg | **37/54** | 8 | **4.4 ms** | 135.6 ms |
+| **fast (idle CPU)** | FAST + DM-only | **27/54** | 6 | **2.8 ms** | 5.7 ms |
+| AI (idle CPU) | FLAG_AI + real-mix detector | 37/54 | 8 | 5.3 ms | 171.1 ms |
 
-\* measured while the GPU training job was running (CPU not idle) — success-case
-latency is structurally unchanged (rescue only runs on a first-pass miss);
-re-measure on idle CPU. Payload disagreements default-vs-fast: 0 in every run.
-The AI stage rescued 0 misses (also synthetic-trained). Of the 17 remaining
-misses, 16 are codes phone readers decode (see §0) — they need localisation +
-rectification (real-domain code2d detector), not global preprocessing; only
+Idle-CPU re-measurement (no training running) confirms the earlier numbers.
+The FAST path is the VDM-parity-relevant figure: **2.8 ms median** vs VDM ~2 ms.
+Default/rescue median is small (4.4 ms) because most images decode on the first
+pass; the p95 (135 ms) is dominated by the ~17 miss images that run the full
+rescue chain (miss-only path, bounded to ≤2 MP ROIs). Payload disagreements
+default-vs-fast: 0 in every run. The AI stage rescued 0 extra misses (see §6b:
+zxing cannot decode the sparse dot-matrix crops even when localized). Of the 17
+remaining misses, 16 are codes phone readers decode (see §0); only
 `113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails too).
 Rescue passes implemented in `code2d/code_decode.cpp` on branch
 `feature/dm-real-robustness` (commits 22d83fe, feb643c).
@@ -96,29 +100,41 @@ Round 1: warm start from `chiprec.onnx` ckpt, 8 epochs @ lr 2e-4 batch 128 (GPU)
 mix = 25456 synth + 83 real strips ×60. Export via `--resume` after the
 dynamo-exporter LSTM bug was fixed (`dynamo=False`).
 
-Synthetic val/hold (regression check) — no regression, slight gain:
+Synthetic val/hold (regression check):
 
 | Model | val CER | val exact | hold CER | hold exact |
 |---|---:|---:|---:|---:|
 | chiprec.onnx (baseline) | 0.0607 | 0.761 | 0.0559 | 0.776 |
-| chiprec_ft.onnx | 0.0590 | 0.764 | 0.0532 | 0.781 |
+| chiprec_ft.onnx (round 1) | 0.0590 | 0.764 | 0.0532 | 0.781 |
+| chiprec_ft2.onnx (round 2) | 0.0549 | 0.783 | 0.0510 | 0.793 |
 
 Real-domain effect — recognizer alone on the 83 labeled real strips (ORT greedy):
 
 | Model | real-strip CER | exact |
 |---|---:|---:|
 | chiprec.onnx (baseline) | 0.7453 | 1/83 |
-| chiprec_ft.onnx | 0.2882 | 29/83 |
+| **chiprec_ft.onnx (round 1)** | **0.2882** | **29/83** |
+| chiprec_ft2.onnx (round 2) | 0.4823 | 13/83 |
+
+Round 2: warm from chiprec_ft ckpt, 20 epochs @ lr 3e-4, real oversample ×150
+(rec_mix2 = 25456 synth + 83 real ×150). **Round 2 improved synthetic but
+REGRESSED the real domain** (real-strip CER 0.288→0.482, exact 29→13/83; full
+pipeline exact 2→0/33). The higher lr + longer cosine schedule pulled the LSTM
+back toward synthetic glyph statistics. **Decision: keep round 1 (`chiprec_ft`)
+as the real-domain recognizer; round 2 is a documented dead-end.**
 
 Full OCR pipeline (`real_eval.py ocr`, `pkg_mix` = textdet_ft + chiprec_ft +
-embed_ft) on the 33 real images: exact=2, concat=2, contains=5 (baseline was
-0/33). The `V` folder (single-char) reads; multi-line dot-matrix still fails.
+embed_ft) on the 33 real images, idle CPU: **exact=2, concat=2, contains=5**
+(baseline was 0/33), latency median 13.3 ms / p95 18.0 ms. The `V` folder
+(single-char) reads; multi-line dot-matrix still fails.
 
 Diagnosis: the detector now localizes real text blocks well (visual check:
 tight boxes on AHOK/AZI lines), but the recognizer still misreads dot-matrix
 glyphs ("AZI149"→"A7Z79", conf 0.84 — confidently wrong, so a conf gate won't
-help). 8 epochs ×60 oversample is too little. Round 2 running: warm from
-chiprec_ft ckpt, 20 epochs @ lr 3e-4, real oversample ×150 (rec_mix2).
+help). 83 real strips is a small domain sample; more oversampling/epochs made it
+worse, not better (round 2). Closing the multi-line dot-matrix gap needs more
+real labeled strips (not just more epochs on the same 83), and/or dot-matrix
+synthetic augmentation matched to the customer laser style.
 
 ## 6b. code2d real-domain detector (self-labeled)
 

@@ -1,8 +1,8 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-17 ~19:05 — Track B + RELEASE done on synthetic data
-(tag `ocr-v1.0.0-synth`); now validating against real customer samples and
-fine-tuning. Nothing pushed (local commits + tag only).
+Last updated: 2026-12-17 ~19:25 — Track B + RELEASE done on synthetic data
+(tag `ocr-v1.0.0-synth`); real-sample validation done (OCR + DM), fine-tunes
+evaluated. Nothing pushed (local commits + tag only).
 
 ## Current state
 
@@ -20,9 +20,10 @@ fine-tuning. Nothing pushed (local commits + tag only).
 
 | Leg | Baseline (synth-trained) | After real fine-tune |
 |---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 (rec ft1; ft2 running) |
+| OCR exact (33 imgs) | 0/33 | 2/33 (rec ft1; ft2 regressed to 0) |
 | DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) |
-| DM FAST path | 27/54 @ 2.7 ms | 27/54 @ 3.1 ms (unchanged) |
+| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ **2.8 ms** (unchanged) |
+| OCR latency (idle CPU) | — | 13.3 ms med / 18.0 ms p95 |
 
 Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
 
@@ -34,7 +35,9 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
 2. **Det fine-tune** — `textdet_ft.onnx` (f11e459e…): synth val recall 0.8147 vs
    0.8114 baseline (no regression); localizes real text blocks tightly.
 3. **Rec fine-tune** — `chiprec_ft.onnx` (c6c20675…): real-strip CER 0.745→0.288,
-   exact 1→29/83; synth no regression. Round-2 (real ×150, 20 ep) running.
+   exact 1→29/83; synth no regression. Round-2 (real ×150, 20 ep, lr 3e-4)
+   improved synthetic (hold CER 0.051) but REGRESSED real (strip CER 0.482,
+   pipeline exact 0/33) → **kept round 1**; round 2 is a dead-end.
 4. **DM rescue chain** (`code2d/code_decode.cpp`, branch `feature/dm-real-robustness`)
    — on first-pass miss (not FAST): 2x upscale → CLAHE+2x → pitch-matched closings.
    Real DM 29→37/54, payload disagreements 0, FAST unchanged.
@@ -53,9 +56,10 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
    0/3 — these sparse dot-matrix DataMatrix codes are beyond zxing-cpp's grid
    sampler. Recovery needs a learned dot-matrix DM decoder (future work).
    Only `113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails).
-3. **Latency not yet at VDM parity.** Synthetic engine bench 20.4 ms med vs 2.5 ms
-   target; needs smaller det input / ROI / ORT opts. All latency must be
-   re-measured on idle CPU (recent runs overlapped GPU training).
+3. **Latency not yet at VDM parity.** DM FAST path is close (2.8 ms med vs 2 ms
+   target). OCR engine is 13.3 ms med vs 2.5 ms target — needs smaller det input
+   / ROI / ORT graph opts. DM default p95 (135 ms) is the miss-only rescue chain.
+   All latency re-measured on idle CPU.
 4. **Filename `Fail_<reason>`** = rejected by OTHER inspection tests
    (contamination/edge chip/mold void), NOT unreadable markings — every miss is
    an engine failure, not a bad sample (see `real_results.md` §0).
@@ -63,9 +67,11 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
 
 ## Remaining follow-ups
 
-- Finish rec round-2 → rebuild `pkg_mix` → re-run real OCR eval + idle-CPU latency.
-- Re-measure DM latency on idle CPU; update `real_results.md`.
-- Latency work toward VDM parity (det input size / ROI / ORT graph opts).
+- OCR real accuracy: collect MORE real labeled strips (round-2 showed more epochs
+  on the same 83 hurts); add dot-matrix synthetic augmentation matched to the
+  customer laser style.
+- OCR latency toward VDM parity (det input size / ROI / ORT graph opts) — currently
+  13.3 ms vs 2.5 ms target.
 - Decide merge of `feature/dm-real-robustness` into release branch; whether to push.
 - `feature/shm-dll-api` NOT fast-forwarded (main worktree dirty `line2Dup.cpp`).
 
