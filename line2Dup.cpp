@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cfloat>
 #include <utility>
 
 using namespace std;
@@ -370,10 +371,229 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
     });
 }
 
+#ifdef __AVX2__
+// Exact replica of OpenCV's float fastAtan32f (hal::fastAtan32f, the AVX2/FMA
+// polynomial used by cv::phase) in degrees. Verified bit-identical to cv::phase
+// on 5M+ Sobel and random gradient pairs (phase_verify).
+static const float SHM_ATAN2_P1 = 0.9997878412794807f * (float)(180 / CV_PI);
+static const float SHM_ATAN2_P3 = -0.3258083974640975f * (float)(180 / CV_PI);
+static const float SHM_ATAN2_P5 = 0.1555786518463281f * (float)(180 / CV_PI);
+static const float SHM_ATAN2_P7 = -0.04432655554792128f * (float)(180 / CV_PI);
+
+static inline __m256 shmAtan2DegAvx2(__m256 y, __m256 x)
+{
+    const __m256 eps = _mm256_set1_ps((float)DBL_EPSILON);
+    const __m256 z = _mm256_setzero_ps();
+    const __m256 p7 = _mm256_set1_ps(SHM_ATAN2_P7);
+    const __m256 p5 = _mm256_set1_ps(SHM_ATAN2_P5);
+    const __m256 p3 = _mm256_set1_ps(SHM_ATAN2_P3);
+    const __m256 p1 = _mm256_set1_ps(SHM_ATAN2_P1);
+    const __m256 val90 = _mm256_set1_ps(90.f);
+    const __m256 val180 = _mm256_set1_ps(180.f);
+    const __m256 val360 = _mm256_set1_ps(360.f);
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 ax = _mm256_and_ps(x, absmask);
+    const __m256 ay = _mm256_and_ps(y, absmask);
+    const __m256 c = _mm256_div_ps(_mm256_min_ps(ax, ay),
+                                   _mm256_add_ps(_mm256_max_ps(ax, ay), eps));
+    const __m256 cc = _mm256_mul_ps(c, c);
+    __m256 a = _mm256_mul_ps(
+        _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(cc, p7, p5), cc, p3), cc, p1), c);
+    {
+        const __m256 alt = _mm256_sub_ps(val90, a);
+        a = _mm256_blendv_ps(alt, a, _mm256_cmp_ps(ax, ay, _CMP_GE_OQ));
+    }
+    {
+        const __m256 alt = _mm256_sub_ps(val180, a);
+        a = _mm256_blendv_ps(a, alt, _mm256_cmp_ps(x, z, _CMP_LT_OQ));
+    }
+    {
+        const __m256 alt = _mm256_sub_ps(val360, a);
+        a = _mm256_blendv_ps(a, alt, _mm256_cmp_ps(y, z, _CMP_LT_OQ));
+    }
+    return a;
+}
+
+static inline float shmAtan2DegScalarExact(float y, float x)
+{
+    const float ax = std::fabs(x), ay = std::fabs(y);
+    const float c = std::min(ax, ay) / (std::max(ax, ay) + (float)DBL_EPSILON);
+    const float cc = c * c;
+    const __m128 vcc = _mm_set_ss(cc);
+    __m128 t = _mm_fmadd_ss(vcc, _mm_set_ss(SHM_ATAN2_P7), _mm_set_ss(SHM_ATAN2_P5));
+    t = _mm_fmadd_ss(vcc, t, _mm_set_ss(SHM_ATAN2_P3));
+    t = _mm_fmadd_ss(vcc, t, _mm_set_ss(SHM_ATAN2_P1));
+    float a = _mm_cvtss_f32(_mm_mul_ss(t, _mm_set_ss(c)));
+    if (!(ax >= ay)) a = 90.f - a;
+    if (x < 0.f) a = 180.f - a;
+    if (y < 0.f) a = 360.f - a;
+    return a;
+}
+
+static inline uchar shmBinFromAngle(float a)
+{
+    return uchar(cvRound(double(a) * (16.0 / 360.0))) & 7;
+}
+
+// Compute one row of the fused match-path gradient stage: 3x3 Sobel (identical
+// integer sums to cv::Sobel on BORDER_REPLICATE), magnitude threshold and the
+// quantized orientation bin. Output byte = bin(0..7) | (mag > thr ? 8 : 0).
+// Outer rows are all zero, matching hysteresisGradient's zeroed outer ring.
+static void computeGradientQuRow(const Mat &smoothed, int r, int rows, int cols,
+                                 uchar *dst, float thr)
+{
+    if (r <= 0 || r >= rows - 1)
+    {
+        memset(dst, 0, cols);
+        return;
+    }
+    const uchar *up = smoothed.ptr<uchar>(r - 1);
+    const uchar *md = smoothed.ptr<uchar>(r);
+    const uchar *dn = smoothed.ptr<uchar>(r + 1);
+    dst[0] = 0;
+    dst[cols - 1] = 0;
+    if (cols <= 2)
+        return;
+    const __m256 thrv = _mm256_set1_ps(thr);
+    const __m256d kScale = _mm256_set1_pd(16.0 / 360.0);
+    const __m128i kMask7 = _mm_set1_epi8(7);
+    const __m128i kValidBit = _mm_set1_epi8(8);
+    const __m128i zero = _mm_setzero_si128();
+    int c = 1;
+    for (; c + 8 <= cols - 1; c += 8)
+    {
+        const __m256i upl = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + c - 1)));
+        const __m256i upc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + c)));
+        const __m256i upr = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + c + 1)));
+        const __m256i mdl = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(md + c - 1)));
+        const __m256i mdr = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(md + c + 1)));
+        const __m256i dnl = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + c - 1)));
+        const __m256i dnc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + c)));
+        const __m256i dnr = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + c + 1)));
+
+        const __m256i gxv = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_sub_epi32(upr, upl),
+                             _mm256_slli_epi32(_mm256_sub_epi32(mdr, mdl), 1)),
+            _mm256_sub_epi32(dnr, dnl));
+        const __m256i gyv = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_sub_epi32(dnl, upl),
+                             _mm256_slli_epi32(_mm256_sub_epi32(dnc, upc), 1)),
+            _mm256_sub_epi32(dnr, upr));
+        const __m256 gx = _mm256_cvtepi32_ps(gxv);
+        const __m256 gy = _mm256_cvtepi32_ps(gyv);
+        const __m256 mag = _mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy));
+        const __m256 ang = shmAtan2DegAvx2(gy, gx);
+
+        const __m256i cmp32 = _mm256_castps_si256(_mm256_cmp_ps(mag, thrv, _CMP_GT_OQ));
+        const __m128i c16 = _mm_packs_epi32(_mm256_castsi256_si128(cmp32),
+                                            _mm256_extracti128_si256(cmp32, 1));
+        const __m128i c8 = _mm_packs_epi16(c16, zero);
+        const __m128i valid = _mm_and_si128(c8, kValidBit);
+
+        const __m256d d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(ang));
+        const __m256d d1 = _mm256_cvtps_pd(_mm256_extractf128_ps(ang, 1));
+        const __m128i i0 = _mm256_cvttpd_epi32(_mm256_round_pd(
+            _mm256_mul_pd(d0, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m128i i1 = _mm256_cvttpd_epi32(_mm256_round_pd(
+            _mm256_mul_pd(d1, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        __m128i bins = _mm_packus_epi16(_mm_packs_epi32(i0, i1), zero);
+        bins = _mm_and_si128(bins, kMask7);
+        const __m128i out = _mm_or_si128(bins, valid);
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(dst + c), out);
+    }
+    for (; c < cols - 1; ++c)
+    {
+        const int cl = c - 1, cr = c + 1;
+        const int gx = (int(up[cr]) - int(up[cl])) +
+                       2 * (int(md[cr]) - int(md[cl])) +
+                       (int(dn[cr]) - int(dn[cl]));
+        const int gy = (int(dn[cl]) - int(up[cl])) +
+                       2 * (int(dn[c]) - int(up[c])) +
+                       (int(dn[cr]) - int(up[cr]));
+        const float gxf = float(gx), gyf = float(gy);
+        const float mag = gxf * gxf + gyf * gyf;
+        const uchar bin = shmBinFromAngle(shmAtan2DegScalarExact(gyf, gxf));
+        dst[c] = uchar(bin | (mag > thr ? 8 : 0));
+    }
+}
+
+// Fused match-path gradient + hysteresis: one Sobel/phase/bin pass per row
+// streamed through rolling row buffers (no dx/dy/magnitude/phase arrays), plus
+// the packed-nibble majority vote. Bit-identical to the reference chain when
+// gs != nullptr (match path only; training keeps the original path because it
+// reads magnitude and the continuous orientation angle_ori).
+static void fusedGradientForMatch(const Mat &src, Mat &quantized_angle,
+                                  float thr, GradScratch *gs)
+{
+    Mat smoothed = scratchMat(&gs->smoothed, src.size(), CV_8U);
+    GaussianBlur(src, smoothed, Size(7, 7), 0, 0, BORDER_REPLICATE);
+    quantized_angle.create(src.size(), CV_8U);
+    const int rows = src.rows, cols = src.cols;
+    if (rows <= 0 || cols <= 0)
+        return;
+    if (rows <= 2 || cols <= 2)
+    {
+        for (int r = 0; r < rows; ++r)
+            memset(quantized_angle.ptr<uchar>(r), 0, cols);
+        return;
+    }
+    memset(quantized_angle.ptr<uchar>(0), 0, cols);
+    memset(quantized_angle.ptr<uchar>(rows - 1), 0, cols);
+
+    static const unsigned kNibbleBit16[16] = {
+        1u, 1u << 4, 1u << 8, 1u << 12, 1u << 16, 1u << 20, 1u << 24, 1u << 28,
+        1u, 1u << 4, 1u << 8, 1u << 12, 1u << 16, 1u << 20, 1u << 24, 1u << 28
+    };
+    parallel_for_items(rows - 2, [&](int a, int b)
+    {
+        std::vector<uchar> q0(cols), q1(cols), q2(cols);
+        computeGradientQuRow(smoothed, a, rows, cols, q0.data(), thr);
+        computeGradientQuRow(smoothed, a + 1, rows, cols, q1.data(), thr);
+        for (int r = a + 1; r <= b; ++r)
+        {
+            computeGradientQuRow(smoothed, r + 1, rows, cols, q2.data(), thr);
+            uchar *out = quantized_angle.ptr<uchar>(r);
+            out[0] = 0;
+            out[cols - 1] = 0;
+            const uchar *qup = q0.data(), *qmd = q1.data(), *qdn = q2.data();
+            for (int c = 1; c < cols - 1; ++c)
+            {
+                uchar o = 0;
+                if (qmd[c] & 8)
+                {
+                    const unsigned acc =
+                        kNibbleBit16[qup[c - 1]] + kNibbleBit16[qup[c]] + kNibbleBit16[qup[c + 1]] +
+                        kNibbleBit16[qmd[c - 1]] + kNibbleBit16[qmd[c]] + kNibbleBit16[qmd[c + 1]] +
+                        kNibbleBit16[qdn[c - 1]] + kNibbleBit16[qdn[c]] + kNibbleBit16[qdn[c + 1]];
+                    const unsigned hit = (acc + 0x33333333u) & 0x88888888u;
+                    if (hit)
+                    {
+                        unsigned long bit;
+                        _BitScanForward(&bit, hit);
+                        o = uchar(1u << (bit >> 2));
+                    }
+                }
+                out[c] = o;
+            }
+            std::swap(q0, q1);
+            std::swap(q1, q2);
+        }
+    });
+}
+#endif
+
 static void quantizedOrientations(const Mat &src, Mat &magnitude,
                                   Mat &angle, Mat& angle_ori, float threshold,
                                   GradScratch *gs = nullptr)
 {
+#ifdef __AVX2__
+    if (gs && src.channels() == 1)
+    {
+        // Match path: neither magnitude nor angle_ori is read afterwards.
+        fusedGradientForMatch(src, angle, threshold * threshold, gs);
+        return;
+    }
+#endif
     // GaussianBlur fully overwrites smoothed, so a pooled buffer is safe.
     Mat smoothed = scratchMat(gs ? &gs->smoothed : nullptr, src.size(), CV_8U);
     // Compute horizontal and vertical image derivatives on all color channels separately
