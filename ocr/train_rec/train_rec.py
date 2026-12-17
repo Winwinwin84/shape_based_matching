@@ -63,6 +63,8 @@ def main():
                     help="epoch checkpoint path (default: <out>.ckpt.pt); saved after every epoch")
     ap.add_argument("--resume", action="store_true",
                     help="continue from the checkpoint (model+optimizer+schedule state)")
+    ap.add_argument("--warm", default="",
+                    help="warm-start model weights from a checkpoint (fresh optimizer/schedule)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -83,6 +85,11 @@ def main():
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     ctc = torch.nn.CTCLoss(blank=0, reduction="mean", zero_infinity=True)
+
+    if args.warm:
+        st = torch.load(args.warm, map_location="cpu", weights_only=True)
+        model.load_state_dict(st["model"])
+        print(f"warm-started weights from {args.warm}")
 
     # epoch checkpointing: a power loss costs at most one epoch, not the run
     ckpt_path = args.checkpoint or (args.out + ".ckpt.pt")

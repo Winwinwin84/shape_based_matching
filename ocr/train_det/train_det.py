@@ -98,6 +98,7 @@ def main():
     ap.add_argument("--out", default="textdet.onnx")
     ap.add_argument("--report", default="det_train_report.txt")
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--init", default="", help="warm-start weights file (fine-tune)")
     ap.add_argument("--eval-only", action="store_true",
                     help="skip training; evaluate + re-export the report for --out")
     args = ap.parse_args()
@@ -138,6 +139,30 @@ def main():
     loader = torch.utils.data.DataLoader(ds, batch_size=args.batch, shuffle=True, num_workers=0)
 
     model = TextNet()
+    if args.init:
+        # warm-start from the exported ONNX: constant folding fused BN into the
+        # convs (initializer <name>_bias).  Load fused weights into the conv and
+        # turn each BN into a pure bias layer (gamma=1, beta=fused bias, unit var).
+        import onnx
+        from onnx import numpy_helper
+        init = {i.name: numpy_helper.to_array(i) for i in
+                onnx.load(args.init).graph.initializer}
+        new = {}
+        for k, v in model.state_dict().items():
+            if k.endswith(".0.weight"):
+                new[k] = torch.from_numpy(init[k])
+            elif k.endswith(".1.weight"):
+                new[k] = torch.ones_like(v)
+            elif k.endswith(".1.bias"):
+                new[k] = torch.from_numpy(init[k.replace(".1.bias", ".0.weight_bias")])
+            elif k.endswith(".1.running_mean"):
+                new[k] = torch.zeros_like(v)
+            elif k.endswith(".1.running_var"):
+                new[k] = torch.ones_like(v)
+            else:
+                new[k] = torch.from_numpy(init[k].copy()) if k in init else v
+        model.load_state_dict(new)
+        print(f"warm-started from {args.init}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
