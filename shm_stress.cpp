@@ -1250,6 +1250,65 @@ static void test_auto_contrast(const cv::Mat &scene, const cv::Mat &templ)
     shm_destroy(hlc); shm_destroy(hms);
 }
 
+// ---------------------------------------------------------------------------
+// NCC pose verification (shm_set_verify_ncc)
+// ---------------------------------------------------------------------------
+static void test_verify_ncc(const cv::Mat &scene, const cv::Mat &templ)
+{
+    printf("\n[verify] shm_set_verify_ncc gate/rescore/save-load\n");
+    CHECK(shm_set_verify_ncc(nullptr, 1, 0.f, 0) == SHM_ERR_INVALID_HANDLE,
+          "verify: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_verify_ncc(h, 2, 0.f, 0) == SHM_ERR_INVALID_ARG,
+          "verify: enable=2 -> INVALID_ARG");
+    CHECK(shm_set_verify_ncc(h, 1, 2.f, 0) == SHM_ERR_INVALID_ARG,
+          "verify: min_ncc=2 -> INVALID_ARG");
+    shm_set_config(h, 2);
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 360, 5, 0, 0, 0, 128, "m");
+    FindResult base = do_find(h, scene, "m", 60.f, 16, 0.5f);
+    CHECK(base.count > 0, "verify: baseline finds results");
+
+    // A gate of -1 accepts everything: positions and scores must be untouched.
+    shm_set_verify_ncc(h, 1, -1.f, 0);
+    FindResult all = do_find(h, scene, "m", 60.f, 16, 0.5f);
+    CHECK(same_result(base, all), "verify gate -1 leaves results bit-identical");
+    FindResult all2 = do_find(h, scene, "m", 60.f, 16, 0.5f);
+    CHECK(same_result(all, all2), "verify: repeated finds bit-identical");
+
+    // Rescore: score becomes ncc*100 in [0,100], list stays sorted descending.
+    shm_set_verify_ncc(h, 1, -1.f, 1);
+    FindResult rs = do_find(h, scene, "m", 60.f, 16, 0.5f);
+    CHECK(rs.count == all.count, "verify rescore keeps the same matches");
+    bool sorted = true, inrange = true;
+    for (int i = 0; i < rs.count; ++i)
+    {
+        if (i && rs.score[i] > rs.score[i - 1])
+            sorted = false;
+        if (!(rs.score[i] >= 0.0 && rs.score[i] <= 100.0))
+            inrange = false;
+    }
+    CHECK(sorted && inrange, "verify rescore: scores in [0,100], sorted desc");
+
+    // A strict gate keeps only high-correlation matches; the clean composite
+    // (a pixel copy into the scene) must survive and stay first.
+    shm_set_verify_ncc(h, 1, 0.5f, 0);
+    FindResult strict = do_find(h, scene, "m", 60.f, 16, 0.5f);
+    CHECK(strict.count >= 1 && strict.count <= base.count, "verify gate 0.5 keeps a subset");
+    if (strict.count >= 1 && base.count >= 1)
+        CHECK(strict.x[0] == base.x[0] && strict.y[0] == base.y[0],
+              "verify gate keeps the true match first");
+
+    // Save/load persists the template image and the verification config.
+    shm_save(h, "shm_stress_verify.yml");
+    shm_destroy(h);
+    ShmHandle h2 = shm_create();
+    CHECK(shm_load(h2, "shm_stress_verify.yml") == SHM_OK, "verify: save/load succeeds");
+    FindResult lb = do_find(h2, scene, "m", 60.f, 16, 0.5f);
+    CHECK(same_result(strict, lb), "verify: loaded model reproduces verified results");
+    shm_destroy(h2);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1289,6 +1348,7 @@ int main(int argc, char **argv)
     test_multi_sample(templ);
     test_score_visualization(scene, templ);
     test_auto_contrast(scene, templ);
+    test_verify_ncc(scene, templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

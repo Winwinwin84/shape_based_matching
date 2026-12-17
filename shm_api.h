@@ -355,6 +355,33 @@ SHM_EXPORT int SHM_CALL shm_set_feature_sensitivity(ShmHandle handle,
  */
 SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_template);
 
+/*
+ * Opt-in normalized-correlation verification of the returned poses (opt-in;
+ * default off = bit-identical behaviour). After refinement, each candidate
+ * pose is re-checked by sampling the scene onto the template grid at that
+ * pose (bilinear, deterministic) and computing the masked normalized
+ * cross-correlation (NCC, -1..1) against the training image. This rejects
+ * candidates whose gradient features happen to match but whose gray
+ * appearance does not (textured clutter, partial edge overlaps).
+ *   enable    0 = off (default). 1 = on: candidates with ncc < min_ncc are
+ *             dropped from the results.
+ *   min_ncc   gate in [-1,1]; 0 is a sensible default for well-lit parts.
+ *   rescore   non-zero: the reported score becomes ncc*100 (clamped to
+ *             0..100) instead of the feature-match score, and the results
+ *             are re-sorted accordingly. Use it when NCC, not feature
+ *             coverage, is the ranking you want.
+ * Verification needs the training image: it is stored with the model by
+ * shm_save() and restored by shm_load(); model files written by older
+ * libraries do not contain it, and shm_find() then fails with
+ * SHM_ERR_NOT_TRAINED while verification is enabled. Requires the template
+ * image at shm_add_template()/shm_train_from_samples() time (always true).
+ * Last call wins; per-instance; the enable/min_ncc/rescore values ARE stored
+ * in the model file and restored by shm_load(). Cost: roughly 20-50 us per
+ * returned candidate.
+ */
+SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
+                                           float min_ncc, int32_t rescore);
+
 #ifdef __cplusplus
 }
 #endif

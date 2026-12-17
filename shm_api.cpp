@@ -34,6 +34,9 @@ struct TemplateInfo
 struct ClassData
 {
     std::vector<TemplateInfo> infos;
+    cv::Mat tpl_img;   // padded training image (CV_8U) for NCC verification; empty = unavailable
+    cv::Mat tpl_valid; // CV_8U mask over tpl_img: 255 where the template is valid (ROI & user mask)
+    cv::Rect tpl_roi;  // bounding box of tpl_valid (the original template rectangle)
 };
 
 struct Instance
@@ -48,6 +51,9 @@ struct Instance
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
     int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
+    int verify_ncc = 0;           // NCC pose verification: 0 off (see shm_set_verify_ncc)
+    float verify_min = 0.f;       // NCC gate in [-1,1]
+    int verify_rescore = 0;       // non-zero: report ncc*100 as the score
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -162,6 +168,59 @@ bool estimateThresholds(line2Dup::Detector &det, const cv::Mat &base, const cv::
         weak = strong * 0.6f;
     weak_out = weak;
     strong_out = strong;
+    return true;
+}
+
+/* Sample the scene onto the template ROI grid at the given pose and compute the
+ * masked normalized cross-correlation against the stored training image.
+ * Deterministic (bilinear inverse mapping); read-only on all shared state.
+ * Returns false when the class has no stored image. */
+bool nccAtPose(const cv::Mat &scene, const ClassData &cd, double x, double y,
+               double angle, double scale, double anchor_x, double anchor_y,
+               double &ncc_out)
+{
+    if (cd.tpl_img.empty())
+        return false;
+    const cv::Rect &roi = cd.tpl_roi;
+    const double a = angle * CV_PI / 180.0;
+    const double al = scale * std::cos(a), be = scale * std::sin(a);
+    // getRotationMatrix2D(anchor, angle, scale) maps template pixel p to scene
+    // q = A*(p - anchor) + (x, y) with A = [[al, be], [-be, al]]. The output
+    // grid is the ROI, so p = p' + roi.tl and the anchor in output coords is
+    // ac = anchor - roi.tl. Passed to warpAffine as the dst->src map.
+    const double acx = anchor_x - roi.x, acy = anchor_y - roi.y;
+    cv::Mat M(2, 3, CV_64F);
+    M.at<double>(0, 0) = al; M.at<double>(0, 1) = be;  M.at<double>(0, 2) = x - (al * acx + be * acy);
+    M.at<double>(1, 0) = -be; M.at<double>(1, 1) = al; M.at<double>(1, 2) = y - (-be * acx + al * acy);
+    cv::Mat E;
+    cv::warpAffine(scene, E, M, roi.size(), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
+                   cv::BORDER_REPLICATE);
+    const cv::Mat T = cd.tpl_img(roi);
+    const cv::Mat V = cd.tpl_valid(roi);
+    // Fused integer accumulation over the valid pixels: exact NCC, one pass,
+    // no temporaries (this runs per candidate inside shm_find's hot path).
+    int64 cnt = 0, st = 0, se = 0, stt = 0, see = 0, ste = 0;
+    for (int r = 0; r < roi.height; ++r)
+    {
+        const uchar *tr = T.ptr<uchar>(r);
+        const uchar *er = E.ptr<uchar>(r);
+        const uchar *vr = V.ptr<uchar>(r);
+        for (int c = 0; c < roi.width; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const int64 t = tr[c], e = er[c];
+            ++cnt; st += t; se += e; stt += t * t; see += e * e; ste += t * e;
+        }
+    }
+    if (cnt < 16)
+    {
+        ncc_out = 0.0; // too little valid overlap to verify
+        return true;
+    }
+    const double num = double(cnt * ste - st * se);
+    const double den = std::sqrt(double(cnt * stt - st * st) * double(cnt * see - se * se));
+    ncc_out = den > 0.0 ? num / den : 0.0;
     return true;
 }
 } // namespace
@@ -421,6 +480,41 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_tem
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
+                                           float min_ncc, int32_t rescore)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_verify_ncc: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (enable != 0 && enable != 1)
+        {
+            set_error("shm_set_verify_ncc: enable must be 0 or 1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(min_ncc >= -1.f && min_ncc <= 1.f))
+        {
+            set_error("shm_set_verify_ncc: min_ncc must be in [-1,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->verify_ncc = enable;
+        inst->verify_min = min_ncc;
+        inst->verify_rescore = rescore ? 1 : 0;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_verify_ncc: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -519,6 +613,15 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
         const std::vector<float> scales = make_scales(scale_min, scale_max, scale_step);
         const cv::Point2f center(W / 2.0f, H / 2.0f);
         ClassData &cd = inst->classes[class_id];
+
+        // Keep the padded training image for NCC verification (shm_set_verify_ncc).
+        cd.tpl_img = padded_img;
+        cd.tpl_valid = cv::Mat::zeros(H, W, CV_8UC1);
+        if (mask)
+            padded_mask(cv::Rect(pad, pad, width, height)).copyTo(cd.tpl_valid(cv::Rect(pad, pad, width, height)));
+        else
+            cd.tpl_valid(cv::Rect(pad, pad, width, height)).setTo(255);
+        cd.tpl_roi = cv::Rect(pad, pad, width, height);
 
         int trained = 0;
         for (float scale : scales)
@@ -688,6 +791,15 @@ SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_sam
         const std::vector<float> scales = make_scales(scale_min, scale_max, scale_step);
         ClassData &cd = inst->classes[class_id];
 
+        // NCC verification uses the first sample (samples are pre-aligned).
+        cd.tpl_img = padded_imgs[0];
+        cd.tpl_valid = cv::Mat::zeros(H, W, CV_8UC1);
+        if (mask_stack)
+            padded_masks[0](cv::Rect(pad, pad, width, height)).copyTo(cd.tpl_valid(cv::Rect(pad, pad, width, height)));
+        else
+            cd.tpl_valid(cv::Rect(pad, pad, width, height)).setTo(255);
+        cd.tpl_roi = cv::Rect(pad, pad, width, height);
+
         int trained = 0;
         for (float scale : scales)
         {
@@ -784,6 +896,9 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
         }
         fs << "shm_model" << 1
            << "pyramid_depth" << (inst->pyramid_depth == 0 ? 2 : inst->pyramid_depth)
+           << "verify_ncc" << inst->verify_ncc
+           << "verify_min" << inst->verify_min
+           << "verify_rescore" << inst->verify_rescore
            << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
@@ -795,6 +910,10 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
                 fs << "{" << "angle" << ti.angle << "scale" << ti.scale
                    << "anchor_x" << ti.anchor_x << "anchor_y" << ti.anchor_y << "}";
             fs << "]";
+            // Template image for NCC verification (base64 in YAML); absent in
+            // files from older libraries, which shm_set_verify_ncc then rejects.
+            if (!kv.second.tpl_img.empty())
+                fs << "tpl_img" << kv.second.tpl_img << "tpl_valid" << kv.second.tpl_valid;
             fs << "}";
         }
         fs << "]";
@@ -845,6 +964,13 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
+        // NCC verification configuration (older files lack these fields)
+        cv::FileNode vn = fs["verify_ncc"];
+        inst->verify_ncc = vn.empty() ? 0 : static_cast<int>(vn);
+        cv::FileNode vm = fs["verify_min"];
+        inst->verify_min = vm.empty() ? 0.f : static_cast<float>(vm);
+        cv::FileNode vr = fs["verify_rescore"];
+        inst->verify_rescore = vr.empty() ? 0 : static_cast<int>(vr);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -860,6 +986,13 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
                 (*iit)["anchor_x"] >> ti.anchor_x;
                 (*iit)["anchor_y"] >> ti.anchor_y;
                 cd.infos.push_back(ti);
+            }
+            cv::FileNode tim = (*it)["tpl_img"];
+            if (!tim.empty())
+            {
+                tim >> cd.tpl_img;
+                (*it)["tpl_valid"] >> cd.tpl_valid;
+                cd.tpl_roi = cv::boundingRect(cd.tpl_valid);
             }
             inst->classes[class_id] = cd;
         }
@@ -1001,6 +1134,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             size_t match_idx = 0;              // index into matches (for ICP)
             const line2Dup::Template *tp0 = nullptr; // level-0 template (for ICP)
             const TemplateInfo *ti = nullptr;  // training-time metadata (for ICP)
+            const ClassData *cd = nullptr;     // class data (for NCC verification)
         };
         std::vector<Result> results;
         results.reserve(matches.size());
@@ -1030,6 +1164,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             r.match_idx = mi;
             r.tp0 = &tp[0];
             r.ti = &ti;
+            r.cd = &cd->second;
             results.push_back(r);
         }
 
@@ -1089,7 +1224,42 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             }
         }
 
-        for (int32_t i = 0; i < n; ++i)
+        // Opt-in NCC pose verification (shm_set_verify_ncc): re-check each
+        // returned candidate's gray appearance at its final pose and drop the
+        // ones that do not correlate. Runs after ICP so the poses are final;
+        // with rescore the reported score becomes the NCC and the kept list is
+        // re-sorted accordingly.
+        int32_t n_out = n;
+        if (inst->verify_ncc)
+        {
+            std::vector<int> passed;
+            passed.reserve(size_t(n));
+            for (int32_t i = 0; i < n; ++i)
+            {
+                Result &r = results[size_t(keep[size_t(i)])];
+                double ncc = 0.0;
+                if (!r.cd || !r.ti ||
+                    !nccAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
+                               r.ti->anchor_x, r.ti->anchor_y, ncc))
+                {
+                    set_error("shm_find: NCC verification unavailable: the model was loaded from a file "
+                              "without template images; retrain and save with the current library");
+                    return SHM_ERR_NOT_TRAINED;
+                }
+                if (ncc < double(inst->verify_min))
+                    continue;
+                if (inst->verify_rescore)
+                    r.score = std::max(0.0, std::min(100.0, ncc * 100.0));
+                passed.push_back(keep[size_t(i)]);
+            }
+            if (inst->verify_rescore)
+                std::sort(passed.begin(), passed.end(),
+                          [&](int a, int b) { return results[size_t(a)].score > results[size_t(b)].score; });
+            keep.swap(passed);
+            n_out = int32_t(keep.size());
+        }
+
+        for (int32_t i = 0; i < n_out; ++i)
         {
             const Result &r = results[size_t(keep[size_t(i)])];
             xs[i] = r.x;
@@ -1098,7 +1268,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             scales[i] = r.scale;
             scores[i] = r.score;
         }
-        *out_count = n;
+        *out_count = n_out;
         return SHM_OK;
     }
     catch (const cv::Exception &e)
