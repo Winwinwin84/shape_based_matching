@@ -63,8 +63,6 @@ struct LevelScratch
     ScratchSlot pyr;        // pyrDown output feeding this level
     ScratchSlot quantized;  // quantize() output
     ScratchSlot spread;     // spread() output
-    ScratchSlot lsb4, msb4; // computeResponseMaps nibble maps
-    ScratchSlot resp[8];    // response maps
     ScratchSlot lm[8];      // linearized memories (T^2 x area/T^2 each)
 };
 

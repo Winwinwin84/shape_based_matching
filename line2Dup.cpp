@@ -704,153 +704,6 @@ static const unsigned char LUT3 = 3;
 CV_DECL_ALIGNED(16)
 static const unsigned char SIMILARITY_LUT[256] = {0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, 4, 4, 4, 4, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 4, 4, 4, 4, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, LUT3, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 4, LUT3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, LUT3, 4, 4, LUT3, LUT3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LUT3, LUT3, 4, 4, 4, 4, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, LUT3, 0, 0, 0, 0, LUT3, LUT3, LUT3, LUT3, 4, 4, 4, 4, 4, 4, 4, 4};
 
-static void computeResponseMaps(const Mat &src, std::vector<Mat> &response_maps,
-                                LevelScratch *sc = nullptr)
-{
-    CV_Assert((src.rows * src.cols) % 16 == 0);
-
-    // Allocate response maps (pooled when scratch given; the LUT pass below
-    // fully overwrites every pixel, so no zeroing is needed)
-    response_maps.resize(8);
-    for (int i = 0; i < 8; ++i)
-        response_maps[i] = scratchMat(sc ? &sc->resp[i] : nullptr, src.size(), CV_8U);
-
-    Mat lsb4 = scratchMat(sc ? &sc->lsb4 : nullptr, src.size(), CV_8U);
-    Mat msb4 = scratchMat(sc ? &sc->msb4 : nullptr, src.size(), CV_8U);
-
-    parallel_for_items(src.rows, [&](int a, int b)
-    {
-        for (int r = a; r < b; ++r)
-        {
-            const uchar *src_r = src.ptr(r);
-            uchar *lsb4_r = lsb4.ptr(r);
-            uchar *msb4_r = msb4.ptr(r);
-
-            for (int c = 0; c < src.cols; ++c)
-            {
-                // Least significant 4 bits of spread image pixel
-                lsb4_r[c] = src_r[c] & 15;
-                // Most significant 4 bits, right-shifted to be in [0, 16)
-                msb4_r[c] = (src_r[c] & 240) >> 4;
-            }
-        }
-    });
-
-    {
-        uchar *lsb4_data = lsb4.ptr<uchar>();
-        uchar *msb4_data = msb4.ptr<uchar>();
-
-        bool no_max = true;
-        bool no_shuff = true;
-
-#ifdef has_max_int8_t
-        no_max = false;
-#endif
-
-#ifdef has_shuff_int8_t
-        no_shuff = false;
-#endif
-        // LUT is designed for 128 bits SIMD, so quite triky for others
-
-        // For each of the 8 quantized orientations...
-        parallel_for_items(8, [&](int ori_lo, int ori_hi){
-        for (int ori = ori_lo; ori < ori_hi; ++ori){
-            uchar *map_data = response_maps[ori].ptr<uchar>();
-            const uchar *lut_low = SIMILARITY_LUT + 32 * ori;
-
-            if(mipp::N<uint8_t>() == 1 || no_max || no_shuff){ // no SIMD
-                for (int i = 0; i < src.rows * src.cols; ++i)
-                    map_data[i] = std::max(lut_low[lsb4_data[i]], lut_low[msb4_data[i] + 16]);
-            }
-            else if(mipp::N<uint8_t>() == 16){ // 128 SIMD, no add base
-
-                const uchar *lut_low = SIMILARITY_LUT + 32 * ori;
-                mipp::Reg<uint8_t> lut_low_v((uint8_t*)lut_low);
-                mipp::Reg<uint8_t> lut_high_v((uint8_t*)lut_low + 16);
-
-                for (int i = 0; i < src.rows * src.cols; i += mipp::N<uint8_t>()){
-                    mipp::Reg<uint8_t> low_mask((uint8_t*)lsb4_data + i);
-                    mipp::Reg<uint8_t> high_mask((uint8_t*)msb4_data + i);
-
-                    mipp::Reg<uint8_t> low_res = mipp::shuff(lut_low_v, low_mask);
-                    mipp::Reg<uint8_t> high_res = mipp::shuff(lut_high_v, high_mask);
-
-                    mipp::Reg<uint8_t> result = mipp::max(low_res, high_res);
-                    result.store((uint8_t*)map_data + i);
-                }
-            }
-            else if(mipp::N<uint8_t>() == 16 || mipp::N<uint8_t>() == 32
-                    || mipp::N<uint8_t>() == 64){ //128 256 512 SIMD
-                CV_Assert((src.rows * src.cols) % mipp::N<uint8_t>() == 0);
-
-                uint8_t lut_temp[mipp::N<uint8_t>()] = {0};
-
-                for(int slice=0; slice<mipp::N<uint8_t>()/16; slice++){
-                    std::copy_n(lut_low, 16, lut_temp+slice*16);
-                }
-                mipp::Reg<uint8_t> lut_low_v(lut_temp);
-
-                uint8_t base_add_array[mipp::N<uint8_t>()] = {0};
-                for(uint8_t slice=0; slice<mipp::N<uint8_t>(); slice+=16){
-                    std::copy_n(lut_low+16, 16, lut_temp+slice);
-                    std::fill_n(base_add_array+slice, 16, slice);
-                }
-                mipp::Reg<uint8_t> base_add(base_add_array);
-                mipp::Reg<uint8_t> lut_high_v(lut_temp);
-
-                for (int i = 0; i < src.rows * src.cols; i += mipp::N<uint8_t>()){
-                    mipp::Reg<uint8_t> mask_low_v((uint8_t*)lsb4_data+i);
-                    mipp::Reg<uint8_t> mask_high_v((uint8_t*)msb4_data+i);
-
-                    mask_low_v += base_add;
-                    mask_high_v += base_add;
-
-                    mipp::Reg<uint8_t> shuff_low_result = mipp::shuff(lut_low_v, mask_low_v);
-                    mipp::Reg<uint8_t> shuff_high_result = mipp::shuff(lut_high_v, mask_high_v);
-
-                    mipp::Reg<uint8_t> result = mipp::max(shuff_low_result, shuff_high_result);
-                    result.store((uint8_t*)map_data + i);
-                }
-            }
-            else{
-                for (int i = 0; i < src.rows * src.cols; ++i)
-                    map_data[i] = std::max(lut_low[lsb4_data[i]], lut_low[msb4_data[i] + 16]);
-            }
-        }
-        });
-
-    }
-}
-
-static void linearize(const Mat &response_map, Mat &linearized, int T)
-{
-    CV_Assert(response_map.rows % T == 0);
-    CV_Assert(response_map.cols % T == 0);
-
-    // linearized has T^2 rows, where each row is a linear memory
-    int mem_width = response_map.cols / T;
-    int mem_height = response_map.rows / T;
-    linearized.create(T * T, mem_width * mem_height, CV_8U);
-
-    // Outer two for loops iterate over top-left T^2 starting pixels
-    int index = 0;
-    for (int r_start = 0; r_start < T; ++r_start)
-    {
-        for (int c_start = 0; c_start < T; ++c_start)
-        {
-            uchar *memory = linearized.ptr(index);
-            ++index;
-
-            // Inner two loops copy every T-th pixel into the linear memory
-            for (int r = r_start; r < response_map.rows; r += T)
-            {
-                const uchar *response_data = response_map.ptr(r);
-                for (int c = c_start; c < response_map.cols; c += T)
-                    *memory++ = response_data[c];
-            }
-        }
-    }
-}
 /****************************************************************************************\
 *                                                             Linearized similarities                                                                    *
 \****************************************************************************************/
@@ -1184,22 +1037,97 @@ int Detector::inspectPyramidDepth(const cv::Mat &source, const cv::Mat &mask,
 }
 
 // Build the 8 linear memories from a quantized orientation map.
+// P1: fused response map + linearize. For each pixel of the spread quantized
+// image, compute the 8 SIMILARITY_LUT responses (AVX2 vpshufb resolves 32
+// pixels per orientation at once) and scatter them straight into the 8
+// linear-memory buffers. Replaces the old nibble buffers + 8 response maps
+// + 8 separate linearize gathers with a single pass over the spread image.
 // With sc, every buffer comes from the per-level scratch pool: the lm[j]
 // headers are pre-sized on the caller thread (so the chunk threads below
 // only write disjoint pixel data into already-allocated memory).
 static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<Mat> &lm,
                                       LevelScratch *sc = nullptr)
 {
+    const int rows = quantized.rows;
+    const int cols = quantized.cols;
+    CV_Assert(rows % T == 0 && cols % T == 0);
+    const int mem_w = cols / T;
+    const int mem_h = rows / T;
+    const int mem_cells = mem_w * mem_h;
+
     Mat spread_quantized = scratchMat(sc ? &sc->spread : nullptr, quantized.size(), CV_8U);
-    std::vector<Mat> response_maps;
     spread(quantized, spread_quantized, T);
-    computeResponseMaps(spread_quantized, response_maps, sc);
-    const int mem_cells = (quantized.cols / T) * (quantized.rows / T);
     for (int j = 0; j < 8; ++j)
         lm[j] = scratchMat(sc ? &sc->lm[j] : nullptr, Size(mem_cells, T * T), CV_8U);
-    parallel_for_items(8, [&](int lo, int hi){
-        for (int j = lo; j < hi; ++j)
-            linearize(response_maps[j], lm[j], T);
+
+    parallel_for_items(rows, [&](int a, int b)
+    {
+#ifdef __AVX2__
+        // Each 16-byte LUT half is broadcast to both 128-bit lanes, so one
+        // vpshufb resolves 32 pixels at once (indices are nibbles, 0..15).
+        __m256i lut_lo[8], lut_hi[8];
+        for (int j = 0; j < 8; ++j)
+        {
+            const uchar *l = SIMILARITY_LUT + 32 * j;
+            lut_lo[j] = _mm256_broadcastsi128_si256(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(l)));
+            lut_hi[j] = _mm256_broadcastsi128_si256(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(l + 16)));
+        }
+        const __m256i mask0f = _mm256_set1_epi8(0x0F);
+        alignas(32) uchar out[8][32];
+#endif
+        for (int y = a; y < b; ++y)
+        {
+            const uchar *sp = spread_quantized.ptr<uchar>(y);
+            // Pixel (y,x) goes to lm[j] row (y%T)*T + (x%T), column
+            // (y/T)*mem_w + (x/T). Rows of the image are disjoint in lm.
+            uchar *dst[8][16];
+            const int gy = (y % T) * T;
+            const int col_base = (y / T) * mem_w;
+            for (int j = 0; j < 8; ++j)
+                for (int c = 0; c < T; ++c)
+                    dst[j][c] = lm[j].ptr<uchar>(gy + c) + col_base;
+
+            int x = 0;
+            int col = 0;
+#ifdef __AVX2__
+            for (; x + 32 <= cols; x += 32, col += 32 / T)
+            {
+                const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(sp + x));
+                const __m256i lo = _mm256_and_si256(s, mask0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask0f);
+                for (int j = 0; j < 8; ++j)
+                {
+                    const __m256i r = _mm256_max_epu8(_mm256_shuffle_epi8(lut_lo[j], lo),
+                                                      _mm256_shuffle_epi8(lut_hi[j], hi));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(out[j]), r);
+                }
+                for (int k = 0; k < 32; k += T)
+                    for (int c = 0; c < T; ++c)
+                    {
+                        const int idx = k + c;
+                        const int cc = col + k / T;
+                        for (int j = 0; j < 8; ++j)
+                            dst[j][c][cc] = out[j][idx];
+                    }
+            }
+#endif
+            for (; x < cols; x += T, ++col)
+            {
+                for (int c = 0; c < T; ++c)
+                {
+                    const unsigned s = sp[x + c];
+                    const unsigned lo = s & 15u;
+                    const unsigned hi = s >> 4;
+                    for (int j = 0; j < 8; ++j)
+                    {
+                        const uchar *l = SIMILARITY_LUT + 32 * j;
+                        dst[j][c][col] = std::max(l[lo], l[16 + hi]);
+                    }
+                }
+            }
+        }
     });
 }
 
