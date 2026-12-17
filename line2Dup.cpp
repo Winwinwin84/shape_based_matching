@@ -1307,8 +1307,11 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         cap_group(groups[gi].cands);
 
     // ---- Phase 3: level 0. Build full-resolution linear memories only over the union
-    // of the local search windows of the surviving candidates; fall back to the whole
-    // image when that region is not much smaller than the image itself.
+    // of the local search windows of the surviving candidates. One patch is used when
+    // the bounding box of all windows is much smaller than the image; when stray
+    // candidates inflate that box, the windows are clustered into spatially connected
+    // groups and each cluster gets its own patch. The whole image is built only when
+    // even the clustered patches would not be much smaller than the image itself.
     LinearMemoryPyramid::value_type lm0 = lm_pyramid[0];
     Point tl0(0, 0);
     Size psize0 = source.size();
@@ -1317,11 +1320,18 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     for (size_t gi = 0; gi < groups.size(); ++gi)
         if (!groups[gi].cands.empty()) { any = true; break; }
 
+    bool multi_refined = false;
     if (any)
     {
         const int border = 8 * T0;
         const int margin = 6; // quantization support radius (blur+sobel+vote) + 1
         int rx0 = INT_MAX, ry0 = INT_MAX, rx1 = INT_MIN, ry1 = INT_MIN;
+        // Per-candidate level-0 search window (clamped candidate position plus the
+        // refinement border and the quantization support margin). The clamping
+        // matches refineLevel0() exactly, so a candidate whose window lies fully
+        // inside a patch refines bit-identically there compared to the global build.
+        struct CandWin { int gi; size_t ci; int x0, y0, x1, y1; };
+        std::vector<CandWin> wins;
         for (size_t gi = 0; gi < groups.size(); ++gi)
         {
             const Group &g = groups[gi];
@@ -1338,6 +1348,14 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                 ry0 = std::min(ry0, y - border - margin);
                 rx1 = std::max(rx1, x + border + tp0.width + T0 + margin);
                 ry1 = std::max(ry1, y + border + tp0.height + T0 + margin);
+                CandWin w;
+                w.gi = static_cast<int>(gi);
+                w.ci = ci;
+                w.x0 = std::max(x - border - margin, 0);
+                w.y0 = std::max(y - border - margin, 0);
+                w.x1 = std::min(x + border + tp0.width + T0 + margin, source.cols);
+                w.y1 = std::min(y + border + tp0.height + T0 + margin, source.rows);
+                wins.push_back(w);
             }
         }
         rx0 = std::max(rx0, 0);
@@ -1376,19 +1394,157 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         }
         else
         {
-            LevelScratch &sc0 = g_level_scratch[0];
-            Ptr<ColorGradientPyramid> q0 = modality->process(source, mask, &sc0.grad);
-            Mat &quantized = sc0.quantized.get(source.size(), CV_8U);
-            q0->quantize(quantized);
-            quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
+            // Multi-patch attempt: cluster the candidate windows into spatially
+            // connected groups on a coarse occupancy grid (a window marks every cell
+            // it touches; a window belongs to the component containing its centre).
+            // Marking and flood fill run in raster order, so the clustering is
+            // deterministic.
+            bool degenerate = false;
+            for (size_t k = 0; k < wins.size(); ++k)
+                if (wins[k].x1 <= wins[k].x0 || wins[k].y1 <= wins[k].y0)
+                    degenerate = true;
+            if (aligned_ok && !degenerate && !wins.empty())
+            {
+                const int CELL = 128;
+                const int gw = (source.cols + CELL - 1) / CELL;
+                const int gh = (source.rows + CELL - 1) / CELL;
+                std::vector<unsigned char> marked(size_t(gw) * gh, 0);
+                for (size_t k = 0; k < wins.size(); ++k)
+                    for (int cy = wins[k].y0 / CELL; cy <= (wins[k].y1 - 1) / CELL; ++cy)
+                        for (int cx = wins[k].x0 / CELL; cx <= (wins[k].x1 - 1) / CELL; ++cx)
+                            marked[size_t(cy) * gw + cx] = 1;
+                std::vector<int> comp(marked.size(), -1);
+                int ncomp = 0;
+                std::vector<int> todo;
+                for (size_t i = 0; i < marked.size(); ++i)
+                {
+                    if (!marked[i] || comp[i] >= 0)
+                        continue;
+                    comp[i] = ncomp;
+                    todo.push_back(static_cast<int>(i));
+                    while (!todo.empty())
+                    {
+                        const int c = todo.back();
+                        todo.pop_back();
+                        const int cx = c % gw;
+                        const int nb[4] = { c - gw, c + gw,
+                                            cx > 0 ? c - 1 : -1,
+                                            cx + 1 < gw ? c + 1 : -1 };
+                        for (int k = 0; k < 4; ++k)
+                            if (nb[k] >= 0 && nb[k] < static_cast<int>(comp.size()) &&
+                                marked[nb[k]] && comp[nb[k]] < 0)
+                            {
+                                comp[nb[k]] = ncomp;
+                                todo.push_back(nb[k]);
+                            }
+                    }
+                    ++ncomp;
+                }
+                struct Job { int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
+                             std::vector<size_t> members; };
+                std::vector<Job> jobs(ncomp);
+                for (size_t k = 0; k < wins.size(); ++k)
+                {
+                    const CandWin &w = wins[k];
+                    const int cid = comp[size_t((w.y0 + w.y1) / 2 / CELL) * gw +
+                                         (w.x0 + w.x1) / 2 / CELL]; // >= 0: centre cell is marked
+                    Job &j = jobs[cid];
+                    j.x0 = std::min(j.x0, w.x0);
+                    j.y0 = std::min(j.y0, w.y0);
+                    j.x1 = std::max(j.x1, w.x1);
+                    j.y1 = std::max(j.y1, w.y1);
+                    j.members.push_back(k);
+                }
+                long long patch_area = 0;
+                for (int c = 0; c < ncomp; ++c)
+                {
+                    Job &j = jobs[c];
+                    j.x0 &= ~15;
+                    j.y0 &= ~15;
+                    j.x1 = std::min((j.x1 + 15) & ~15, source.cols);
+                    j.y1 = std::min((j.y1 + 15) & ~15, source.rows);
+                    patch_area += long long(j.x1 - j.x0) * long long(j.y1 - j.y0);
+                }
+                if (patch_area * 2 <= full_area)
+                {
+                    // Build and refine patch by patch. wins were enumerated group-major,
+                    // so each job's members are contiguous per group; refineLevel0() is
+                    // order-preserving (remove_if) and every survivor carries its
+                    // original candidate index in origin_idx, so each group's candidates
+                    // are rebuilt in the original order and the final sort/NMS order
+                    // matches the single-patch path exactly.
+                    std::vector<std::vector<std::pair<size_t, Match> > > surv(groups.size());
+                    LevelScratch &sc0 = g_level_scratch[0];
+                    for (int c = 0; c < ncomp; ++c)
+                    {
+                        const Job &j = jobs[c];
+                        const Point tl(j.x0, j.y0);
+                        const Size psz(j.x1 - j.x0, j.y1 - j.y0);
+                        Mat patch = source(Rect(tl, psz));
+                        Mat patch_mask;
+                        if (!mask.empty())
+                            patch_mask = mask(Rect(tl, psz));
+                        Ptr<ColorGradientPyramid> q0 = modality->process(patch, patch_mask, &sc0.grad);
+                        Mat &quantized = sc0.quantized.get(psz, CV_8U);
+                        q0->quantize(quantized);
+                        if (tl.x == 0) quantized.col(0) = 0;
+                        if (tl.y == 0) quantized.row(0) = 0;
+                        if (tl.x + psz.width == source.cols) quantized.col(psz.width - 1) = 0;
+                        if (tl.y + psz.height == source.rows) quantized.row(psz.height - 1) = 0;
+                        LinearMemories lmj;
+                        quantizedToLinearMemories(quantized, T0, lmj, &sc0);
+                        size_t mi = 0;
+                        while (mi < j.members.size())
+                        {
+                            const int gi = wins[j.members[mi]].gi;
+                            Group &g = groups[gi];
+                            std::vector<Match> sub;
+                            while (mi < j.members.size() && wins[j.members[mi]].gi == gi)
+                            {
+                                const CandWin &w = wins[j.members[mi]];
+                                sub.push_back(g.cands[w.ci]);
+                                sub.back().origin_idx = static_cast<int>(w.ci);
+                                ++mi;
+                            }
+                            refineLevel0(lmj, sizes[0], psz, tl, threshold,
+                                         (*g.tps)[g.template_id][0], sub);
+                            for (size_t s = 0; s < sub.size(); ++s)
+                                surv[gi].push_back(std::make_pair(size_t(sub[s].origin_idx), sub[s]));
+                        }
+                    }
+                    for (size_t gi = 0; gi < groups.size(); ++gi)
+                    {
+                        std::vector<std::pair<size_t, Match> > &v = surv[gi];
+                        std::stable_sort(v.begin(), v.end(),
+                                         [](const std::pair<size_t, Match> &a,
+                                            const std::pair<size_t, Match> &b)
+                                         { return a.first < b.first; });
+                        std::vector<Match> &cands = groups[gi].cands;
+                        cands.clear();
+                        cands.reserve(v.size());
+                        for (size_t s = 0; s < v.size(); ++s)
+                            cands.push_back(std::move(v[s].second));
+                    }
+                    multi_refined = true;
+                }
+            }
+            if (!multi_refined)
+            {
+                LevelScratch &sc0 = g_level_scratch[0];
+                Ptr<ColorGradientPyramid> q0 = modality->process(source, mask, &sc0.grad);
+                Mat &quantized = sc0.quantized.get(source.size(), CV_8U);
+                q0->quantize(quantized);
+                quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
+            }
         }
     }
 
-    // ---- Phase 4: level-0 refinement, then collect in the original order
+    // ---- Phase 4: level-0 refinement (skipped when the multi-patch path already
+    // refined every surviving candidate), then collect in the original order
     for (size_t gi = 0; gi < groups.size(); ++gi)
     {
         Group &g = groups[gi];
-        if (!g.cands.empty())
+        if (!multi_refined && !g.cands.empty())
             refineLevel0(lm0[0], sizes[0], psize0, tl0, threshold,
                          (*g.tps)[g.template_id][0], g.cands);
         matches.insert(matches.end(), g.cands.begin(), g.cands.end());

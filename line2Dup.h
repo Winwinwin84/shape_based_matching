@@ -145,6 +145,10 @@ struct Match
     float similarity;
     std::string class_id;
     int template_id;
+    // Internal bookkeeping for multi-patch level-0 refinement: the candidate's index
+    // in its group's list before refinement, so survivors can be merged back in the
+    // original order. Never serialized, not part of operator==/operator<.
+    int origin_idx = -1;
 };
 
 inline Match::Match(int _x, int _y, float _similarity, const std::string &_class_id, int _template_id)
