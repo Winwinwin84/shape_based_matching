@@ -34,6 +34,17 @@ target_link_libraries(shm_test PRIVATE shm)
 add_executable(shm_stress shm_stress.cpp)
 target_link_libraries(shm_stress PRIVATE shm)
 
+# Phase-profile harness: compiles the library sources directly into the exe
+# with SHM_PROFILE so the PROF() timers are live; the shm DLL above is
+# unaffected (timers compile to nothing there).
+add_executable(shm_prof shm_prof.cpp line2Dup.cpp shm_api.cpp nms.cpp icp_refine.cpp)
+target_include_directories(shm_prof PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/MIPP
+    ${OpenCV_INCLUDE_DIRS})
+target_compile_definitions(shm_prof PRIVATE SHM_PROFILE SHM_BUILDING_DLL)
+target_link_libraries(shm_prof PRIVATE ${OpenCV_LIBS})
+
 # Keep the OpenCV runtime next to the binaries so both run without PATH edits.
 if(MSVC)
     find_file(OPENCV_WORLD_DLL NAMES opencv_world4140.dll opencv_world4xx.dll

@@ -36,9 +36,14 @@
  */
 
 #include "icp_refine.h"
+#include "shm_prof.h" // no-op unless SHM_PROFILE is defined
 
 #include <cmath>
 #include <vector>
+#include <algorithm>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 namespace line2Dup
 {
@@ -52,6 +57,115 @@ inline double deg2rad(double d) { return d * (kPi / 180.0); }
 inline double rad2deg(double r) { return r * (180.0 / kPi); }
 
 inline bool isFinite(double v) { return std::isfinite(v); }
+
+#ifdef __AVX2__
+/**
+ * AVX2 correspondence-window search: identical result to the scalar loop,
+ * scoring 4 window pixels per vector step. Bit-identical by construction:
+ * the Sobel values are the same exact integers (int16 lanes, |v| <= 1020),
+ * the dot/mag2/score expressions use the same separate mul/add/sqrt/div
+ * (IEEE-exact vector sqrt/div; /fp:precise forbids FMA contraction), and
+ * the winner is the first lane holding the vector max (tzcnt over an
+ * equality mask) combined with a strict > against the running best, which
+ * reproduces the scalar row-major first-pixel-wins tie-break exactly.
+ * Returns false when the window is too close to the scene's left/right
+ * border for the 8-byte loads or rad is huge; the caller then runs the
+ * scalar loop for that window (rare).
+ */
+inline bool icpWindowBestAvx2(const cv::Mat &scene, int qi, int qj, int rad,
+                              double qx, double qy, double maxDist2,
+                              double cs, double sn, double minMag2, double cos2Max,
+                              int xmax, int ymax, double &bestScore, int &bx, int &by)
+{
+    const int nvec = (2 * rad + 1 + 3) / 4; // 4-lane slots covering di in [-rad, rad]
+    if (qi - rad - 1 < 0 || qi + rad + 8 >= scene.cols || nvec > 8)
+        return false;
+    // Per-slot constants (independent of the row): ddx^2 and the x-bounds mask.
+    // Invalid lanes get ddx2 = +inf and drop out of every gate.
+    __m256d ddx2_v[8], sxok_v[8];
+    int slot_lane[8][4];
+    for (int s = 0; s < nvec; ++s)
+    {
+        const int x0 = qi - rad + 4 * s;
+        alignas(32) double ddx2[4], sxok[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            const int sx = x0 + k;
+            const bool in = (sx >= 1) && (sx <= xmax) && (sx <= qi + rad);
+            const double ddx = double(sx) - qx;
+            ddx2[k] = in ? ddx * ddx : INFINITY;
+            sxok[k] = in ? 1.0 : 0.0;
+            slot_lane[s][k] = sx;
+        }
+        ddx2_v[s] = _mm256_load_pd(ddx2);
+        sxok_v[s] = _mm256_cmp_pd(_mm256_load_pd(sxok), _mm256_setzero_pd(), _CMP_GT_OQ);
+    }
+    const __m256d cs_v = _mm256_set1_pd(cs);
+    const __m256d sn_v = _mm256_set1_pd(sn);
+    const __m256d minmag2_v = _mm256_set1_pd(minMag2);
+    const __m256d cos2_v = _mm256_set1_pd(cos2Max);
+    const __m256d zero_v = _mm256_setzero_pd();
+    const __m256d neg1_v = _mm256_set1_pd(-1.0);
+    const __m256d maxd2_v = _mm256_set1_pd(maxDist2);
+    for (int dj = -rad; dj <= rad; ++dj)
+    {
+        const int sy = qj + dj;
+        if (sy < 1 || sy > ymax) continue;
+        const uchar *up = scene.ptr<uchar>(sy - 1);
+        const uchar *md = scene.ptr<uchar>(sy);
+        const uchar *dn = scene.ptr<uchar>(sy + 1);
+        const __m256d ddy2_v = _mm256_set1_pd((sy - qy) * (sy - qy));
+        for (int s = 0; s < nvec; ++s)
+        {
+            const int x0 = qi - rad + 4 * s;
+            __m256d ok = _mm256_and_pd(sxok_v[s], _mm256_cmp_pd(
+                _mm256_add_pd(ddx2_v[s], ddy2_v), maxd2_v, _CMP_LE_OQ));
+            const __m256i up_l = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + x0 - 1)));
+            const __m256i up_c = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + x0)));
+            const __m256i up_r = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(up + x0 + 1)));
+            const __m256i md_l = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(md + x0 - 1)));
+            const __m256i md_r = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(md + x0 + 1)));
+            const __m256i dn_l = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + x0 - 1)));
+            const __m256i dn_c = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + x0)));
+            const __m256i dn_r = _mm256_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(dn + x0 + 1)));
+            const __m256i gx16 = _mm256_sub_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(up_r, _mm256_slli_epi16(md_r, 1)), dn_r),
+                _mm256_add_epi16(_mm256_add_epi16(up_l, _mm256_slli_epi16(md_l, 1)), dn_l));
+            const __m256i gy16 = _mm256_sub_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(dn_l, _mm256_slli_epi16(dn_c, 1)), dn_r),
+                _mm256_add_epi16(_mm256_add_epi16(up_l, _mm256_slli_epi16(up_c, 1)), up_r));
+            const __m256d gxd = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_cvtepi16_epi32(_mm256_castsi256_si128(gx16))));
+            const __m256d gyd = _mm256_cvtepi32_pd(_mm256_castsi256_si128(
+                _mm256_cvtepi16_epi32(_mm256_castsi256_si128(gy16))));
+            const __m256d dot = _mm256_add_pd(_mm256_mul_pd(gxd, cs_v), _mm256_mul_pd(gyd, sn_v));
+            const __m256d mag2 = _mm256_add_pd(_mm256_mul_pd(gxd, gxd), _mm256_mul_pd(gyd, gyd));
+            const __m256d dot2 = _mm256_mul_pd(dot, dot);
+            ok = _mm256_and_pd(ok, _mm256_and_pd(
+                _mm256_and_pd(_mm256_cmp_pd(dot, zero_v, _CMP_GT_OQ),
+                              _mm256_cmp_pd(mag2, minmag2_v, _CMP_GE_OQ)),
+                _mm256_cmp_pd(dot2, _mm256_mul_pd(cos2_v, mag2), _CMP_GE_OQ)));
+            const __m256d score = _mm256_blendv_pd(
+                neg1_v, _mm256_div_pd(dot2, _mm256_sqrt_pd(mag2)), ok);
+            // Vector max, then the FIRST lane equal to it (first-pixel-wins).
+            __m256d t = _mm256_max_pd(score, _mm256_permute4x64_pd(score, 0x4E));
+            t = _mm256_max_pd(t, _mm256_permute4x64_pd(t, 0xB1));
+            const double maxv = _mm_cvtsd_f64(_mm256_castpd256_pd128(t));
+            if (maxv > bestScore)
+            {
+                const unsigned eq =
+                    (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(score, t, _CMP_EQ_OQ));
+                unsigned long lane;
+                _BitScanForward(&lane, eq);
+                bestScore = maxv;
+                bx = slot_lane[s][lane];
+                by = sy;
+            }
+        }
+    }
+    return true;
+}
+#endif // __AVX2__
 
 // Converged-residual acceptance (see file header). Tuned on the stress
 // harness: real composites land at mean |e| ~0.2-0.4 px and inlier ratio
@@ -129,12 +243,19 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     // would double-shift the model points by the crop origin.)
     const double cx = 0.5 * tp0.width;
     const double cy = 0.5 * tp0.height;
-    std::vector<double> px(n), py(n), phi(n);
+    // Template-frame point scratch: reused across calls (values are rebuilt
+    // every call; only the heap allocation is avoided). thread_local keeps
+    // concurrent shm_find() calls independent.
+    thread_local std::vector<double> px, py, phi;
+    px.assign(n, 0.0); py.assign(n, 0.0); phi.assign(n, 0.0);
+    { PROF(t_setup, icp_setup);
     for (size_t i = 0; i < n; ++i)
     {
         px[i] = tp0.features[i].x;
         py[i] = tp0.features[i].y;
         phi[i] = deg2rad(tp0.features[i].theta);
+    }
+    PROF_ADD(cnt_icp_feat, (long long)n);
     }
 
     // Initial pose in the template frame: centre at (X0, Y0), zero correction.
@@ -159,6 +280,7 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     double prevMeanE = 1e9;  // previous pass's mean residual (plateau detect)
     for (int iter = 0; iter < p.max_iters; ++iter)
     {
+        PROF_COUNT(cnt_icp_iters);
         const double cth = std::cos(th), sth = std::sin(th);
 
         // Gauss-Newton system for this iteration.
@@ -168,6 +290,7 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
         double sumAbsE = 0.0;
         int nInlier = 0;
 
+        PROF(t_corr, icp_corr);
         for (size_t i = 0; i < n; ++i)
         {
             // Model point q_i = S(th)*(p_i - c) + (X + c, Y + c), with
@@ -185,11 +308,20 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
             // maxDist check below is what bounds the correspondence distance.
             // Image rotated by S(th) shifts gradient angles by -th.
             const double phiI = phi[i] - th;
-            const double cs = std::cos(phiI), sn = std::sin(phiI);
+            double cs, sn;
+            { PROF(t_sc, icp_sincos); cs = std::cos(phiI); sn = std::sin(phiI); }
             const int qi = static_cast<int>(std::lround(qx));
             const int qj = static_cast<int>(std::lround(qy));
             double bestScore = -1.0;
             int bx = -1, by = -1;
+#ifdef __AVX2__
+            const bool vec_done = icpWindowBestAvx2(scene, qi, qj, rad, qx, qy,
+                                                   maxDist * maxDist, cs, sn,
+                                                   minMag2, cos2Max, xmax, ymax,
+                                                   bestScore, bx, by);
+            if (vec_done) PROF_COUNT(cnt_icp_vec); else PROF_COUNT(cnt_icp_scalar);
+            if (!vec_done)
+#endif
             for (int dj = -rad; dj <= rad; ++dj)
             {
                 const int sy = qj + dj;

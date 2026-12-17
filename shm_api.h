@@ -464,6 +464,14 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
                                               float core_r, float out_r0, float out_r1,
                                               float snap_radius, float orient_gate);
 
+#ifdef SHM_PROFILE
+/* Diagnostics only: these exist solely in builds that define SHM_PROFILE
+ * (the shm_prof harness). They accumulate wall time per pipeline phase and
+ * print a summary; the shipped shm.dll never compiles them. */
+SHM_EXPORT void SHM_CALL shm_profile_reset(void);
+SHM_EXPORT void SHM_CALL shm_profile_dump(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -2,3 +2,8 @@ build/
 .idea/
 .vscode/
 CMakeLists.txt.user
+# test-run artifacts written into the source dir by shm_test / shm_stress
+shm_model_*.yml
+shm_stress_*.yml
+shm_stress_*.png
+shm_test_result.png

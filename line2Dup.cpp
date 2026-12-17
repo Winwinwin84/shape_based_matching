@@ -1,4 +1,5 @@
 #include "line2Dup.h"
+#include "shm_prof.h" // no-op unless SHM_PROFILE is defined
 #include <iostream>
 #include <algorithm>
 #include <climits>
@@ -1743,6 +1744,8 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
 std::vector<Match> Detector::match(Mat source, float threshold,
                                    const std::vector<std::string> &class_ids, const Mat mask) const
 {
+    PROF(t_match, match_total);
+    PROF_COUNT(finds);
     std::vector<Match> matches;
 
     CV_Assert(mask.empty() || mask.size() == source.size());
@@ -1783,14 +1786,15 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             Size sz(lvl_src.cols / 2, lvl_src.rows / 2);
             // pyrDown fully overwrites its output: pooled.
             Mat &down = sc.pyr.get(sz, CV_8U);
-            cv::pyrDown(lvl_src, down, sz);
+            { PROF(t1, pyrdown); cv::pyrDown(lvl_src, down, sz); }
             lvl_src = down;
             if (!mask.empty())
                 cv::resize(lvl_mask, lvl_mask, sz, 0.0, 0.0, INTER_NEAREST);
-            Ptr<ColorGradientPyramid> q = modality->process(lvl_src, lvl_mask, &sc.grad);
+            Ptr<ColorGradientPyramid> q;
+            { PROF(t2, grad); q = modality->process(lvl_src, lvl_mask, &sc.grad); }
             Mat &quantized = sc.quantized.get(sz, CV_8U);
-            q->quantize(quantized);
-            quantizedToLinearMemories(quantized, T_at_level[l], lm_pyramid[l][0], &sc);
+            { PROF(t3, quant); q->quantize(quantized); }
+            { PROF(t4, lm); quantizedToLinearMemories(quantized, T_at_level[l], lm_pyramid[l][0], &sc); }
             sizes[l] = quantized.size();
         }
     }
@@ -1819,16 +1823,21 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // Templates are independent: search them in parallel into their own
     // groups. Candidate order inside each group (raster scan) and group order
     // are unchanged, so the result is bit-identical to the serial loop.
-    parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
     {
-        for (int gi = a; gi < b; ++gi)
+        PROF(t_coarse, coarse);
+        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
         {
-            Group &g = groups[gi];
-            coarseSearchTemplate(lm_pyramid[lowest][0], sizes[lowest], T_at_level[lowest],
-                                 coarse_threshold, (*g.tps)[g.template_id], g.class_id,
-                                 g.template_id, g.cands);
-        }
-    });
+            for (int gi = a; gi < b; ++gi)
+            {
+                Group &g = groups[gi];
+                coarseSearchTemplate(lm_pyramid[lowest][0], sizes[lowest], T_at_level[lowest],
+                                     coarse_threshold, (*g.tps)[g.template_id], g.class_id,
+                                     g.template_id, g.cands);
+            }
+        });
+    }
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+        for (size_t k = 0; k < groups[gi].cands.size(); ++k) { (void)k; PROF_COUNT(cnt_coarse_hits); }
 
     // Funnel narrowing (opt-in, see setMaxCandidatesPerTemplate): keep only the
     // top-K scoring candidates per template. Match::operator< orders by score
@@ -1873,6 +1882,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     };
     if (cap > 0)
     {
+        PROF(t_cap, cap);
         parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
         {
             for (int gi = a; gi < b; ++gi)
@@ -1885,6 +1895,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // was capped above can never exceed the cap again - no second cap needed.)
     if (pyramid_levels > 2)
     {
+        PROF(t_inter, inter);
         parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
         {
             for (int gi = a; gi < b; ++gi)
@@ -1910,6 +1921,9 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     bool multi_refined = false;
     if (any)
     {
+        PROF(t_l0b, l0build);
+        for (size_t gi = 0; gi < groups.size(); ++gi)
+            for (size_t k = 0; k < groups[gi].cands.size(); ++k) { (void)k; PROF_COUNT(cnt_l0_cands); }
         const int border = 8 * T0;
         const int margin = 6; // quantization support radius (blur+sobel+vote) + 1
         int rx0 = INT_MAX, ry0 = INT_MAX, rx1 = INT_MIN, ry1 = INT_MIN;
@@ -1968,16 +1982,17 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             if (!mask.empty())
                 patch_mask = mask(Rect(tl0, psize0));
             LevelScratch &sc0 = g_level_scratch[0];
-            Ptr<ColorGradientPyramid> q0 = modality->process(patch, patch_mask, &sc0.grad);
+            Ptr<ColorGradientPyramid> q0;
+            { PROF(tg0, l0_grad); q0 = modality->process(patch, patch_mask, &sc0.grad); }
             Mat &quantized = sc0.quantized.get(psize0, CV_8U);
-            q0->quantize(quantized);
+            { PROF(tq0, l0_quant); q0->quantize(quantized); }
             // hysteresisGradient() zeroes the outer ring of the full image; reproduce
             // that wherever the real image border falls inside this patch.
             if (tl0.x == 0) quantized.col(0) = 0;
             if (tl0.y == 0) quantized.row(0) = 0;
             if (tl0.x + psize0.width == source.cols) quantized.col(psize0.width - 1) = 0;
             if (tl0.y + psize0.height == source.rows) quantized.row(psize0.height - 1) = 0;
-            quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
+            { PROF(tl0m, l0_lm); quantizedToLinearMemories(quantized, T0, lm0[0], &sc0); }
         }
         else
         {
@@ -2071,15 +2086,16 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                         Mat patch_mask;
                         if (!mask.empty())
                             patch_mask = mask(Rect(tl, psz));
-                        Ptr<ColorGradientPyramid> q0 = modality->process(patch, patch_mask, &sc0.grad);
+                        Ptr<ColorGradientPyramid> q0;
+                        { PROF(tmg, l0_grad); q0 = modality->process(patch, patch_mask, &sc0.grad); }
                         Mat &quantized = sc0.quantized.get(psz, CV_8U);
-                        q0->quantize(quantized);
+                        { PROF(tmq, l0_quant); q0->quantize(quantized); }
                         if (tl.x == 0) quantized.col(0) = 0;
                         if (tl.y == 0) quantized.row(0) = 0;
                         if (tl.x + psz.width == source.cols) quantized.col(psz.width - 1) = 0;
                         if (tl.y + psz.height == source.rows) quantized.row(psz.height - 1) = 0;
                         LinearMemories lmj(8); // quantizedToLinearMemories fills lm[0..7]
-                        quantizedToLinearMemories(quantized, T0, lmj, &sc0);
+                        { PROF(tml, l0_lm); quantizedToLinearMemories(quantized, T0, lmj, &sc0); }
                         size_t mi = 0;
                         while (mi < j.members.size())
                         {
@@ -2118,10 +2134,11 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             if (!multi_refined)
             {
                 LevelScratch &sc0 = g_level_scratch[0];
-                Ptr<ColorGradientPyramid> q0 = modality->process(source, mask, &sc0.grad);
+                Ptr<ColorGradientPyramid> q0;
+                { PROF(tfg, l0_grad); q0 = modality->process(source, mask, &sc0.grad); }
                 Mat &quantized = sc0.quantized.get(source.size(), CV_8U);
-                q0->quantize(quantized);
-                quantizedToLinearMemories(quantized, T0, lm0[0], &sc0);
+                { PROF(tfq, l0_quant); q0->quantize(quantized); }
+                { PROF(tfl, l0_lm); quantizedToLinearMemories(quantized, T0, lm0[0], &sc0); }
             }
         }
     }
@@ -2131,6 +2148,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // Groups are independent; each refineLevel0() call keeps its candidate order.
     if (!multi_refined)
     {
+        PROF(t_l0r, l0ref);
         parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
         {
             for (int gi = a; gi < b; ++gi)
@@ -2149,9 +2167,12 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     }
 
     // Sort matches by similarity, and prune any duplicates introduced by pyramid refinement
-    std::sort(matches.begin(), matches.end());
-    std::vector<Match>::iterator new_end = std::unique(matches.begin(), matches.end());
-    matches.erase(new_end, matches.end());
+    {
+        PROF(t_sort, sortfin);
+        std::sort(matches.begin(), matches.end());
+        std::vector<Match>::iterator new_end = std::unique(matches.begin(), matches.end());
+        matches.erase(new_end, matches.end());
+    }
 
     // ICP SE(2) refinement (refine mode 2) is deliberately NOT done here:
     // match() returns every above-threshold match, before shm_find()'s NMS
@@ -2180,6 +2201,7 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
     int num_features = 0;
 
     {
+        PROF(t_sim, coarse_sim);
         const Template &templ = tp[lowest_start];
         num_features += static_cast<int>(templ.features.size());
 
@@ -2197,12 +2219,31 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
     // tiny compared to the number of hits it can produce, and growing the
     // candidate vector geometrically would move (string-carrying) Match objects
     // repeatedly for every template.
+    PROF(t_scan, coarse_scan);
+    // Gate as an integer compare: score(raw) = (raw*100.f)/(4*num_features) is
+    // non-decreasing in the raw sum (each feature contributes at most 4, so
+    // raw is in [0, 4*num_features]), hence "score > threshold" is a threshold
+    // on raw itself. raw_thr is found by binary search evaluating the original
+    // float expression O(log) times; the per-pixel test then needs no float
+    // arithmetic at all. Bit-identical: same predicate, same score expression.
+    const int max_raw = 4 * num_features;
+    const auto score_of = [num_features](int v) { return (v * 100.f) / (4 * num_features); };
+    int raw_thr = max_raw + 1; // nothing passes unless some raw clears the gate
+    {
+        int lo = 0, hi = max_raw;
+        while (lo <= hi)
+        {
+            const int mid = (lo + hi) / 2;
+            if (score_of(mid) > threshold) { raw_thr = mid; hi = mid - 1; }
+            else lo = mid + 1;
+        }
+    }
     int n_hits = 0;
     for (int r = 0; r < similarities.rows; ++r)
     {
         const ushort *row = similarities.ptr<ushort>(r);
         for (int c = 0; c < similarities.cols; ++c)
-            if ((row[c] * 100.f) / (4 * num_features) > threshold)
+            if (row[c] >= raw_thr)
                 ++n_hits;
     }
     if (n_hits > 0)
@@ -2214,10 +2255,9 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
         for (int c = 0; c < similarities.cols; ++c)
         {
             int raw_score = row[c];
-            float score = (raw_score * 100.f) / (4 * num_features);
-
-            if (score > threshold)
+            if (raw_score >= raw_thr)
             {
+                float score = score_of(raw_score);
                 int offset = lowest_T / 2 + (lowest_T % 2 - 1);
                 int x = c * lowest_T + offset;
                 int y = r * lowest_T + offset;

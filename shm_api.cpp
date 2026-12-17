@@ -1,4 +1,5 @@
 #define SHM_BUILDING_DLL
+#include "shm_prof.h" // before shm_api.h: that header opens extern "C"
 #include "shm_api.h"
 #include "line2Dup.h"
 #include "icp_refine.h"
@@ -10,6 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#ifdef SHM_PROFILE
+#include <cstdio>
+#endif
 #include <limits>
 #include <numeric>
 #include <map>
@@ -320,12 +324,18 @@ void shapeCheck(const cv::Mat &E, const cv::Mat &V, double acx, double acy,
     }
     const double hr2 = hr * hr, ar02 = ar0 * ar0, ar12 = ar1 * ar1;
     std::vector<uchar> hv; int64 na = 0, dark = 0; double sa = 0.0;
-    for (int r = 0; r < E.rows; ++r)
+    // Restrict the scan to the annulus bounding box: same pixels, same
+    // row-major order, so hv, the sums and the counts are bit-identical.
+    const int r0 = std::max(0, int(std::ceil(acy - ar1)));
+    const int r1 = std::min(E.rows - 1, int(std::floor(acy + ar1)));
+    const int c0 = std::max(0, int(std::ceil(acx - ar1)));
+    const int c1 = std::min(E.cols - 1, int(std::floor(acx + ar1)));
+    for (int r = r0; r <= r1; ++r)
     {
         const uchar *er = E.ptr<uchar>(r);
         const uchar *vr = V.ptr<uchar>(r);
         const double dy = r - acy;
-        for (int c = 0; c < E.cols; ++c)
+        for (int c = c0; c <= c1; ++c)
         {
             if (!vr[c])
                 continue;
@@ -421,12 +431,19 @@ double radialDrop(const cv::Mat &E, const cv::Mat &V, double cx, double cy,
 {
     const double c02 = core_r * core_r, o02 = o0 * o0, o12 = o1 * o1;
     int64 nc = 0, no = 0; double sc = 0.0, so = 0.0;
-    for (int r = 0; r < E.rows; ++r)
+    // Only pixels inside the outer band box can pass either radius test; the
+    // restricted row/col range visits the same pixels in the same row-major
+    // order, so the double sums are bit-identical to a full-patch scan.
+    const int r0 = std::max(0, int(std::ceil(cy - o1)));
+    const int r1 = std::min(E.rows - 1, int(std::floor(cy + o1)));
+    const int c0 = std::max(0, int(std::ceil(cx - o1)));
+    const int c1 = std::min(E.cols - 1, int(std::floor(cx + o1)));
+    for (int r = r0; r <= r1; ++r)
     {
         const uchar *er = E.ptr<uchar>(r);
         const uchar *vr = V.empty() ? nullptr : V.ptr<uchar>(r);
         const double dy = r - cy;
-        for (int c = 0; c < E.cols; ++c)
+        for (int c = c0; c <= c1; ++c)
         {
             if (vr && !vr[c])
                 continue;
@@ -449,6 +466,10 @@ double orientScoreAt(const cv::Mat &E, const RadialRef &ref, double cx, double c
 {
     if (ref.edx.empty())
         return std::numeric_limits<double>::infinity();
+    // Full-patch SIMD Sobel beats on-demand per-point gradients here: the
+    // template carries ~4k edge points (|grad| > 30), and cv::Sobel resolves
+    // the whole 86x88 patch vectorized in less time than a scalar loop spends
+    // visiting them one by one.
     cv::Mat gx, gy;
     cv::Sobel(E, gx, CV_32F, 1, 0, 3);
     cv::Sobel(E, gy, CV_32F, 0, 1, 3);
@@ -483,11 +504,22 @@ bool radialVerify(const cv::Mat &scene, const cv::Mat &E, const cv::Mat &V,
     const double thr = ref.drop_t - drop_margin;
     // Cheapest gate first: the Sobel-based orientation check only runs for
     // candidates whose drop already passed (flat confusers fail the drop).
-    if (radialDrop(E, V, acx, acy, core_r, o0, o1) >= thr &&
-        (orient_gate < 0.0 || orientScoreAt(E, ref, acx, acy) >= orient_gate))
-        return true;
+    {
+        double dropv;
+        { PROF(t_d, v_drop); dropv = radialDrop(E, V, acx, acy, core_r, o0, o1); }
+        if (dropv >= thr)
+        {
+            if (orient_gate < 0.0)
+                return true;
+            double ov;
+            { PROF(t_o, v_orient); ov = orientScoreAt(E, ref, acx, acy); }
+            if (ov >= orient_gate)
+                return true;
+        }
+    }
     if (snap_ncc <= 0.0)
         return false;
+    PROF(t_snap, v_snap);
     // NCC-max translation snap: warp a window around the pose onto the
     // template frame, locate the template's core crop by normalized
     // correlation, re-run both gates at the found centre.
@@ -1566,6 +1598,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
 {
     try
     {
+        PROF(t_tot, api_total);
         auto sp = lookup(handle);
         if (!sp)
         {
@@ -1616,7 +1649,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             class_ids.push_back(class_id);
         }
 
-        std::vector<line2Dup::Match> matches = inst->det.match(scene, min_score, class_ids);
+        std::vector<line2Dup::Match> matches;
+        { PROF(t_m, api_match); matches = inst->det.match(scene, min_score, class_ids); }
 
         struct Result
         {
@@ -1629,6 +1663,9 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         };
         std::vector<Result> results;
         results.reserve(matches.size());
+        std::vector<int> keep;
+        {
+        PROF(t_n, api_nms);
 
         for (size_t mi = 0; mi < matches.size(); ++mi)
         {
@@ -1667,7 +1704,6 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             scores_v[i] = float(results[i].score);
             rects_v[i] = results[i].rect;
         }
-        std::vector<int> keep;
         if (max_overlap > 0.f && !results.empty())
             keep = shm::nms_rotated(rects_v, scores_v, max_overlap);
         else
@@ -1678,6 +1714,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         // NMS kept indices are in best-first order already (nms processes best-first)
         std::sort(keep.begin(), keep.end(),
                   [&](int a, int b) { return results[size_t(a)].score > results[size_t(b)].score; });
+        }
 
         const int32_t n = std::min<int32_t>(int32_t(keep.size()), max_matches);
 
@@ -1689,6 +1726,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         // to the un-refined (parabolic) result (dangle stays 0).
         if (inst->det.refineMode() == 2)
         {
+            PROF(t_icp, api_icp);
             line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
             ip.max_corr_dist = inst->max_deformation;
             for (int32_t i = 0; i < n; ++i)
@@ -1703,6 +1741,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                 float dX = static_cast<float>(m.x) + m.dx;
                 float dY = static_cast<float>(m.y) + m.dy;
                 float dA = 0.f;
+                PROF_COUNT(cnt_icp);
                 if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip))
                 {
                     m.dx = dX - static_cast<float>(m.x);
@@ -1726,6 +1765,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         int32_t n_out = n;
         if (inst->verify_ncc || inst->verify_shape || inst->verify_radial)
         {
+            PROF(t_v, api_verify);
             std::map<std::pair<const ClassData *, std::pair<int, int>>, ShapeRef> refs;
             std::map<std::pair<const ClassData *, std::pair<int, int>>, RadialRef> rrefs;
             std::vector<int> passed;
@@ -1734,9 +1774,12 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             {
                 Result &r = results[size_t(keep[size_t(i)])];
                 cv::Mat E;
-                if (!r.cd || !r.ti ||
-                    !warpAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
-                                r.ti->anchor_x, r.ti->anchor_y, E))
+                PROF_COUNT(cnt_verify);
+                bool warp_ok = false;
+                if (r.cd && r.ti)
+                { PROF(t_w, v_warp); warp_ok = warpAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
+                                r.ti->anchor_x, r.ti->anchor_y, E); }
+                if (!r.cd || !r.ti || !warp_ok)
                 {
                     set_error("shm_find: pose verification unavailable: the model was loaded from a file "
                               "without template images; retrain and save with the current library");
@@ -1744,6 +1787,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                 }
                 if (inst->verify_ncc)
                 {
+                    PROF(t_nc, v_ncc);
                     const cv::Mat T = r.cd->tpl_img(r.cd->tpl_roi);
                     const cv::Mat V = r.cd->tpl_valid(r.cd->tpl_roi);
                     double ncc = 0.0;
@@ -1772,9 +1816,10 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                             it = refs.emplace(key, ref).first;
                         }
                         bool pass = true;
+                        { PROF(t_sh, v_shape);
                         shapeCheck(E, V, acx, acy, inst->shape_hole_r, inst->shape_ann_r0,
                                    inst->shape_ann_r1, it->second, inst->shape_hole_margin,
-                                   inst->shape_dark_margin, pass);
+                                   inst->shape_dark_margin, pass); }
                         if (!pass)
                             continue;
                     }
@@ -2043,5 +2088,62 @@ SHM_EXPORT int SHM_CALL shm_set_num_threads(int32_t n)
     line2Dup::setParallelism(n <= 0 ? 4 : n);
     return SHM_OK;
 }
+
+#ifdef SHM_PROFILE
+/* Phase-profile dump (shm_prof diagnostic build only; absent from shm.dll).
+ * Prints accumulated wall time per instrumented phase, averaged per find(). */
+SHM_EXPORT void SHM_CALL shm_profile_reset(void)
+{
+    using namespace shmprof;
+    pyrdown.clear(); grad.clear(); quant.clear(); lm.clear();
+    l0_grad.clear(); l0_quant.clear(); l0_lm.clear();
+    coarse.clear(); coarse_sim.clear(); coarse_scan.clear();
+    cap.clear(); inter.clear(); l0build.clear(); l0ref.clear(); sortfin.clear();
+    match_total.clear(); finds.clear();
+    cnt_coarse_hits.clear(); cnt_l0_cands.clear();
+    api_match.clear(); api_nms.clear(); api_icp.clear(); api_verify.clear(); api_total.clear();
+    cnt_icp.clear(); cnt_verify.clear();
+    icp_setup.clear(); icp_corr.clear();
+    icp_win.clear(); icp_sincos.clear();
+    cnt_icp_vec.clear(); cnt_icp_scalar.clear();
+    cnt_icp_iters.clear(); cnt_icp_feat.clear();
+    v_warp.clear(); v_ncc.clear(); v_shape.clear(); v_drop.clear(); v_orient.clear(); v_snap.clear();
+}
+
+SHM_EXPORT void SHM_CALL shm_profile_dump(void)
+{
+    using namespace shmprof;
+    const double f = (double)(finds.get() ? finds.get() : 1);
+    const double us = 1e-3; // ns -> us
+    printf("\n=== shm phase profile (%lld finds) ===\n", finds.get());
+    printf("shm_find total          %8.2f us\n", api_total.get() * us / f);
+    printf("  det.match total       %8.2f us\n", api_match.get() * us / f);
+    printf("    pyrdown (levels)    %8.2f us\n", pyrdown.get() * us / f);
+    printf("    gradient (levels)   %8.2f us\n", grad.get() * us / f);
+    printf("    quantize (levels)   %8.2f us\n", quant.get() * us / f);
+    printf("    lin-mem (levels)    %8.2f us\n", lm.get() * us / f);
+    printf("    phase1 coarse       %8.2f us   [sim %7.2f scan %7.2f]\n",
+           coarse.get() * us / f, coarse_sim.get() * us / f, coarse_scan.get() * us / f);
+    printf("    cap K               %8.2f us\n", cap.get() * us / f);
+    printf("    phase2 inter-ref    %8.2f us\n", inter.get() * us / f);
+    printf("    phase3 l0 build     %8.2f us   [grad %7.2f quant %7.2f lm %7.2f]\n",
+           l0build.get() * us / f, l0_grad.get() * us / f, l0_quant.get() * us / f, l0_lm.get() * us / f);
+    printf("    phase4 l0 refine    %8.2f us\n", l0ref.get() * us / f);
+    printf("    final sort/unique   %8.2f us\n", sortfin.get() * us / f);
+    printf("  nms + result build    %8.2f us\n", api_nms.get() * us / f);
+    printf("  icp refine            %8.2f us   [setup %6.2f corr %8.2f sincos %7.2f]\n",
+           api_icp.get() * us / f, icp_setup.get() * us / f, icp_corr.get() * us / f,
+           icp_sincos.get() * us / f);
+    printf("  verify (ncc/shape/rad)%8.2f us\n", api_verify.get() * us / f);
+    printf("    warp %6.2f ncc %6.2f shape %6.2f drop %6.2f orient %6.2f snap %6.2f\n",
+           v_warp.get() * us / f, v_ncc.get() * us / f, v_shape.get() * us / f,
+           v_drop.get() * us / f, v_orient.get() * us / f, v_snap.get() * us / f);
+    printf("counts/find: coarse-hits %.1f  l0-cands %.1f  icp %.1f  verify %.1f  icp-iters %.1f  icp-feats %.1f  vec %.1f scalar %.1f\n",
+           cnt_coarse_hits.get() / f, cnt_l0_cands.get() / f,
+           cnt_icp.get() / f, cnt_verify.get() / f, cnt_icp_iters.get() / f,
+           cnt_icp_feat.get() / f, cnt_icp_vec.get() / f, cnt_icp_scalar.get() / f);
+    fflush(stdout);
+}
+#endif
 
 } // extern "C"
