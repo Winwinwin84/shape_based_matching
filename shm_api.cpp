@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <map>
 #include <memory>
@@ -60,6 +61,14 @@ struct Instance
     float shape_hole_r = 0.f;     // region radii, template px (0 = unset; required when enabling)
     float shape_ann_r0 = 0.f;
     float shape_ann_r1 = 0.f;
+    int verify_radial = 0;          // radial-falloff verification: 0 off (see shm_set_verify_radial)
+    float radial_drop_margin = 10.f;  // gray-level tolerance on the core-vs-outer drop deficit
+    float radial_core_r = 0.f;      // region radii, template px (required when enabling)
+    float radial_out_r0 = 0.f;
+    float radial_out_r1 = 0.f;
+    float radial_snap_ncc = 0.f;    // >0: NCC-max translation snap on failures, gate on snap NCC
+    float radial_snap_rad = 16.f;   // snap search radius, scene px
+    float radial_orient_gate = -1.f; // edge-orientation gate in [-1,1]; < 0 = off
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -236,17 +245,27 @@ void nccFromPatch(const cv::Mat &E, const cv::Mat &T, const cv::Mat &V, double &
  * itself, so the check adapts to any part with a distinct interior. */
 struct ShapeRef
 {
-    double contrast_t;  // mean(hole) - mean(annulus) on the template
+    double contrast_t;  // p25(hole) - mean(annulus) on the template
     double ann_thr_t;   // annulus mean + 40 gray levels: "dark" cutoff
     double dark_t;      // fraction of template annulus below ann_thr_t
     bool   ok;          // false when the annulus region has too few valid pixels
 };
 
+/* 25th percentile of a small pixel set (nth_element; deterministic). The hole
+ * must be bright THROUGHOUT: a mean would be fooled by a bright slot crossing
+ * an otherwise dark blob, the 25th percentile is not. */
+double p25_of(std::vector<uchar> &v)
+{
+    const size_t k = v.size() / 4;
+    std::nth_element(v.begin(), v.begin() + k, v.end());
+    return double(v[k]);
+}
+
 void shapeRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
                 double hr, double ar0, double ar1, ShapeRef &ref)
 {
     const double hr2 = hr * hr, ar02 = ar0 * ar0, ar12 = ar1 * ar1;
-    int64 nh = 0, na = 0; double sh = 0.0, sa = 0.0;
+    std::vector<uchar> hv; int64 na = 0; double sa = 0.0;
     for (int r = 0; r < T.rows; ++r)
     {
         const uchar *tr = T.ptr<uchar>(r);
@@ -258,16 +277,16 @@ void shapeRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
                 continue;
             const double dx = c - acx, d2 = dx * dx + dy * dy;
             if (d2 <= hr2)
-                { ++nh; sh += tr[c]; }
+                hv.push_back(tr[c]);
             else if (d2 >= ar02 && d2 <= ar12)
                 { ++na; sa += tr[c]; }
         }
     }
-    ref.ok = nh >= 16 && na >= 16;
+    ref.ok = hv.size() >= 16 && na >= 16;
     if (!ref.ok)
         return;
-    const double hm = sh / double(nh), am = sa / double(na);
-    ref.contrast_t = hm - am;
+    const double am = sa / double(na);
+    ref.contrast_t = p25_of(hv) - am;
     ref.ann_thr_t = am + 40.0;
     int64 dark = 0;
     for (int r = 0; r < T.rows; ++r)
@@ -300,7 +319,7 @@ void shapeCheck(const cv::Mat &E, const cv::Mat &V, double acx, double acy,
         return;
     }
     const double hr2 = hr * hr, ar02 = ar0 * ar0, ar12 = ar1 * ar1;
-    int64 nh = 0, na = 0, dark = 0; double sh = 0.0, sa = 0.0;
+    std::vector<uchar> hv; int64 na = 0, dark = 0; double sa = 0.0;
     for (int r = 0; r < E.rows; ++r)
     {
         const uchar *er = E.ptr<uchar>(r);
@@ -312,7 +331,7 @@ void shapeCheck(const cv::Mat &E, const cv::Mat &V, double acx, double acy,
                 continue;
             const double dx = c - acx, d2 = dx * dx + dy * dy;
             if (d2 <= hr2)
-                { ++nh; sh += er[c]; }
+                hv.push_back(er[c]);
             else if (d2 >= ar02 && d2 <= ar12)
             {
                 ++na; sa += er[c];
@@ -321,15 +340,187 @@ void shapeCheck(const cv::Mat &E, const cv::Mat &V, double acx, double acy,
             }
         }
     }
-    if (nh < 16 || na < 16)
+    if (hv.size() < 16 || na < 16)
     {
         pass = true;
         return;
     }
-    const double contrast_c = sh / double(nh) - sa / double(na);
+    const double contrast_c = p25_of(hv) - sa / double(na);
     const double dark_c = double(dark) / double(na);
     pass = contrast_c >= ref.contrast_t - hole_margin &&
            dark_c >= ref.dark_t - dark_margin;
+}
+
+/* Template-relative radial-falloff reference (see shm_set_verify_radial):
+ * how much brighter the part core is than the background band around it,
+ * measured on the template itself. Also carries the template's own edge
+ * points (position + gradient, relative to the anchor) for the optional
+ * edge-orientation gate. */
+struct RadialRef
+{
+    double drop_t; // mean(core disk) - mean(outer band) on the template
+    bool   ok;
+    std::vector<float> edx, edy; // edge-point offsets from the anchor (grid px)
+    std::vector<float> egx, egy; // template gradient at those points
+    std::vector<float> einv;     // 1 / |gradient|
+};
+
+void radialRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
+                 double core_r, double o0, double o1, RadialRef &ref)
+{
+    const double c02 = core_r * core_r, o02 = o0 * o0, o12 = o1 * o1;
+    int64 nc = 0, no = 0; double sc = 0.0, so = 0.0;
+    for (int r = 0; r < T.rows; ++r)
+    {
+        const uchar *tr = T.ptr<uchar>(r);
+        const uchar *vr = V.ptr<uchar>(r);
+        const double dy = r - acy;
+        for (int c = 0; c < T.cols; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const double dx = c - acx, d2 = dx * dx + dy * dy;
+            if (d2 <= c02)
+                { ++nc; sc += tr[c]; }
+            else if (d2 >= o02 && d2 <= o12)
+                { ++no; so += tr[c]; }
+        }
+    }
+    ref.ok = nc >= 16 && no >= 16;
+    ref.drop_t = ref.ok ? sc / double(nc) - so / double(no) : 0.0;
+    cv::Mat gx, gy;
+    cv::Sobel(T, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(T, gy, CV_32F, 0, 1, 3);
+    for (int r = 0; r < T.rows; ++r)
+    {
+        const uchar *vr = V.ptr<uchar>(r);
+        const float *gr = gx.ptr<float>(r);
+        const float *gi = gy.ptr<float>(r);
+        for (int c = 0; c < T.cols; ++c)
+        {
+            if (!vr[c])
+                continue;
+            const float gxx = gr[c], gyy = gi[c];
+            const float mag = std::sqrt(gxx * gxx + gyy * gyy);
+            if (mag <= 30.f) // below the template's edge band: not a landmark
+                continue;
+            ref.edx.push_back(float(c - acx));
+            ref.edy.push_back(float(r - acy));
+            ref.egx.push_back(gxx);
+            ref.egy.push_back(gyy);
+            ref.einv.push_back(1.f / mag);
+        }
+    }
+}
+
+/* mean(core) - mean(outer band) of patch E around center (cx, cy); V empty =
+ * all pixels valid. Returns +inf (passes any gate) when the regions are too
+ * small to measure, mirroring shapeCheck's fail-open. */
+double radialDrop(const cv::Mat &E, const cv::Mat &V, double cx, double cy,
+                  double core_r, double o0, double o1)
+{
+    const double c02 = core_r * core_r, o02 = o0 * o0, o12 = o1 * o1;
+    int64 nc = 0, no = 0; double sc = 0.0, so = 0.0;
+    for (int r = 0; r < E.rows; ++r)
+    {
+        const uchar *er = E.ptr<uchar>(r);
+        const uchar *vr = V.empty() ? nullptr : V.ptr<uchar>(r);
+        const double dy = r - cy;
+        for (int c = 0; c < E.cols; ++c)
+        {
+            if (vr && !vr[c])
+                continue;
+            const double dx = c - cx, d2 = dx * dx + dy * dy;
+            if (d2 <= c02)
+                { ++nc; sc += er[c]; }
+            else if (d2 >= o02 && d2 <= o12)
+                { ++no; so += er[c]; }
+        }
+    }
+    if (nc < 16 || no < 16)
+        return std::numeric_limits<double>::infinity();
+    return sc / double(nc) - so / double(no);
+}
+
+/* Mean cosine between the candidate's gradient vectors and the template's at
+ * the template's own edge points, sampled around (cx, cy) in patch E. +inf
+ * when there is nothing to compare (check passes). */
+double orientScoreAt(const cv::Mat &E, const RadialRef &ref, double cx, double cy)
+{
+    if (ref.edx.empty())
+        return std::numeric_limits<double>::infinity();
+    cv::Mat gx, gy;
+    cv::Sobel(E, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(E, gy, CV_32F, 0, 1, 3);
+    double sum = 0.0; int n = 0;
+    for (size_t i = 0; i < ref.edx.size(); ++i)
+    {
+        const int px = int(std::lround(cx + ref.edx[i]));
+        const int py = int(std::lround(cy + ref.edy[i]));
+        if (px < 0 || py < 0 || px >= E.cols || py >= E.rows)
+            continue;
+        const float gxx = gx.at<float>(py, px), gyy = gy.at<float>(py, px);
+        const double mag = std::sqrt(double(gxx) * gxx + double(gyy) * gyy);
+        sum += double(gxx * ref.egx[i] + gyy * ref.egy[i]) * ref.einv[i] / std::max(mag, 1e-6);
+        ++n;
+    }
+    return n ? sum / n : std::numeric_limits<double>::infinity();
+}
+
+/* Full radial verification for one candidate (see shm_set_verify_radial):
+ * drop + optional orientation gate at the reported pose; on failure an
+ * NCC-max translation snap is attempted and the gates re-run at the snapped
+ * centre, moving (x, y) on success. Returns false to reject. */
+bool radialVerify(const cv::Mat &scene, const cv::Mat &E, const cv::Mat &V,
+                  const ClassData &cd, const RadialRef &ref,
+                  double acx, double acy, double &x, double &y,
+                  double angle, double scale, double drop_margin,
+                  double core_r, double o0, double o1,
+                  double snap_ncc, double snap_rad, double orient_gate)
+{
+    if (!ref.ok)
+        return true;
+    const double thr = ref.drop_t - drop_margin;
+    const double orient = orient_gate >= 0.0 ? orientScoreAt(E, ref, acx, acy) : 1.0;
+    if (radialDrop(E, V, acx, acy, core_r, o0, o1) >= thr && orient >= orient_gate)
+        return true;
+    if (snap_ncc <= 0.0)
+        return false;
+    // NCC-max translation snap: warp a window around the pose onto the
+    // template frame, locate the template's core crop by normalized
+    // correlation, re-run both gates at the found centre.
+    const int half = int(std::lround(o1));
+    const int side = 2 * half + 2 * int(std::lround(snap_rad));
+    const cv::Mat T = cd.tpl_img(cd.tpl_roi);
+    const int cx = int(std::lround(acx)), cy = int(std::lround(acy));
+    if (cx - half < 0 || cy - half < 0 || cx + half >= T.cols || cy + half >= T.rows)
+        return false;
+    const cv::Mat core = T(cv::Rect(cx - half, cy - half, 2 * half + 1, 2 * half + 1));
+    const double a = angle * CV_PI / 180.0;
+    const double al = scale * std::cos(a), be = scale * std::sin(a);
+    const double bc = side / 2.0; // anchor lands at the window centre
+    cv::Mat M(2, 3, CV_64F);
+    M.at<double>(0, 0) = al; M.at<double>(0, 1) = be;  M.at<double>(0, 2) = x - (al * bc + be * bc);
+    M.at<double>(1, 0) = -be; M.at<double>(1, 1) = al; M.at<double>(1, 2) = y - (-be * bc + al * bc);
+    cv::Mat W;
+    cv::warpAffine(scene, W, M, cv::Size(side, side), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
+                   cv::BORDER_REPLICATE);
+    cv::Mat corr;
+    cv::matchTemplate(W, core, corr, cv::TM_CCOEFF_NORMED);
+    double max_v = 0.0;
+    cv::Point max_l;
+    cv::minMaxLoc(corr, nullptr, &max_v, nullptr, &max_l);
+    if (max_v < snap_ncc)
+        return false;
+    const double ncx = max_l.x + half, ncy = max_l.y + half;
+    if (radialDrop(W, cv::Mat(), ncx, ncy, core_r, o0, o1) < thr)
+        return false;
+    if (orient_gate >= 0.0 && orientScoreAt(W, ref, ncx, ncy) < orient_gate)
+        return false;
+    const double gx = ncx - bc, gy = ncy - bc;
+    x += al * gx + be * gy;
+    y += -be * gx + al * gy;
+    return true;
 }
 } // namespace
 
@@ -668,6 +859,68 @@ SHM_EXPORT int SHM_CALL shm_set_verify_shape(ShmHandle handle, int32_t enable,
     catch (...)
     {
         set_error("shm_set_verify_shape: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
+                                              float drop_margin, float snap_ncc,
+                                              float core_r, float out_r0, float out_r1,
+                                              float snap_radius, float orient_gate)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_verify_radial: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (enable != 0 && enable != 1)
+        {
+            set_error("shm_set_verify_radial: enable must be 0 or 1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(drop_margin >= 0.f))
+        {
+            set_error("shm_set_verify_radial: drop_margin must be >= 0");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(snap_ncc >= 0.f && snap_ncc <= 1.f))
+        {
+            set_error("shm_set_verify_radial: snap_ncc must be in [0,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!(orient_gate < 0.f || orient_gate <= 1.f))
+        {
+            set_error("shm_set_verify_radial: orient_gate must be < 0 (off) or in [0,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (enable && !(core_r > 0.f && core_r < out_r0 && out_r0 < out_r1))
+        {
+            set_error("shm_set_verify_radial: require 0 < core_r < out_r0 < out_r1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (enable && snap_ncc > 0.f && !(snap_radius >= 1.f && snap_radius <= 64.f))
+        {
+            set_error("shm_set_verify_radial: snap_radius must be in [1,64] when snapping");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->verify_radial = enable;
+        inst->radial_drop_margin = drop_margin;
+        inst->radial_snap_ncc = snap_ncc;
+        inst->radial_core_r = core_r;
+        inst->radial_out_r0 = out_r0;
+        inst->radial_out_r1 = out_r1;
+        inst->radial_snap_rad = snap_radius;
+        inst->radial_orient_gate = orient_gate;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_verify_radial: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -1062,6 +1315,14 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
            << "shape_hole_r" << inst->shape_hole_r
            << "shape_ann_r0" << inst->shape_ann_r0
            << "shape_ann_r1" << inst->shape_ann_r1
+           << "verify_radial" << inst->verify_radial
+           << "radial_drop_margin" << inst->radial_drop_margin
+           << "radial_snap_ncc" << inst->radial_snap_ncc
+           << "radial_core_r" << inst->radial_core_r
+           << "radial_out_r0" << inst->radial_out_r0
+           << "radial_out_r1" << inst->radial_out_r1
+           << "radial_snap_rad" << inst->radial_snap_rad
+           << "radial_orient_gate" << inst->radial_orient_gate
            << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
@@ -1153,6 +1414,27 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
             !(inst->shape_hole_r > 0.f && inst->shape_hole_r < inst->shape_ann_r0 &&
               inst->shape_ann_r0 < inst->shape_ann_r1))
             inst->verify_shape = 0;
+        // Radial verification configuration (older files lack these fields)
+        cv::FileNode vr2 = fs["verify_radial"];
+        inst->verify_radial = vr2.empty() ? 0 : static_cast<int>(vr2);
+        cv::FileNode rdm = fs["radial_drop_margin"];
+        inst->radial_drop_margin = rdm.empty() ? 10.f : static_cast<float>(rdm);
+        cv::FileNode rsn = fs["radial_snap_ncc"];
+        inst->radial_snap_ncc = rsn.empty() ? 0.f : static_cast<float>(rsn);
+        cv::FileNode rcr = fs["radial_core_r"];
+        inst->radial_core_r = rcr.empty() ? 0.f : static_cast<float>(rcr);
+        cv::FileNode rr0 = fs["radial_out_r0"];
+        inst->radial_out_r0 = rr0.empty() ? 0.f : static_cast<float>(rr0);
+        cv::FileNode rr1 = fs["radial_out_r1"];
+        inst->radial_out_r1 = rr1.empty() ? 0.f : static_cast<float>(rr1);
+        cv::FileNode rsr = fs["radial_snap_rad"];
+        inst->radial_snap_rad = rsr.empty() ? 16.f : static_cast<float>(rsr);
+        cv::FileNode rog = fs["radial_orient_gate"];
+        inst->radial_orient_gate = rog.empty() ? -1.f : static_cast<float>(rog);
+        if (inst->verify_radial &&
+            !(inst->radial_core_r > 0.f && inst->radial_core_r < inst->radial_out_r0 &&
+              inst->radial_out_r0 < inst->radial_out_r1))
+            inst->verify_radial = 0;
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -1411,11 +1693,14 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         // gate, optionally rescore to ncc*100 and re-sort. shm_set_verify_shape:
         // template-relative interior-structure check (hole/annulus contrast and
         // annulus dark fraction) that rejects ring-vs-blob style confusers.
-        // Both share one scene->template warp per candidate.
+        // shm_set_verify_radial: template-relative radial-falloff check with an
+        // optional NCC-max translation snap. All share one scene->template warp
+        // per candidate.
         int32_t n_out = n;
-        if (inst->verify_ncc || inst->verify_shape)
+        if (inst->verify_ncc || inst->verify_shape || inst->verify_radial)
         {
             std::map<std::pair<const ClassData *, std::pair<int, int>>, ShapeRef> refs;
+            std::map<std::pair<const ClassData *, std::pair<int, int>>, RadialRef> rrefs;
             std::vector<int> passed;
             passed.reserve(size_t(n));
             for (int32_t i = 0; i < n; ++i)
@@ -1441,7 +1726,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                     if (inst->verify_rescore)
                         r.score = std::max(0.0, std::min(100.0, ncc * 100.0));
                 }
-                if (inst->verify_shape)
+                if (inst->verify_shape || inst->verify_radial)
                 {
                     const cv::Mat V = r.cd->tpl_valid(r.cd->tpl_roi);
                     const double acx = r.ti->anchor_x - r.cd->tpl_roi.x;
@@ -1449,20 +1734,42 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                     auto key = std::make_pair(
                         static_cast<const ClassData *>(r.cd),
                         std::make_pair(int(std::lround(acx * 16)), int(std::lround(acy * 16))));
-                    auto it = refs.find(key);
-                    if (it == refs.end())
+                    if (inst->verify_shape)
                     {
-                        ShapeRef ref;
-                        shapeRefOf(r.cd->tpl_img(r.cd->tpl_roi), V, acx, acy,
-                                   inst->shape_hole_r, inst->shape_ann_r0, inst->shape_ann_r1, ref);
-                        it = refs.emplace(key, ref).first;
+                        auto it = refs.find(key);
+                        if (it == refs.end())
+                        {
+                            ShapeRef ref;
+                            shapeRefOf(r.cd->tpl_img(r.cd->tpl_roi), V, acx, acy,
+                                       inst->shape_hole_r, inst->shape_ann_r0, inst->shape_ann_r1, ref);
+                            it = refs.emplace(key, ref).first;
+                        }
+                        bool pass = true;
+                        shapeCheck(E, V, acx, acy, inst->shape_hole_r, inst->shape_ann_r0,
+                                   inst->shape_ann_r1, it->second, inst->shape_hole_margin,
+                                   inst->shape_dark_margin, pass);
+                        if (!pass)
+                            continue;
                     }
-                    bool pass = true;
-                    shapeCheck(E, V, acx, acy, inst->shape_hole_r, inst->shape_ann_r0,
-                               inst->shape_ann_r1, it->second, inst->shape_hole_margin,
-                               inst->shape_dark_margin, pass);
-                    if (!pass)
-                        continue;
+                    if (inst->verify_radial)
+                    {
+                        auto it = rrefs.find(key);
+                        if (it == rrefs.end())
+                        {
+                            RadialRef ref;
+                            radialRefOf(r.cd->tpl_img(r.cd->tpl_roi), V, acx, acy,
+                                        inst->radial_core_r, inst->radial_out_r0,
+                                        inst->radial_out_r1, ref);
+                            it = rrefs.emplace(key, ref).first;
+                        }
+                        if (!radialVerify(scene, E, V, *r.cd, it->second, acx, acy,
+                                          r.x, r.y, r.angle, r.scale,
+                                          inst->radial_drop_margin, inst->radial_core_r,
+                                          inst->radial_out_r0, inst->radial_out_r1,
+                                          inst->radial_snap_ncc, inst->radial_snap_rad,
+                                          inst->radial_orient_gate))
+                            continue;
+                    }
                 }
                 passed.push_back(keep[size_t(i)]);
             }

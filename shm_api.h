@@ -391,9 +391,11 @@ SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
  * the closed dark annulus). Two template-relative checks run on the scene
  * patch sampled onto the template grid at the final pose (same warp as
  * shm_set_verify_ncc, so combining them costs little):
- *   contrast: mean(hole disk) - mean(annulus band). A candidate must show the
- *             template's own hole-vs-annulus contrast within hole_margin
- *             gray levels.
+ *   contrast: p25(hole disk) - mean(annulus band). The 25th percentile (not
+ *             the mean) is used so a bright slot crossing an otherwise dark
+ *             blob cannot fake a bright hole: most of the hole must be bright.
+ *             A candidate must show the template's own hole-vs-annulus contrast
+ *             within hole_margin gray levels.
  *   darkfrac: fraction of the annulus band darker than (template annulus
  *             mean + 40). A candidate must reach the template's own fraction
  *             within dark_margin.
@@ -414,6 +416,52 @@ SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
 SHM_EXPORT int SHM_CALL shm_set_verify_shape(ShmHandle handle, int32_t enable,
                                              float hole_margin, float dark_margin,
                                              float hole_r, float ann_r0, float ann_r1);
+
+/*
+ * Opt-in radial-falloff verification of the returned poses (opt-in; default
+ * off = bit-identical behaviour). Checks that the candidate reproduces the
+ * template's own brightness step from part to background: a part that sits
+ * brighter than its surroundings must stay brighter, by the same margin. This
+ * rejects flat textured confusers and blobs whose edges happen to line up
+ * with the template's but whose surround is wrong (the confuser class that
+ * survives NCC and shm_set_verify_shape because their interior is similar).
+ * Runs on the same scene->template warp as shm_set_verify_ncc/shape.
+ *   enable      0 = off (default). 1 = on: failing candidates are dropped.
+ *   drop_margin gray-level tolerance, >= 0: the candidate's drop may fall this
+ *               far below the template's own drop. Typical 8..12.
+ *   core_r, out_r0, out_r1
+ *               region radii in TEMPLATE pixels, centered on the template
+ *               anchor: core = disk r <= core_r (the part), background band =
+ *               out_r0 <= r <= out_r1 (must be outside the part). Require
+ *               0 < core_r < out_r0 < out_r1, and out_r1 inside the template.
+ *   snap_ncc    0 = pure gate. > 0 (in (0,1]): when a candidate FAILS the drop
+ *               check, first try a translation snap: the scene is re-sampled
+ *               in a window around the pose, the template's core crop is
+ *               located by normalized correlation, and the drop is re-measured
+ *               at that spot; the candidate is kept (with its reported position
+ *               moved to the snapped centre) only if the correlation reaches
+ *               snap_ncc AND the re-measured drop passes. Recovers true parts
+ *               whose refined pose drifted a few px; 0.6..0.8 typical.
+ *   snap_radius snap search radius in scene px, [1,64]; 16 typical.
+ *   orient_gate edge-orientation gate in [-1,1]; < 0 = off. At the (possibly
+ *               snapped) centre the mean cosine between candidate and template
+ *               gradient vectors is computed over the template's own edge
+ *               pixels (|grad T| > 30); the candidate must reach orient_gate.
+ *               This is the PatMax-style discriminator: confusers whose edge
+ *               radii or shapes differ (a larger blob, a rounded rectangle)
+ *               have misaligned or missing gradients there even when their
+ *               gray appearance passes. 0.10..0.20 typical on noisy scenes.
+ * Needs the training image like shm_set_verify_ncc. Last call wins;
+ * per-instance; values ARE stored in the model file and restored by
+ * shm_load(). Cost: one extra pass over the template ROI per candidate
+ * (~10 us) plus one Sobel (~30 us) when orient_gate >= 0; the snap path adds
+ * one warp + matchTemplate per failing candidate (~0.5 ms) and only runs
+ * when snap_ncc > 0.
+ */
+SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
+                                              float drop_margin, float snap_ncc,
+                                              float core_r, float out_r0, float out_r1,
+                                              float snap_radius, float orient_gate);
 
 #ifdef __cplusplus
 }

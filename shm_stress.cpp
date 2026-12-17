@@ -1392,6 +1392,91 @@ static void test_verify_shape()
     shm_destroy(h2);
 }
 
+// ---------------------------------------------------------------------------
+// Radial-falloff verification (shm_set_verify_radial)
+// ---------------------------------------------------------------------------
+static void test_verify_radial()
+{
+    printf("\n[verify] shm_set_verify_radial part-vs-flat-blob\n");
+    CHECK(shm_set_verify_radial(nullptr, 1, 10.f, 0.f, 16.f, 22.f, 30.f, 16.f, -1.f) == SHM_ERR_INVALID_HANDLE,
+          "radial: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_verify_radial(h, 2, 10.f, 0.f, 16.f, 22.f, 30.f, 16.f, -1.f) == SHM_ERR_INVALID_ARG,
+          "radial: enable=2 -> INVALID_ARG");
+    CHECK(shm_set_verify_radial(h, 1, -1.f, 0.f, 16.f, 22.f, 30.f, 16.f, -1.f) == SHM_ERR_INVALID_ARG,
+          "radial: drop_margin<0 -> INVALID_ARG");
+    CHECK(shm_set_verify_radial(h, 1, 10.f, 0.f, 24.f, 22.f, 30.f, 16.f, -1.f) == SHM_ERR_INVALID_ARG,
+          "radial: core_r>=out_r0 -> INVALID_ARG");
+    CHECK(shm_set_verify_radial(h, 1, 10.f, 0.5f, 16.f, 22.f, 30.f, 80.f, -1.f) == SHM_ERR_INVALID_ARG,
+          "radial: snap_radius>64 -> INVALID_ARG");
+    CHECK(shm_set_verify_radial(h, 1, 10.f, 0.f, 16.f, 22.f, 30.f, 16.f, 2.f) == SHM_ERR_INVALID_ARG,
+          "radial: orient_gate=2 -> INVALID_ARG");
+
+    // Synthetic scene (HSSM polarity: bright part on dark background): a
+    // bright disk r<=16 (the part, template source) and a larger flat gray
+    // disk r<=26 (confuser: similar gray appearance, wrong radial falloff
+    // and no edge at the template's edge radius).
+    cv::Mat sc(400, 400, CV_8U, cv::Scalar(40));
+    for (int y = 0; y < 400; ++y)
+        for (int x = 0; x < 400; ++x)
+        {
+            if (std::hypot(x - 100.0, y - 100.0) <= 16.0)
+                sc.at<uchar>(y, x) = 200;
+            if (std::hypot(x - 300.0, y - 300.0) <= 26.0)
+                sc.at<uchar>(y, x) = 120;
+        }
+    cv::Mat templ = sc(cv::Rect(100 - 40, 100 - 40, 80, 80)).clone();
+    shm_set_config(h, 2);
+    shm_set_refine(h, 2);
+    shm_set_feature_sensitivity(h, 25.f, 3);
+    shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0, 0, 1, 0, 0, 0, 128, "p");
+    FindResult base = do_find(h, sc, "p", 15.f, 16, 0.5f);
+    CHECK(base.count >= 1, "radial: baseline finds the part");
+    bool part0 = false, blob0 = false;
+    for (int i = 0; i < base.count; ++i)
+    {
+        if (std::hypot(base.x[i] - 100.0, base.y[i] - 100.0) <= 3.0)
+            part0 = true;
+        if (std::hypot(base.x[i] - 300.0, base.y[i] - 300.0) <= 25.0)
+            blob0 = true;
+    }
+    CHECK(part0, "radial: baseline finds the part first");
+
+    // Loose margins must be bit-identical to baseline.
+    shm_set_verify_radial(h, 1, 10000.f, 0.f, 16.f, 22.f, 30.f, 16.f, -1.f);
+    FindResult loose = do_find(h, sc, "p", 15.f, 16, 0.5f);
+    CHECK(same_result(base, loose), "radial: loose margins bit-identical to baseline");
+
+    // Tight margins: part survives (it IS the template), flat blob must not.
+    shm_set_verify_radial(h, 1, 10.f, 0.6f, 16.f, 22.f, 30.f, 16.f, 0.1f);
+    FindResult strict = do_find(h, sc, "p", 15.f, 16, 0.5f);
+    bool part_kept = false, blob_kept = false;
+    for (int i = 0; i < strict.count; ++i)
+    {
+        if (std::hypot(strict.x[i] - 100.0, strict.y[i] - 100.0) <= 3.0)
+            part_kept = true;
+        if (std::hypot(strict.x[i] - 300.0, strict.y[i] - 300.0) <= 25.0)
+            blob_kept = true;
+    }
+    CHECK(part_kept, "radial: true part kept by tight margins");
+    if (blob0)
+        CHECK(!blob_kept, "radial: flat blob confuser rejected");
+    else
+        printf("    (blob not matched at baseline; rejection check skipped)\n");
+
+    // Save/load persists the radial config (runtime settings re-applied).
+    shm_save(h, "shm_stress_radial.yml");
+    shm_destroy(h);
+    ShmHandle h2 = shm_create();
+    shm_set_refine(h2, 2);
+    shm_set_feature_sensitivity(h2, 25.f, 3);
+    CHECK(shm_load(h2, "shm_stress_radial.yml") == SHM_OK, "radial: save/load succeeds");
+    FindResult lb = do_find(h2, sc, "p", 15.f, 16, 0.5f);
+    CHECK(same_result(strict, lb), "radial: loaded model reproduces verified results");
+    shm_destroy(h2);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1433,6 +1518,7 @@ int main(int argc, char **argv)
     test_auto_contrast(scene, templ);
     test_verify_ncc(scene, templ);
     test_verify_shape();
+    test_verify_radial();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
