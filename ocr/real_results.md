@@ -298,10 +298,29 @@ rec data-ceiling issue, not a splitter issue.
 
 Metric note: for multi-line markings, "exact" (one line == full code) is
 unreachable by construction; **concat** is the honest full-code-read metric.
-Concat 6/33 with the splitter; the near-misses are 1 phantom char away.
-C++ integration (split stage in `ocr_read.cpp` + `exp_line_h` per product in
-the manifest) is the identified next step; not shipped yet (needs the prior
-plumbed + rebuild + idle re-eval).
+
+**C++ port (shipped, opt-in).** Implemented in `ocr_read.cpp` as a
+`split_lines` manifest flag (**default false** → the tagged synthetic release
+path is byte-identical, no regression risk; only the real-domain package sets
+it true). The C++ version derives the line-height prior **per-image from its own
+boxes** (median height of clearly-wide boxes; no per-product config needed):
+split a box when height ≥ 1.6× that, else if no single-line reference exists
+and the box is taller than wide, split into 2 at the deepest valley. Result
+(idle CPU, `pkg_mix3` + ft3, via `shm_ocr_read`):
+
+| Metric (33 imgs) | split off | **split on (C++)** |
+|---|---|---|
+| exact | 5 | 5 |
+| concat (all lines == code) | 5 | **9** |
+| contains | 5 | **10** |
+| latency med / p95 | 11.0 / 16.6 ms | 15.2 / 77.7 ms |
+
+4 AHOK images now read clean `['AH','OK']` → concat match (plus 5 V). Honest
+limits: (a) exact stays 5 — a multi-line code can never match as a single line,
+so **concat is the honest full-code metric** (9/33); (b) ASI stays 2-band (the
+product-agnostic prior can't infer 3 lines without product config, so `019`+
+`889` merge and misread); (c) split adds rec calls → p95 rises to ~78 ms on
+multi-line images. Opt-in flag keeps the latency-sensitive default path fast.
 
 ## 7. Context: synthetic acceptance (pre-release, for reference)
 

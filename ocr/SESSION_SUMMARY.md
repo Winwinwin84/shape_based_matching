@@ -16,9 +16,9 @@ The recognizer's dot-matrix misreads were the OCR bottleneck. The fix was
 |---|---|---|
 | Real-strip exact (83 manual crops) | 29/83 (CER 0.366) | **60/83 (CER 0.106)** |
 | Pipeline exact (33 real imgs, dll) | 2/33 | **5/33** |
-| Pipeline concat (all lines == code) | 2/33 | 5/33 → **6/33** w/ splitter |
-| Pipeline contains (33) | 5/33 | 5/33 → **10/33** w/ splitter |
-| OCR latency (idle CPU, med/p95) | 13.3 / 18.0 ms | **10.6 / 18.0 ms** |
+| Pipeline concat (all lines == code) | 2/33 | **9/33** (C++ splitter) |
+| Pipeline contains (33) | 5/33 | **10/33** (C++ splitter) |
+| OCR latency (idle CPU, med/p95) | 13.3 / 18.0 ms | **11.0 / 16.6 ms** (split off) |
 | Synth hold CER (no-regression gate) | 0.0532 | 0.0533 ✅ |
 
 VDM targets remain open: OCR 2.5 ms (now 10.6), and exact ≥8/33 (P2 gate) —
@@ -79,23 +79,27 @@ Two dead ends first: det real labels were *already* per-line quads (AHOK AH/OK
 are ~2 px apart → DB blobs fuse at 320 px input); and raising det input to
 448/576 does NOT split cleanly — it over-fragments (AHOK 1 box → 5–16 boxes).
 The working splitter: split a box ONLY when height ≥ 1.6× the expected line
-height (median per-line quad height — a legitimate inspection prior), at the
-k−1 deepest ink valleys, ink-trim each band, rec each. With ft3:
+height, at the k−1 deepest ink valleys, ink-trim each band, rec each. With ft3
+(Python, annotation prior): concat 5→6, contains 5→10.
 
-| Metric (33 imgs) | no split | + split |
+**Ported to C++ (shipped, opt-in).** `ocr_read.cpp` gains a `split_lines`
+manifest flag (**default false** → tagged synthetic release path byte-identical,
+zero regression risk). The C++ prior is **per-image** (median height of the
+image's own clearly-wide boxes; no per-product config). Result via `shm_ocr_read`
+(idle CPU):
+
+| Metric (33 imgs) | split off | **split on (C++)** |
 |---|---|---|
-| exact (one line == code) | 5 | 5 |
-| concat (all lines == code) | 5 | **6** |
+| exact | 5 | 5 |
+| concat (all lines == code) | 5 | **9** |
 | contains | 5 | **10** |
+| latency med / p95 | 11.0 / 16.6 ms | 15.2 / 77.7 ms |
 
-Reads are now largely correct: `['AH','OK']`, `['AZI','149','229']`,
-`['ASI','019','890']` appear cleanly. Residual blocker = rec phantom chars on
-split bands (`OK9`, `8900`, `O19` for `019`) — a dot-matrix rec data ceiling.
-**Metric note:** for multi-line markings "exact" (one line == full code) is
-unreachable by construction; **concat** is the honest full-code-read metric
-(6/33 with split, near-misses are 1 phantom char away). C++ integration is the
-next step (split stage in `ocr_read.cpp` + per-product `exp_line_h` in the
-manifest), not yet shipped.
+4 AHOK images read clean `['AH','OK']` → concat match (plus 5 V). Honest limits:
+exact stays 5 (multi-line can't single-match → **concat is the honest metric**,
+9/33); ASI stays 2-band (product-agnostic prior can't infer 3 lines); split adds
+rec calls so p95 rises to ~78 ms on multi-line images (opt-in keeps the default
+fast path). Reads are now largely correct: `['AH','OK']`, `['AZI','149','229']`.
 
 ## 3. Honest caveats (attach to any number above)
 
@@ -112,22 +116,27 @@ manifest), not yet shipped.
 
 ## 4. Next actions (in priority order)
 
-1. **Ship the line-split to C++** (`ocr_read.cpp` + per-product `exp_line_h`
-   prior in the manifest) — validated in Python (contains 5→10, concat 5→6),
-   the biggest remaining OCR lever. Then idle re-eval.
+1. **Per-product line-height prior** (optional manifest `exp_line_h`) so ASI
+   splits into 3 bands (currently 2 with the product-agnostic prior) → would
+   lift ASI concat. Needs the product id plumbed to `shm_ocr_read` or a
+   per-layout package.
 2. **Beat the rec phantom-char ceiling** (round 5): train on the split-band
-   distribution + more dot-matrix variety (O/0, trailing-char hard negatives).
+   distribution + O/0 hard negatives → fixes `OK9`/`8900`/`O19` near-misses.
 3. **Contrastive embed fine-tune** on real strips + dot-matrix synth → OCV ≥90%.
-4. **P1 latency**: det input 320→256/192 with measured recall tradeoff; rec
-   batching (one ORT call per image). det≈4.7 ms + rec≈1.0 ms measured; the
-   ~5 ms remainder is pre/post (warp/resize/contours) — profile before cutting.
-5. DM accuracy (WS-C learned sampler) — deferred per user, separate app anyway.
+4. **Splitter latency**: p95 78 ms on multi-line images (extra rec calls);
+   batch the split bands into one rec call to cut it.
+5. **P1 latency**: det input 320→256/192 with measured recall tradeoff; rec
+   batching. det≈4.7 ms + rec≈1.0 ms measured; ~5 ms is pre/post.
+6. DM accuracy (WS-C learned sampler) — deferred per user, separate app anyway.
 
 ## 5. New/changed files this session
 
 - `ocr/tools/synth_dotmatrix.py` — dot-matrix strip generator (offline).
 - `ocr/tools/make_detcrop_strips.py` — runtime-crop labeling (offline).
+- `ocr/ocr_read.cpp` / `ocr_read.h` — **line-split stage** (`split_lines` flag,
+  default off) + per-image line-height prior.
 - `ocr/train_rec/rec_ft3_report.txt`, `rec_ft4_report.txt` — SHA-pinned reports.
-- `ocr/real_results.md` — §6c–§6g (line-split, OCV, round 3/4, split2).
+- `ocr/real_results.md` — §6c–§6g (line-split, OCV, round 3/4, C++ splitter).
 - `ocr_status.md` — refreshed tables + next actions.
-- Commits: `d1216d6` (round 3 + docs), `c902826` (detcrop tool), + this batch.
+- Commits: `d1216d6` (round 3), `c902826` (detcrop tool), `57f2b24` (round 4 +
+  split validation), + C++ splitter (this batch).

@@ -46,6 +46,7 @@ struct Config
     int32_t min_box_px = 6;      /* ignore boxes with a side below this (px) */
     float box_thresh = 0.60f;    /* mean-prob filter on the box interior (PP-OCR style) */
     float unclip = 1.6f;         /* rect growth d = unclip * area / perimeter */
+    bool split_lines = false;    /* split merged multi-line boxes at ink valleys */
 
     /* rec stage */
     std::string rec_file = "chiprec.onnx";

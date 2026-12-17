@@ -60,6 +60,91 @@ bool crop_line(const cv::Mat &img, const Config &cfg, const float quad[8], cv::M
     *rw_out = rw_rec;
     return true;
 }
+
+/* Upright-warp a quad and return its smoothed ink row profile (for split). */
+void quad_ink_profile(const cv::Mat &img, const float q[8], cv::Mat &up,
+                      std::vector<double> &prof)
+{
+    float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]), std::hypot(q[4] - q[6], q[5] - q[7]));
+    float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]), std::hypot(q[2] - q[4], q[3] - q[5]));
+    int W = std::max(4, (int) std::lround(bw)), H = std::max(4, (int) std::lround(bh));
+    cv::Point2f src[4] {{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}};
+    cv::Point2f dst[4] {{0, 0}, {(float) W, 0}, {(float) W, (float) H}, {0, (float) H}};
+    cv::warpPerspective(img, up, cv::getPerspectiveTransform(src, dst), cv::Size(W, H));
+    cv::Mat g, th;
+    cv::cvtColor(up, g, cv::COLOR_BGR2GRAY);
+    cv::threshold(g, th, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    if (cv::countNonZero(th) > (int) (th.total() / 2)) // white = background -> invert
+        th = 255 - th;
+    std::vector<double> raw(H, 0.0);
+    for (int y = 0; y < H; y++)
+        raw[y] = cv::countNonZero(th.row(y));
+    prof.assign(H, 0.0);
+    for (int y = 0; y < H; y++)
+    {
+        double s = 0.0;
+        int n = 0;
+        for (int d = -1; d <= 1; d++)
+        {
+            int yy = y + d;
+            if (yy >= 0 && yy < H)
+                s += raw[yy], n++;
+        }
+        prof[y] = s / n;
+    }
+}
+
+/* Split a quad into horizontal line bands at ink valleys. exp_h is the expected
+ * single-line height (0 = unknown, fall back to aspect ratio). Returns the box
+ * unchanged when it is not a merged multi-line box. */
+void split_quad_bands(const cv::Mat &img, const float q[8], float exp_h,
+                      std::vector<std::array<float, 8>> &out)
+{
+    cv::Mat up;
+    std::vector<double> prof;
+    quad_ink_profile(img, q, up, prof);
+    const int H = up.rows, W = up.cols;
+    int k = 0;
+    if (exp_h > 8.0f && H >= 1.6f * exp_h)
+        k = std::max(2, (int) std::lround(H / exp_h));
+    else if (exp_h <= 8.0f && H > W) // no single-line reference: a taller-than-wide box = 2 lines
+        k = 2;
+    std::array<float, 8> whole {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
+    if (k < 2)
+    {
+        out.push_back(whole);
+        return;
+    }
+    std::vector<int> cuts {0};
+    for (int j = 1; j < k; j++)
+    {
+        int c0 = j * H / k;
+        int lo = std::max(1, c0 - H / (2 * k)), hi = std::min(H - 1, c0 + H / (2 * k));
+        int best = lo;
+        for (int y = lo; y < hi; y++)
+            if (prof[y] < prof[best])
+                best = y;
+        cuts.push_back(best);
+    }
+    cuts.push_back(H);
+    auto lerp = [](float ax, float ay, float bx, float by, float f) {
+        return std::array<float, 2> {ax + f * (bx - ax), ay + f * (by - ay)};
+    };
+    for (size_t i = 0; i + 1 < cuts.size(); i++)
+    {
+        int a = cuts[i], b = cuts[i + 1];
+        if (b - a < 12)
+            continue;
+        float f0 = (float) a / H, f1 = (float) b / H;
+        auto TL = lerp(q[0], q[1], q[6], q[7], f0);
+        auto TR = lerp(q[2], q[3], q[4], q[5], f0);
+        auto BR = lerp(q[2], q[3], q[4], q[5], f1);
+        auto BL = lerp(q[0], q[1], q[6], q[7], f1);
+        out.push_back({TL[0], TL[1], TR[0], TR[1], BR[0], BR[1], BL[0], BL[1]});
+    }
+    if (out.empty())
+        out.push_back(whole);
+}
 } // namespace
 
 std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
@@ -135,6 +220,13 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
                 cfg.rec_probs = j->boolean;
             else if (j && j->is_number())
                 cfg.rec_probs = j->number != 0;
+        }
+        {
+            const shm_ai::Json *j = oc->find("split_lines");
+            if (j && j->is_bool())
+                cfg.split_lines = j->boolean;
+            else if (j && j->is_number())
+                cfg.split_lines = j->number != 0;
         }
         if (!ok)
             return fail("ocr config: bad type for a key");
@@ -254,6 +346,38 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     }
     std::sort(boxes.begin(), boxes.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    /* ---- optional line-split stage (merged multi-line boxes) ---- */
+    if (cfg_.split_lines && boxes.size() >= 1)
+    {
+        /* expected single-line height = median height of clearly-wide boxes */
+        std::vector<float> hs;
+        for (const auto &e : boxes)
+        {
+            const float *q = e.second.data();
+            float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]),
+                                std::hypot(q[4] - q[6], q[5] - q[7]));
+            float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]),
+                                std::hypot(q[2] - q[4], q[3] - q[5]));
+            if (bw > 1.3f * bh)
+                hs.push_back(bh);
+        }
+        float exp_h = 0.0f;
+        if (!hs.empty())
+        {
+            std::sort(hs.begin(), hs.end());
+            exp_h = hs[hs.size() / 2];
+        }
+        std::vector<std::pair<float, std::array<float, 8>>> split_boxes;
+        for (const auto &e : boxes)
+        {
+            std::vector<std::array<float, 8>> subs;
+            split_quad_bands(img, e.second.data(), exp_h, subs);
+            for (auto &s : subs)
+                split_boxes.emplace_back(e.first, s);
+        }
+        boxes.swap(split_boxes);
+    }
 
     /* ---- recognition stage ---- */
     for (auto &entry : boxes)
