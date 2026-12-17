@@ -13,6 +13,7 @@ using namespace cv;
 
 #include <atomic>
 #include <thread>
+#include <immintrin.h>   // spread() uses AVX2 byte-OR when the build sets /arch:AVX2
 
 static std::atomic<int> g_parallelism{4};
 
@@ -634,53 +635,66 @@ void ColorGradient::write(FileStorage &fs) const
 *                                                                 Response maps                                                                                    *
 \****************************************************************************************/
 
-static void orUnaligned8u(const uchar *src, const int src_stride,
-                          uchar *dst, const int dst_stride,
-                          const int width, const int height)
-{
-    for (int r = 0; r < height; ++r)
-    {
-        int c = 0;
-
-        // not aligned, which will happen because we move 1 bytes a time for spreading
-        while (reinterpret_cast<unsigned long long>(src + c) % 16 != 0) {
-            dst[c] |= src[c];
-            c++;
-        }
-
-        // avoid out of bound when can't divid
-        // note: can't use c<width !!!
-        for (; c <= width-mipp::N<uint8_t>(); c+=mipp::N<uint8_t>()){
-            mipp::Reg<uint8_t> src_v((uint8_t*)src + c);
-            mipp::Reg<uint8_t> dst_v((uint8_t*)dst + c);
-
-            mipp::Reg<uint8_t> res_v = mipp::orb(src_v, dst_v);
-            res_v.store((uint8_t*)dst + c);
-        }
-
-        for(; c<width; c++)
-            dst[c] |= src[c];
-
-        // Advance to next row
-        src += src_stride;
-        dst += dst_stride;
-    }
-}
+// (orUnaligned8u removed: spread() no longer does one shifted OR per block offset)
 
 static void spread(const Mat &src, Mat &dst, int T)
 {
-    // Zero-initialize spread (OR'ed) image. create + setTo(0) == Mat::zeros,
-    // but create no-ops when dst already references the pooled buffer.
+    // dst(y,x) = bitwise OR of the T x T block of src that STARTS at (y,x); terms that
+    // fall outside the image contribute 0 (that is what the T*T shifted ORs did).
+    //
+    // The straightforward form is one shifted OR per block offset: T*T full-image passes
+    // (16 + 64 + 256 = 336 passes per find at T = 4/8/16). OR is associative and T is
+    // always a power of two here (T_at_level = 4<<l), so the same result comes from
+    // log2(T) doubling steps per axis: A_k(x) = A_{k-1}(x) | A_{k-1}(x + 2^(k-1)),
+    // which ORs 2^k consecutive terms. That is 2*log2(T) passes (4/6/8 instead of
+    // 16/64/256) and the output is byte-identical, not merely close.
+    //
+    // In-place is safe: each step writes index x and reads x+s (s>0), so with ascending
+    // traversal a written byte is never read again by this step - within a vector block
+    // both loads happen before the store, and the next block starts beyond what was
+    // written. Same argument per row for the vertical pass (row y reads row y+s).
     dst.create(src.size(), CV_8U);
-    dst.setTo(0);
+    src.copyTo(dst);
 
-    // Fill in spread gradient image (section 2.3)
-    for (int r = 0; r < T; ++r)
+    const int rows = src.rows;
+    const int cols = src.cols;
+
+    for (int s = 1; s < T; s <<= 1) // horizontal doubling
     {
-        for (int c = 0; c < T; ++c)
+        for (int r = 0; r < rows; ++r)
         {
-            orUnaligned8u(&src.at<unsigned char>(r, c), static_cast<const int>(src.step1()), dst.ptr(),
-                          static_cast<const int>(dst.step1()), src.cols - c, src.rows - r);
+            uchar *p = dst.ptr<uchar>(r);
+            int x = 0;
+#ifdef __AVX2__
+            for (; x + s + 32 <= cols; x += 32)
+            {
+                const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + x));
+                const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + x + s));
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(p + x), _mm256_or_si256(a, b));
+            }
+#endif
+            for (; x + s < cols; ++x)
+                p[x] |= p[x + s];
+        }
+    }
+
+    for (int s = 1; s < T; s <<= 1) // vertical doubling
+    {
+        for (int y = 0; y + s < rows; ++y)
+        {
+            uchar *p = dst.ptr<uchar>(y);
+            const uchar *q = dst.ptr<uchar>(y + s);
+            int x = 0;
+#ifdef __AVX2__
+            for (; x + 32 <= cols; x += 32)
+            {
+                const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + x));
+                const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + x));
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(p + x), _mm256_or_si256(a, b));
+            }
+#endif
+            for (; x < cols; ++x)
+                p[x] |= q[x];
         }
     }
 }
