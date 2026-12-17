@@ -1435,6 +1435,59 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
     }
 }
 
+// Accumulate the 16x16 local similarity map centered at `center` into
+// acc[256] (row-major, 32-byte aligned). Bit-identical to the previous
+// similarityLocal()/similarityLocal_64() + convertTo(CV_16U): the <64-feature
+// 8-bit path could never overflow (max 4*63 = 252 responses per pixel), so
+// 16-bit accumulation produces the same values for both paths. The map lives
+// in a stack buffer, eliminating the per-candidate Mat allocation.
+static inline void localSimilarity16(const std::vector<Mat> &linear_memories,
+                                     const Template &templ, Size size, int T,
+                                     Point center, ushort *acc)
+{
+    const int W = size.width / T;
+    const int offset_x = (center.x / T - 8) * T;
+    const int offset_y = (center.y / T - 8) * T;
+    const int nfeat = static_cast<int>(templ.features.size());
+#ifdef __AVX2__
+    const __m256i vz = _mm256_setzero_si256();
+    for (int k = 0; k < 16; ++k)
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(acc + 16 * k), vz);
+    for (int i = 0; i < nfeat; ++i)
+    {
+        const Feature &f = templ.features[i];
+        const int fx = f.x + offset_x;
+        const int fy = f.y + offset_y;
+        if (fx < 0 || fy < 0 || fx >= size.width || fy >= size.height)
+            continue;
+        const Mat &mg = linear_memories[f.label];
+        const uchar *base = mg.ptr<uchar>((fy % T) * T + (fx % T)) + (fy / T) * W + (fx / T);
+        for (int r = 0; r < 16; ++r)
+        {
+            const __m256i v = _mm256_cvtepu8_epi16(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(base + r * W)));
+            __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(acc + 16 * r));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(acc + 16 * r), _mm256_add_epi16(a, v));
+        }
+    }
+#else
+    memset(acc, 0, 256 * sizeof(ushort));
+    for (int i = 0; i < nfeat; ++i)
+    {
+        const Feature &f = templ.features[i];
+        const int fx = f.x + offset_x;
+        const int fy = f.y + offset_y;
+        if (fx < 0 || fy < 0 || fx >= size.width || fy >= size.height)
+            continue;
+        const Mat &mg = linear_memories[f.label];
+        const uchar *base = mg.ptr<uchar>((fy % T) * T + (fx % T)) + (fy / T) * W + (fx / T);
+        for (int r = 0; r < 16; ++r)
+            for (int c = 0; c < 16; ++c)
+                acc[16 * r + c] = ushort(acc[16 * r + c] + base[r * W + c]);
+    }
+#endif
+}
+
 /****************************************************************************************\
 *                                                             High-level Detector API                                                                    *
 \****************************************************************************************/
@@ -2165,7 +2218,11 @@ void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const s
         int max_x = size.width - tp[start].width - border;
         int max_y = size.height - tp[start].height - border;
 
-        Mat similarities2;
+        const Template &templ = tp[start];
+        const int numFeatures = static_cast<int>(templ.features.size());
+        if (numFeatures >= 8192)
+            CV_Error(Error::StsBadArg, "feature size too large");
+        alignas(32) ushort acc[256];
         for (int m = 0; m < (int)candidates.size(); ++m)
         {
             Match &match2 = candidates[m];
@@ -2180,41 +2237,21 @@ void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const s
             x = std::min(x, max_x);
             y = std::min(y, max_y);
 
-            // Compute local similarity maps for each ColorGradient
-            int numFeatures = 0;
+            // Compute local similarity map (stack buffer, no allocation)
+            localSimilarity16(lms[0], templ, size, T, Point(x, y), acc);
 
-            {
-                const Template &templ = tp[start];
-                numFeatures += static_cast<int>(templ.features.size());
-
-                if (templ.features.size() < 64){
-                    similarityLocal_64(lms[0], templ, similarities2, size, T, Point(x, y));
-                    similarities2.convertTo(similarities2, CV_16U);
-                }else if (templ.features.size() < 8192){
-                    similarityLocal(lms[0], templ, similarities2, size, T, Point(x, y));
-                }else{
-                    CV_Error(Error::StsBadArg, "feature size too large");
-                }
-            }
-
-            // Find best local adjustment
-            float best_score = 0;
+            // Find best local adjustment (raw score order is identical to the
+            // float similarity order, and strict > keeps the first on ties)
+            int best_raw = 0, best_idx = -1;
+            for (int q = 0; q < 256; ++q)
+                if (acc[q] > best_raw) { best_raw = acc[q]; best_idx = q; }
             int best_r = -1, best_c = -1;
-            for (int r = 0; r < similarities2.rows; ++r)
+            float best_score = 0.f;
+            if (best_idx >= 0)
             {
-                ushort *row = similarities2.ptr<ushort>(r);
-                for (int c = 0; c < similarities2.cols; ++c)
-                {
-                    int score_int = row[c];
-                    float score = (score_int * 100.f) / (4 * numFeatures);
-
-                    if (score > best_score)
-                    {
-                        best_score = score;
-                        best_r = r;
-                        best_c = c;
-                    }
-                }
+                best_r = best_idx >> 4;
+                best_c = best_idx & 15;
+                best_score = (best_raw * 100.f) / (4 * numFeatures);
             }
             // Update current match
             match2.similarity = best_score;
@@ -2259,8 +2296,10 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
     int max_x = gsize.width - templ.width - border;
     int max_y = gsize.height - templ.height - border;
 
-    Mat similarities2;
-    int numFeatures = static_cast<int>(templ.features.size());
+    const int numFeatures = static_cast<int>(templ.features.size());
+    if (numFeatures >= 8192)
+        CV_Error(Error::StsBadArg, "feature size too large");
+    alignas(32) ushort acc[256];
     for (size_t m = 0; m < candidates.size(); ++m)
     {
         Match &match2 = candidates[m];
@@ -2278,33 +2317,19 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         int xl = x - tl.x;
         int yl = y - tl.y;
 
-        if (templ.features.size() < 64){
-            similarityLocal_64(lm0, templ, similarities2, psize, T, Point(xl, yl));
-            similarities2.convertTo(similarities2, CV_16U);
-        }else if (templ.features.size() < 8192){
-            similarityLocal(lm0, templ, similarities2, psize, T, Point(xl, yl));
-        }else{
-            CV_Error(Error::StsBadArg, "feature size too large");
-        }
+        localSimilarity16(lm0, templ, psize, T, Point(xl, yl), acc);
 
         // Find best local adjustment
-        float best_score = 0;
+        int best_raw = 0, best_idx = -1;
+        for (int q = 0; q < 256; ++q)
+            if (acc[q] > best_raw) { best_raw = acc[q]; best_idx = q; }
         int best_r = -1, best_c = -1;
-        for (int r = 0; r < similarities2.rows; ++r)
+        float best_score = 0.f;
+        if (best_idx >= 0)
         {
-            ushort *row = similarities2.ptr<ushort>(r);
-            for (int c = 0; c < similarities2.cols; ++c)
-            {
-                int score_int = row[c];
-                float score = (score_int * 100.f) / (4 * numFeatures);
-
-                if (score > best_score)
-                {
-                    best_score = score;
-                    best_r = r;
-                    best_c = c;
-                }
-            }
+            best_r = best_idx >> 4;
+            best_c = best_idx & 15;
+            best_score = (best_raw * 100.f) / (4 * numFeatures);
         }
         // Update current match (translate back to image coordinates)
         match2.similarity = best_score;
@@ -2317,10 +2342,10 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         // Guarded to genuine concave peaks; flat/edge cases keep the integer pos.
         match2.dx = 0.f;
         match2.dy = 0.f;
-        if (refine_mode_ >= 1 && best_r > 0 && best_r < similarities2.rows - 1 &&
-            best_c > 0 && best_c < similarities2.cols - 1)
+        if (refine_mode_ >= 1 && best_r > 0 && best_r < 15 &&
+            best_c > 0 && best_c < 15)
         {
-            const ushort *pc = similarities2.ptr<ushort>(best_r);
+            const ushort *pc = acc + best_r * 16;
             float ym = float(pc[best_c - 1]), y0 = float(pc[best_c]), yp = float(pc[best_c + 1]);
             float denom_x = ym - 2.f * y0 + yp;
             if (denom_x < -1e-3f)
@@ -2328,10 +2353,9 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
                 float d = 0.5f * (ym - yp) / denom_x;
                 match2.dx = std::max(-0.5f, std::min(0.5f, d)) * T;
             }
-            const ushort *rm_up = similarities2.ptr<ushort>(best_r - 1);
-            const ushort *rm_dn = similarities2.ptr<ushort>(best_r + 1);
-            float z0 = float(rm_up[best_c]), z1 = float(similarities2.at<ushort>(best_r, best_c)),
-                  z2 = float(rm_dn[best_c]);
+            const ushort *rm_up = acc + (best_r - 1) * 16;
+            const ushort *rm_dn = acc + (best_r + 1) * 16;
+            float z0 = float(rm_up[best_c]), z1 = y0, z2 = float(rm_dn[best_c]);
             float denom_y = z0 - 2.f * z1 + z2;
             if (denom_y < -1e-3f)
             {
