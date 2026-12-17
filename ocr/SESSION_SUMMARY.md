@@ -21,8 +21,9 @@ The recognizer's dot-matrix misreads were the OCR bottleneck. The fix was
 | OCR latency (idle CPU, med/p95) | 13.3 / 18.0 ms | **11.0 / 16.6 ms** (split off) |
 | Synth hold CER (no-regression gate) | 0.0532 | 0.0533 ✅ |
 
-VDM targets remain open: OCR 2.5 ms (now 10.6), and exact ≥8/33 (P2 gate) —
-round 4 (below) is the current attempt at that.
+VDM targets remain open: OCR latency 2.5 ms (now 11 ms split-off), and the P2
+gate "exact ≥8/33 OR OCV ≥90%" — exact is capped at 5 for multi-line codes
+(the honest metric is **concat = 9/33** with the shipped splitter); OCV is 87%.
 
 ## 2. What was tried, in order, with verdicts
 
