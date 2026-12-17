@@ -246,16 +246,53 @@ bool ColorGradientPyramid::selectScatteredFeatures(const std::vector<Candidate> 
 *                                                         Color gradient ColorGradient                                                                        *
 \****************************************************************************************/
 
+#ifdef __AVX2__
+// angle (degrees, float) -> quantized bin 0..7. The reference expression is
+// uchar(cvRound(angle * (16.0 / 360.0))) & 7 with cvRound in double round-to-
+// nearest-even, so widen to double, multiply by the same double constant and
+// round with the same mode before packing (bit-identical).
+static void quantizeAnglesToBins(const Mat &angle, Mat &q)
+{
+    const int rows = angle.rows;
+    const int cols = angle.cols;
+    const __m256d kScale = _mm256_set1_pd(16.0 / 360.0);
+    const __m128i kMask = _mm_set1_epi8(7);
+    parallel_for_items(rows, [&](int a, int b)
+    {
+        for (int r = a; r < b; ++r)
+        {
+            const float *src = angle.ptr<float>(r);
+            uchar *dst = q.ptr<uchar>(r);
+            int c = 0;
+            for (; c + 8 <= cols; c += 8)
+            {
+                const __m256 f = _mm256_loadu_ps(src + c);
+                const __m256d d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(f));
+                const __m256d d1 = _mm256_cvtps_pd(_mm256_extractf128_ps(f, 1));
+                const __m128i i0 = _mm256_cvttpd_epi32(_mm256_round_pd(
+                    _mm256_mul_pd(d0, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                const __m128i i1 = _mm256_cvttpd_epi32(_mm256_round_pd(
+                    _mm256_mul_pd(d1, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                __m128i p = _mm_packus_epi16(_mm_packs_epi32(i0, i1), _mm_setzero_si128());
+                p = _mm_and_si128(p, kMask);
+                _mm_storel_epi64(reinterpret_cast<__m128i *>(dst + c), p);
+            }
+            for (; c < cols; ++c)
+                dst[c] = uchar(cvRound(src[c] * (16.0 / 360.0))) & 7;
+        }
+    });
+}
+#endif
+
 void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
                         Mat &angle, float threshold, GradScratch *gs = nullptr)
 {
     // Quantize 360 degree range of orientations into 16 buckets, then mask into 8.
-    // (Fused convertTo + bucket masking; convertTo rounds to nearest, which cvRound
-    // reproduces exactly.)
-    // Fully overwritten by the bucket loop below, so a pooled (unzeroed) buffer
-    // is safe here.
-    Mat_<unsigned char> quantized_unfiltered =
-        scratchMat(gs ? &gs->qu : nullptr, angle.size(), CV_8U);
+    // Fully overwritten by the pass below, so a pooled (unzeroed) buffer is safe.
+    Mat quantized_unfiltered = scratchMat(gs ? &gs->qu : nullptr, angle.size(), CV_8U);
+#ifdef __AVX2__
+    quantizeAnglesToBins(angle, quantized_unfiltered);
+#else
     for (int r = 0; r < angle.rows; ++r)
     {
         const float *ang_r = angle.ptr<float>(r);
@@ -263,6 +300,7 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
         for (int c = 0; c < angle.cols; ++c)
             q_r[c] = uchar(cvRound(ang_r[c] * (16.0 / 360.0))) & 7;
     }
+#endif
 
     // Zero out the outer ring (as the original convertTo + explicit zeroing did)
     /// @todo is this necessary, or even correct?
@@ -270,18 +308,34 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
     memset(quantized_unfiltered.ptr(quantized_unfiltered.rows - 1), 0, quantized_unfiltered.cols);
     for (int r = 0; r < quantized_unfiltered.rows; ++r)
     {
-        quantized_unfiltered(r, 0) = 0;
-        quantized_unfiltered(r, quantized_unfiltered.cols - 1) = 0;
+        uchar *q_r = quantized_unfiltered.ptr<uchar>(r);
+        q_r[0] = 0;
+        q_r[quantized_unfiltered.cols - 1] = 0;
     }
 
     // Filter the raw quantized image. Only accept pixels where the magnitude is above some
     // threshold, and there is local agreement on the quantization.
-    // create + setTo(0) == Mat::zeros, but create is a no-op when quantized_angle
-    // already references a pooled buffer of the right size (the outer ring stays
-    // zero exactly as Mat::zeros left it).
+    //
+    // Nibble histogram: the 8 bin counts of the 3x3 window live in the eight
+    // 4-bit nibbles of one uint32 (max count 9 < 16, so no nibble carries).
+    // Adding 0x33333333 sets bit 3 of a nibble iff its count >= 5; with only 9
+    // votes at most one bin can reach 5, so that bit directly identifies the
+    // unique majority label (ties below 5 are rejected, as before).
     quantized_angle.create(angle.size(), CV_8U);
-    quantized_angle.setTo(0);
-    parallel_for_items(angle.rows - 2, [&](int a, int b)
+    const int rows = angle.rows;
+    const int cols = angle.cols;
+    if (rows <= 0 || cols <= 0)
+        return;
+    // Fully write the outer ring too: with a pooled destination the buffer may
+    // hold stale bytes, and the original setTo(0) zeroed them.
+    memset(quantized_angle.ptr(), 0, cols);
+    memset(quantized_angle.ptr(rows - 1), 0, cols);
+    if (rows <= 2 || cols <= 2)
+        return;
+    static const unsigned kNibbleBit[8] = {
+        1u, 1u << 4, 1u << 8, 1u << 12, 1u << 16, 1u << 20, 1u << 24, 1u << 28
+    };
+    parallel_for_items(rows - 2, [&](int a, int b)
     {
         for (int r = a + 1; r <= b; ++r)
         {
@@ -291,40 +345,26 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
             const uchar *qu_dn = quantized_unfiltered.ptr<uchar>(r + 1);
             uchar *qa_r = quantized_angle.ptr<uchar>(r);
 
-            for (int c = 1; c < angle.cols - 1; ++c)
+            qa_r[0] = 0;
+            qa_r[cols - 1] = 0;
+            for (int c = 1; c < cols - 1; ++c)
             {
+                uchar out = 0;
                 if (mag_r[c] > threshold)
                 {
-                    // Compute histogram of quantized bins in 3x3 patch around pixel
-                    int histogram[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-                    histogram[qu_up[c - 1]]++;
-                    histogram[qu_up[c]]++;
-                    histogram[qu_up[c + 1]]++;
-                    histogram[qu_mid[c - 1]]++;
-                    histogram[qu_mid[c]]++;
-                    histogram[qu_mid[c + 1]]++;
-                    histogram[qu_dn[c - 1]]++;
-                    histogram[qu_dn[c]]++;
-                    histogram[qu_dn[c + 1]]++;
-
-                    // Find bin with the most votes from the patch
-                    int max_votes = 0;
-                    int index = -1;
-                    for (int i = 0; i < 8; ++i)
+                    const unsigned acc =
+                        kNibbleBit[qu_up[c - 1]] + kNibbleBit[qu_up[c]] + kNibbleBit[qu_up[c + 1]] +
+                        kNibbleBit[qu_mid[c - 1]] + kNibbleBit[qu_mid[c]] + kNibbleBit[qu_mid[c + 1]] +
+                        kNibbleBit[qu_dn[c - 1]] + kNibbleBit[qu_dn[c]] + kNibbleBit[qu_dn[c + 1]];
+                    const unsigned hit = (acc + 0x33333333u) & 0x88888888u;
+                    if (hit)
                     {
-                        if (max_votes < histogram[i])
-                        {
-                            index = i;
-                            max_votes = histogram[i];
-                        }
+                        unsigned long bit;
+                        _BitScanForward(&bit, hit);
+                        out = uchar(1u << (bit >> 2));
                     }
-
-                    // Only accept the quantization if majority of pixels in the patch agree
-                    static const int NEIGHBOR_THRESHOLD = 5;
-                    if (max_votes >= NEIGHBOR_THRESHOLD)
-                        qa_r[c] = uchar(1 << index);
                 }
+                qa_r[c] = out;
             }
         }
     });
