@@ -7,6 +7,9 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#ifdef __AVX2__
+#include <immintrin.h> // orient-gate gather fast path (build sets /arch:AVX2)
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -66,6 +69,7 @@ struct Instance
     float shape_ann_r0 = 0.f;
     float shape_ann_r1 = 0.f;
     int verify_radial = 0;          // radial-falloff verification: 0 off (see shm_set_verify_radial)
+    int pipeline = 0;               // 0 = ICP then verify (default), 1 = verify gates before ICP
     float radial_drop_margin = 10.f;  // gray-level tolerance on the core-vs-outer drop deficit
     float radial_core_r = 0.f;      // region radii, template px (required when enabling)
     float radial_out_r0 = 0.f;
@@ -373,6 +377,8 @@ struct RadialRef
     std::vector<float> edx, edy; // edge-point offsets from the anchor (grid px)
     std::vector<float> egx, egy; // template gradient at those points
     std::vector<float> einv;     // 1 / |gradient|
+    double cx, cy;               // anchor these indices were rounded for
+    std::vector<int> pidx;       // py*cols+px per edge point at (cx,cy), -1 = outside patch
 };
 
 void radialRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
@@ -421,6 +427,19 @@ void radialRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
             ref.einv.push_back(1.f / mag);
         }
     }
+    // Pre-round the sample grid for the main gate call (cx,cy == anchor): the
+    // orient fast path gathers scene gradients by linear index into the
+    // same-size warped patch. Computed with the exact expression the scalar
+    // path uses, so both paths sample identical pixels.
+    ref.cx = acx; ref.cy = acy;
+    ref.pidx.resize(ref.edx.size());
+    for (size_t i = 0; i < ref.edx.size(); ++i)
+    {
+        const int px = int(std::lround(acx + ref.edx[i]));
+        const int py = int(std::lround(acy + ref.edy[i]));
+        ref.pidx[i] = (px >= 0 && py >= 0 && px < T.cols && py < T.rows)
+                          ? py * T.cols + px : -1;
+    }
 }
 
 /* mean(core) - mean(outer band) of patch E around center (cx, cy); V empty =
@@ -462,6 +481,64 @@ double radialDrop(const cv::Mat &E, const cv::Mat &V, double cx, double cy,
 /* Mean cosine between the candidate's gradient vectors and the template's at
  * the template's own edge points, sampled around (cx, cy) in patch E. +inf
  * when there is nothing to compare (check passes). */
+#ifdef __AVX2__
+/* Gather-based fast path for the main gate call (cx,cy == anchor): samples the
+ * precomputed point indices 8 at a time. The per-point arithmetic matches the
+ * scalar path exactly (float gx*egx+gy*egy, double einv mul, double sqrt/div);
+ * only the summation order differs (8-lane partial sums), i.e. the returned
+ * mean moves by ~1e-13 - five orders of magnitude below the gate margins. */
+void orientSumAvx2(const float *gxd, const float *gyd, const RadialRef &ref,
+                   double &sum, int &n)
+{
+    const int np = (int)ref.pidx.size();
+    const __m256i m1 = _mm256_set1_epi32(-1);
+    const __m256d one6 = _mm256_set1_pd(1e-6);
+    __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 8 <= np; i += 8)
+    {
+        const __m256i idx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&ref.pidx[i]));
+        const __m256i validi = _mm256_cmpgt_epi32(idx, m1);
+        const __m256i safe = _mm256_max_epi32(idx, _mm256_setzero_si256());
+        const __m256 f_gx = _mm256_i32gather_ps(gxd, safe, 4);
+        const __m256 f_gy = _mm256_i32gather_ps(gyd, safe, 4);
+        const __m256 vmask = _mm256_castsi256_ps(validi);
+        const __m256 p = _mm256_and_ps(
+            _mm256_add_ps(_mm256_mul_ps(f_gx, _mm256_loadu_ps(&ref.egx[i])),
+                          _mm256_mul_ps(f_gy, _mm256_loadu_ps(&ref.egy[i]))),
+            vmask);
+        const __m256 einv = _mm256_and_ps(_mm256_loadu_ps(&ref.einv[i]), vmask);
+        const __m256d gx0 = _mm256_cvtps_pd(_mm256_castps256_ps128(f_gx));
+        const __m256d gx1 = _mm256_cvtps_pd(_mm256_extractf128_ps(f_gx, 1));
+        const __m256d gy0 = _mm256_cvtps_pd(_mm256_castps256_ps128(f_gy));
+        const __m256d gy1 = _mm256_cvtps_pd(_mm256_extractf128_ps(f_gy, 1));
+        const __m256d p0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(p)),
+                                         _mm256_cvtps_pd(_mm256_castps256_ps128(einv)));
+        const __m256d p1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(p, 1)),
+                                         _mm256_cvtps_pd(_mm256_extractf128_ps(einv, 1)));
+        acc0 = _mm256_add_pd(acc0, _mm256_div_pd(p0,
+            _mm256_max_pd(_mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(gx0, gx0),
+                                                       _mm256_mul_pd(gy0, gy0))), one6)));
+        acc1 = _mm256_add_pd(acc1, _mm256_div_pd(p1,
+            _mm256_max_pd(_mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(gx1, gx1),
+                                                       _mm256_mul_pd(gy1, gy1))), one6)));
+        n += _mm_popcnt_u32((unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(validi)));
+    }
+    __m256d t = _mm256_add_pd(acc0, acc1);
+    __m128d h = _mm_add_pd(_mm256_castpd256_pd128(t), _mm256_extractf128_pd(t, 1));
+    sum = _mm_cvtsd_f64(_mm_add_sd(h, _mm_unpackhi_pd(h, h)));
+    for (; i < np; ++i)
+    {
+        const int pi = ref.pidx[i];
+        if (pi < 0) continue;
+        const float gxx = gxd[pi], gyy = gyd[pi];
+        const double mag = std::sqrt(double(gxx) * gxx + double(gyy) * gyy);
+        sum += double(gxx * ref.egx[i] + gyy * ref.egy[i]) * ref.einv[i] / std::max(mag, 1e-6);
+        ++n;
+    }
+}
+#endif
+
 double orientScoreAt(const cv::Mat &E, const RadialRef &ref, double cx, double cy)
 {
     if (ref.edx.empty())
@@ -473,6 +550,15 @@ double orientScoreAt(const cv::Mat &E, const RadialRef &ref, double cx, double c
     cv::Mat gx, gy;
     cv::Sobel(E, gx, CV_32F, 1, 0, 3);
     cv::Sobel(E, gy, CV_32F, 0, 1, 3);
+#ifdef __AVX2__
+    if (cx == ref.cx && cy == ref.cy && !ref.pidx.empty() &&
+        gx.isContinuous() && gy.isContinuous())
+    {
+        double sum = 0.0; int n = 0;
+        orientSumAvx2(gx.ptr<float>(), gy.ptr<float>(), ref, sum, n);
+        return n ? sum / n : std::numeric_limits<double>::infinity();
+    }
+#endif
     double sum = 0.0; int n = 0;
     for (size_t i = 0; i < ref.edx.size(); ++i)
     {
@@ -984,6 +1070,33 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_pipeline: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (mode != 0 && mode != 1)
+        {
+            set_error("shm_set_pipeline: mode must be 0 (ICP then verify) or 1 (verify then ICP)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->pipeline = mode;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_pipeline: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -1382,6 +1495,7 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
            << "radial_out_r1" << inst->radial_out_r1
            << "radial_snap_rad" << inst->radial_snap_rad
            << "radial_orient_gate" << inst->radial_orient_gate
+           << "pipeline" << inst->pipeline
            << "classes" << "[";
         for (const auto &kv : inst->classes)
         {
@@ -1490,6 +1604,8 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->radial_snap_rad = rsr.empty() ? 16.f : static_cast<float>(rsr);
         cv::FileNode rog = fs["radial_orient_gate"];
         inst->radial_orient_gate = rog.empty() ? -1.f : static_cast<float>(rog);
+        cv::FileNode pl = fs["pipeline"];
+        inst->pipeline = pl.empty() ? 0 : static_cast<int>(pl);
         if (inst->verify_radial &&
             !(inst->radial_core_r > 0.f && inst->radial_core_r < inst->radial_out_r0 &&
               inst->radial_out_r0 < inst->radial_out_r1))
@@ -1717,63 +1833,35 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         }
 
         const int32_t n = std::min<int32_t>(int32_t(keep.size()), max_matches);
-
-        // Opt-in ICP SE(2) pose refinement (refine mode 2), applied only to
-        // the matches that are actually returned, after NMS. Runs in the
-        // template frame; scale and score are untouched. Sequential on
-        // purpose: shm_find() is called concurrently from LabVIEW workers,
-        // so the refinement must stay per-call local. Rejections fall back
-        // to the un-refined (parabolic) result (dangle stays 0).
-        if (inst->det.refineMode() == 2)
-        {
-            PROF(t_icp, api_icp);
-            line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
-            ip.max_corr_dist = inst->max_deformation;
-            for (int32_t i = 0; i < n; ++i)
-            {
-                Result &r = results[size_t(keep[size_t(i)])];
-                if (!r.tp0 || !r.ti)
-                    continue;
-                line2Dup::Match &m = matches[r.match_idx];
-                // ICP works in absolute scene coords: seed with the
-                // parabolic result, write the refined absolute pose back
-                // as offsets from the integer peak.
-                float dX = static_cast<float>(m.x) + m.dx;
-                float dY = static_cast<float>(m.y) + m.dy;
-                float dA = 0.f;
-                PROF_COUNT(cnt_icp);
-                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip))
-                {
-                    m.dx = dX - static_cast<float>(m.x);
-                    m.dy = dY - static_cast<float>(m.y);
-                    m.dangle = dA;
-                    r.x = double(m.x) + double(m.dx) - r.tp0->tl_x + r.ti->anchor_x;
-                    r.y = double(m.y) + double(m.dy) - r.tp0->tl_y + r.ti->anchor_y;
-                    r.angle = wrap_angle_deg(double(r.ti->angle) + double(m.dangle));
-                }
-            }
-        }
+        const bool any_verify = inst->verify_ncc || inst->verify_shape || inst->verify_radial;
+        // Pipeline modes (shm_set_pipeline). Mode 1 runs the verification gates
+        // on the pre-ICP (parabolic) poses and refines only the survivors:
+        // same gates, same code, but they judge a different pose, so a dataset
+        // must re-validate recall with the mode on. Mode 0 (default) keeps the
+        // historical order: ICP first, gates on the refined poses.
+        const bool verify_first = inst->pipeline == 1 && any_verify;
 
         // Opt-in pose verification. shm_set_verify_ncc: masked NCC re-check of
-        // each returned candidate at its final pose (after ICP); drop below
-        // gate, optionally rescore to ncc*100 and re-sort. shm_set_verify_shape:
+        // each candidate at its current pose; drop below gate, optionally
+        // rescore to ncc*100 and re-sort. shm_set_verify_shape:
         // template-relative interior-structure check (hole/annulus contrast and
         // annulus dark fraction) that rejects ring-vs-blob style confusers.
         // shm_set_verify_radial: template-relative radial-falloff check with an
-        // optional NCC-max translation snap. All share one scene->template warp
-        // per candidate.
-        int32_t n_out = n;
-        if (inst->verify_ncc || inst->verify_shape || inst->verify_radial)
+        // optional NCC-max translation snap (writes the snapped pose back into
+        // r.x/r.y). All share one scene->template warp per candidate. Returns
+        // the survivor count, or a negative error code (set_error already done).
+        auto run_verify = [&](int32_t n_in) -> int32_t
         {
             PROF(t_v, api_verify);
             std::map<std::pair<const ClassData *, std::pair<int, int>>, ShapeRef> refs;
             std::map<std::pair<const ClassData *, std::pair<int, int>>, RadialRef> rrefs;
             std::vector<int> passed;
-            passed.reserve(size_t(n));
-            for (int32_t i = 0; i < n; ++i)
+            passed.reserve(size_t(n_in));
+            cv::Mat E; // warp target reused across candidates (same ROI size):
+                       // warpAffine rewrites it fully, only the allocation is shared
+            for (int32_t i = 0; i < n_in; ++i)
             {
                 Result &r = results[size_t(keep[size_t(i)])];
-                cv::Mat E;
                 PROF_COUNT(cnt_verify);
                 bool warp_ok = false;
                 if (r.cd && r.ti)
@@ -1849,7 +1937,73 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                 std::sort(passed.begin(), passed.end(),
                           [&](int a, int b) { return results[size_t(a)].score > results[size_t(b)].score; });
             keep.swap(passed);
-            n_out = int32_t(keep.size());
+            return int32_t(keep.size());
+        };
+
+        int32_t n_out = n;
+        if (verify_first)
+        {
+            const int32_t v = run_verify(n);
+            if (v < 0)
+                return v;
+            n_out = v;
+        }
+
+        // Opt-in ICP SE(2) pose refinement (refine mode 2), applied only to
+        // the matches that are actually returned, after NMS. Runs in the
+        // template frame; scale and score are untouched. Sequential on
+        // purpose: shm_find() is called concurrently from LabVIEW workers,
+        // so the refinement must stay per-call local. Rejections fall back
+        // to the un-refined (parabolic) result (dangle stays 0). In pipeline
+        // mode 1 only the verify survivors are refined, seeded from their
+        // (possibly snapped) verified pose.
+        if (inst->det.refineMode() == 2)
+        {
+            PROF(t_icp, api_icp);
+            line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
+            ip.max_corr_dist = inst->max_deformation;
+            const int32_t n_icp = verify_first ? n_out : n;
+            for (int32_t i = 0; i < n_icp; ++i)
+            {
+                Result &r = results[size_t(keep[size_t(i)])];
+                if (!r.tp0 || !r.ti)
+                    continue;
+                line2Dup::Match &m = matches[r.match_idx];
+                // ICP works in absolute scene coords: seed with the current
+                // result pose (parabolic in mode 0, verified/snapped pose in
+                // mode 1), write the refined absolute pose back as offsets
+                // from the integer peak.
+                float dX, dY;
+                if (verify_first)
+                {
+                    dX = static_cast<float>(r.x + r.tp0->tl_x - r.ti->anchor_x);
+                    dY = static_cast<float>(r.y + r.tp0->tl_y - r.ti->anchor_y);
+                }
+                else
+                {
+                    dX = static_cast<float>(m.x) + m.dx;
+                    dY = static_cast<float>(m.y) + m.dy;
+                }
+                float dA = 0.f;
+                PROF_COUNT(cnt_icp);
+                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip))
+                {
+                    m.dx = dX - static_cast<float>(m.x);
+                    m.dy = dY - static_cast<float>(m.y);
+                    m.dangle = dA;
+                    r.x = double(m.x) + double(m.dx) - r.tp0->tl_x + r.ti->anchor_x;
+                    r.y = double(m.y) + double(m.dy) - r.tp0->tl_y + r.ti->anchor_y;
+                    r.angle = wrap_angle_deg(double(r.ti->angle) + double(m.dangle));
+                }
+            }
+        }
+
+        if (!verify_first && any_verify)
+        {
+            const int32_t v = run_verify(n);
+            if (v < 0)
+                return v;
+            n_out = v;
         }
 
         for (int32_t i = 0; i < n_out; ++i)

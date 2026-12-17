@@ -464,6 +464,26 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
                                               float core_r, float out_r0, float out_r1,
                                               float snap_radius, float orient_gate);
 
+/*
+ * shm_set_pipeline: choose the refine/verify order for shm_find().
+ *
+ *   mode 0 (default): ICP pose refinement first, then the verification gates
+ *       judge the refined poses. This is the historical behaviour; every
+ *       validated dataset uses it.
+ *   mode 1: the verification gates judge the raw (pre-ICP) match poses and
+ *       only the survivors are ICP-refined, seeded from the (possibly
+ *       snapped) verified pose. When most candidates are rejected this skips
+ *       ICP on the rejects (~0.12 ms/candidate saved) at the cost of the
+ *       gates seeing a slightly worse pose; the radial snap absorbs most of
+ *       that difference. Datasets MUST be re-validated with the mode on
+ *       (recall can shift: gates see different pixels than in mode 0).
+ *
+ * Only meaningful when at least one verifier is enabled; with no verifiers
+ * the mode has no effect. Last call wins; per-instance; the value IS stored
+ * in the model file and restored by shm_load().
+ */
+SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode);
+
 #ifdef SHM_PROFILE
 /* Diagnostics only: these exist solely in builds that define SHM_PROFILE
  * (the shm_prof harness). They accumulate wall time per pipeline phase and
