@@ -1773,17 +1773,41 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // descending with template_id as the tie-break, and the input order is the
     // deterministic raster scan of coarseSearchTemplate, so the kept set is
     // deterministic. 0 (default) leaves every candidate in place.
+    // Sort light-weight indices with the same comparator instead of moving
+    // Match objects (which carry a std::string and 60+ bytes each), and run the
+    // independent per-group caps through the parallel pool. The index sort
+    // yields the same permutation of comparator keys as sorting cands directly.
     const int cap = max_cands_per_template_;
     auto cap_group = [cap](std::vector<Match> &cands)
     {
         if (cap > 0 && static_cast<int>(cands.size()) > cap)
         {
-            std::sort(cands.begin(), cands.end());
-            cands.resize(static_cast<size_t>(cap));
+            const size_t n = cands.size();
+            std::vector<unsigned int> idx(n);
+            for (size_t i = 0; i < n; ++i)
+                idx[i] = static_cast<unsigned int>(i);
+            std::sort(idx.begin(), idx.end(), [&cands](unsigned int a, unsigned int b)
+            {
+                const Match &A = cands[a], &B = cands[b];
+                if (A.similarity != B.similarity)
+                    return A.similarity > B.similarity;
+                return A.template_id < B.template_id;
+            });
+            std::vector<Match> kept;
+            kept.reserve(static_cast<size_t>(cap));
+            for (int k = 0; k < cap; ++k)
+                kept.push_back(std::move(cands[idx[k]]));
+            cands.swap(kept);
         }
     };
-    for (size_t gi = 0; gi < groups.size(); ++gi)
-        cap_group(groups[gi].cands);
+    if (cap > 0)
+    {
+        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
+        {
+            for (int gi = a; gi < b; ++gi)
+                cap_group(groups[gi].cands);
+        });
+    }
 
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
     if (pyramid_levels > 2)
@@ -1795,8 +1819,14 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                                    (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
         });
     }
-    for (size_t gi = 0; gi < groups.size(); ++gi)
-        cap_group(groups[gi].cands);
+    if (cap > 0 && pyramid_levels > 2)
+    {
+        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
+        {
+            for (int gi = a; gi < b; ++gi)
+                cap_group(groups[gi].cands);
+        });
+    }
 
     // ---- Phase 3: level 0. Build full-resolution linear memories only over the union
     // of the local search windows of the surviving candidates. One patch is used when
