@@ -59,6 +59,10 @@ def main():
                     help="B13 line-embedding model exported from the rec trunk")
     ap.add_argument("--report", default="rec_train_report.txt")
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--checkpoint", default="",
+                    help="epoch checkpoint path (default: <out>.ckpt.pt); saved after every epoch")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from the checkpoint (model+optimizer+schedule state)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -80,8 +84,19 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     ctc = torch.nn.CTCLoss(blank=0, reduction="mean", zero_infinity=True)
 
+    # epoch checkpointing: a power loss costs at most one epoch, not the run
+    ckpt_path = args.checkpoint or (args.out + ".ckpt.pt")
+    start_ep = 0
+    if args.resume:
+        st = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["opt"])
+        sched.load_state_dict(st["sched"])
+        start_ep = int(st["epoch"]) + 1
+        print(f"resumed from {ckpt_path} at epoch {start_ep}")
+
     t0 = time.time()
-    for ep in range(args.epochs):
+    for ep in range(start_ep, args.epochs):
         ds.epoch = ep
         model.train()
         tot = 0.0
@@ -95,6 +110,8 @@ def main():
             opt.step()
             tot += float(loss.detach()) * x.shape[0]
         sched.step()
+        torch.save({"epoch": ep, "model": model.state_dict(),
+                    "opt": opt.state_dict(), "sched": sched.state_dict()}, ckpt_path)
         if ep % 5 == 0 or ep == args.epochs - 1:
             print(f"epoch {ep:3d} ctc {tot / len(ds):.4f} ({time.time() - t0:.0f}s)")
     model.eval()
