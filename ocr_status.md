@@ -1,41 +1,73 @@
-# OCR/OCV project status — COMPLETE (pending real samples)
+# OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-17 ~14:40 — Track B (B1–B15) + RELEASE (R1–R3) done on
-synthetic data. Nothing pushed (local commits + tag only).
+Last updated: 2026-12-17 ~19:05 — Track B + RELEASE done on synthetic data
+(tag `ocr-v1.0.0-synth`); now validating against real customer samples and
+fine-tuning. Nothing pushed (local commits + tag only).
 
-## Final state
+## Current state
 
 | Item | Value |
 |---|---|
-| Branch | `feature/ocr-ocv` @ `48a09cc` (worktree `ocr_ocv`) |
-| Release | `release/r1-merge` @ `dbcec3c`, tag **`ocr-v1.0.0-synth`** (worktree `release_r1`) |
-| Release pack | `..\release_out\shm-cpu\` (VERSION + SHA256SUMS verified, smoke-tested) |
-| Acceptance | `ocr/acceptance_b10.txt` — read 0.570 / CER 0.157, latency 20.4 ms med, 47/47 checks |
-| OCV A/B | `ocr/ocv_ab_b15.txt` — embed 95.0% vs text 86.9%, ZERO false-PASS |
-| Quant | `ocr/quant_curve_b6.txt` — INT8 parity holds but slower → ship fp32 |
-| Models | textdet `6c7c7f7e…`, chiprec `5e8b42ef…`, ocv_embed `73339a63…` (out of git, pinned in reports) |
-| Regression | shm_test ALL PASSED · stress 140/140 · vision_stress 3/3 · code 176/176 · ocr 47/47 · pattern 15/15 |
+| Branch (this work) | `feature/ocr-ocv` @ `6604a9f` (worktree `ocr_ocv`) |
+| DM robustness branch | `feature/dm-real-robustness` @ `c76b630` (worktree `release_r1`, off `release/r1-merge`) |
+| Release | `release/r1-merge` @ `dbcec3c`, tag **`ocr-v1.0.0-synth`** |
+| Real OCR samples | `D:\OpenCode\Projects\BitmapAI\Image\OCR` (33 imgs, 4 products) |
+| Real DM samples | `D:\OpenCode\Projects\BitmapAI\Image\Datamatrix` (54 imgs) |
+| Results tables | `ocr/real_results.md` (authoritative, kept current) |
+| Training device | RTX 4060 Laptop (torch 2.14.1+cu126); export + ORT eval on CPU |
+
+## Real-sample results (vs VDM target: OCR/OCV ~2.5 ms, DM ~2 ms)
+
+| Leg | Baseline (synth-trained) | After real fine-tune |
+|---|---|---|
+| OCR exact (33 imgs) | 0/33 | 2/33 (rec ft1; ft2 running) |
+| DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) |
+| DM FAST path | 27/54 @ 2.7 ms | 27/54 @ 3.1 ms (unchanged) |
+
+Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
+
+## What was done on real data
+
+1. **Labeling** — 33 manual text-block rects + 83 row-split strips
+   (`ocr/tools/real_manual_boxes.json`), visually verified per folder. AHOK
+   originals are UPRIGHT (earlier 90CW assumption was rotated glyphs).
+2. **Det fine-tune** — `textdet_ft.onnx` (f11e459e…): synth val recall 0.8147 vs
+   0.8114 baseline (no regression); localizes real text blocks tightly.
+3. **Rec fine-tune** — `chiprec_ft.onnx` (c6c20675…): real-strip CER 0.745→0.288,
+   exact 1→29/83; synth no regression. Round-2 (real ×150, 20 ep) running.
+4. **DM rescue chain** (`code2d/code_decode.cpp`, branch `feature/dm-real-robustness`)
+   — on first-pass miss (not FAST): 2x upscale → CLAHE+2x → pitch-matched closings.
+   Real DM 29→37/54, payload disagreements 0, FAST unchanged.
+5. **code2d real detector** — self-labeled 37 ECC-valid quads (`selflabel_real.py`),
+   `detector_real.onnx` (17ab2dd0…): synth eval 152/152, 0 FP, no regression.
 
 ## Honest limitations (do not present numbers without these)
 
-1. **Synthetic-only.** All metrics on `synth_chip.py` data; real IC-chip
-   samples never provided. Production sign-off REQUIRES re-running
-   `shm_ocr_test` + `ocv_ab_b15.py` on real images (`ocr/tools/label_chip.py`
-   is ready for labeling).
-2. **Exact-read gap vs PP-OCR.** Our rec reads 0.570 exact vs PP-OCRv5
-   zero-shot 0.733 (their model is much larger); we win CER (0.157 vs 0.361),
-   det quality, and 6.5x latency. Aspirational easy-read 0.90 NOT met (0.777).
-3. **Hard images report-only** — degradation beyond reliable readability
-   (det recall 0.53 ours, 0.36 PP-OCR).
-4. GPU pack script ready but untested (no CUDA ORT tree on this box).
-5. `feature/shm-dll-api` NOT fast-forwarded (main worktree has dirty
-   `line2Dup.cpp` — user decision).
+1. **OCR real accuracy still low** (2/33 exact). Detector localizes real text
+   well, but the recognizer misreads dot-matrix glyphs ("AZI149"→"A7Z79",
+   conf 0.84 — confidently wrong, conf gate won't help). Round-2 fine-tune aims
+   to close this; 83 real strips is a small domain sample.
+2. **16 stubborn DM codes are a zxing-cpp limit, not a pipeline bug.** The real
+   detector localizes 16/17 remaining misses, but an exhaustive crop-preprocessing
+   sweep (zoom 1–3 × raw/invert/close3–11/Otsu/adaptive, both polarities) decodes
+   0/3 — these sparse dot-matrix DataMatrix codes are beyond zxing-cpp's grid
+   sampler. Recovery needs a learned dot-matrix DM decoder (future work).
+   Only `113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails).
+3. **Latency not yet at VDM parity.** Synthetic engine bench 20.4 ms med vs 2.5 ms
+   target; needs smaller det input / ROI / ORT opts. All latency must be
+   re-measured on idle CPU (recent runs overlapped GPU training).
+4. **Filename `Fail_<reason>`** = rejected by OTHER inspection tests
+   (contamination/edge chip/mold void), NOT unreadable markings — every miss is
+   an engine failure, not a bad sample (see `real_results.md` §0).
+5. GPU pack script ready but untested (no CUDA ORT runtime tree; runtime stays CPU).
 
-## Remaining follow-ups (need user input)
+## Remaining follow-ups
 
-- Provide real chip images → re-run acceptance + fine-tune rec/det on them.
-- Decide fast-forward of `feature/shm-dll-api` and whether to push.
-- GPU pack run when CUDA ORT available (`tools/make_release.ps1 -Gpu`).
+- Finish rec round-2 → rebuild `pkg_mix` → re-run real OCR eval + idle-CPU latency.
+- Re-measure DM latency on idle CPU; update `real_results.md`.
+- Latency work toward VDM parity (det input size / ROI / ORT graph opts).
+- Decide merge of `feature/dm-real-robustness` into release branch; whether to push.
+- `feature/shm-dll-api` NOT fast-forwarded (main worktree dirty `line2Dup.cpp`).
 
 Historical session detail (data recipes, gotchas, chain commands): git history
-of this file + `ocr/DATASET.md` + `ocr/USAGE.md`.
+of this file + `ocr/DATASET.md` + `ocr/USAGE.md` + `ocr/real_results.md`.
