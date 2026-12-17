@@ -22,8 +22,9 @@ pushed (local commits + tag only).
 
 | Leg | Baseline (synth-trained) | ft1 | **ft3 (dot-matrix, current best)** |
 |---|---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** |
+| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (6 concat w/ splitter) |
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
+| OCR contains (33) | — | 5/33 | 5/33 → **10/33** w/ splitter |
 | OCV verify (real, image-level best) | — | — | 87% (needs contrastive embed ft) |
 | DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) | 37/54 |
 | DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | 27/54 @ 2.8 ms |

@@ -257,6 +257,52 @@ blockers are now specific: (a) det merges AHOK's two lines (split helps but
 over-segments), (b) residual phantom chars on det-crops looser than training
 strips, (c) DM code inside text boxes read as text.
 
+## 6f. Recognizer round 4 — det-crop consistency — NEUTRAL (ft3 kept)
+
+Hypothesis: rec was trained on tight manual strips but runtime feeds looser
+det quads (sometimes merged multi-line); training on the runtime crop
+distribution would close the gap. `ocr/tools/make_detcrop_strips.py` labels
+each real det quad with the GT text it contains (merged box → concatenated
+string, logo/DM box → empty negative): 39 crops ×50 added to the round-3 mix
+(warm from ft3, 6 ep, lr 5e-5). Model `chiprec_ft4.onnx` (85463d58…).
+
+Result: real strips 61/83 (vs 60 — noise), synth hold CER 0.0514 (no
+regression), but **pipeline exact unchanged at 5/33**. Reading merged 2–3-line
+crops at h=48 does not work: the squashed dot-matrix lines stay unreadable
+(`AHOK` box → `AHO/`, `ASI019890` box → `A/`). **ft3 kept**; round 4 is a
+documented neutral. The merge must be fixed by splitting lines, not by teaching
+rec to read merged crops.
+
+## 6g. Refined line-split with line-height prior — VALIDATED (Python), pending C++
+
+Two dead ends first: (a) det real labels were already per-line quads — the
+AHOK AH/OK lines are ~2 px apart at full res, so at the 320 px det input the
+DB blobs fuse; (b) raising det input to 448/576 does NOT cleanly split them —
+it over-fragments (AHOK 1 box → 5–16 boxes; the model was tuned at 320).
+
+The working splitter (Python, `pipe_split2`): split a detected box ONLY when
+its height ≥ 1.6× the expected line height (median per-line quad height from
+the per-line det annotations — a legitimate product prior in inspection), at
+the k−1 deepest ink valleys, ink-trim each band, rec each band. With ft3:
+
+| Metric (33 imgs) | no split | + split2 |
+|---|---|---|
+| exact (one line == code) | 5 | 5 |
+| concat (all lines == code) | 5 | **6** |
+| contains | 5 | **10** |
+
+Line reads are now largely correct: `['AH','OK']`, `['AZI','149','229']`,
+`['ASI','019','890']` appear cleanly. The residual blocker is rec phantom
+chars on split bands (`OK9`, `AHB`, `8900`, `O19` for `019`) — a dot-matrix
+rec data-ceiling issue, not a splitter issue.
+
+Metric note: for multi-line markings, "exact" (one line == full code) is
+unreachable by construction; **concat** is the honest full-code-read metric.
+Concat 6/33 with the splitter; the near-misses are 1 phantom char away.
+C++ integration (split stage in `ocr_read.cpp` + `exp_line_h` per product in
+the manifest) is the identified next step; not shipped yet (needs the prior
+plumbed + rebuild + idle re-eval).
+
 ## 7. Context: synthetic acceptance (pre-release, for reference)
 
 | Metric | value |
