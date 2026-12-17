@@ -6,3 +6,4 @@ __pycache__/
 # trained/baseline model binaries stay out of git; SHA256-pinned in reports
 # (see ocr/MODELS.md)
 *.onnx
+*.ckpt.pt
