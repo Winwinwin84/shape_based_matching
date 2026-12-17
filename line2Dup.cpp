@@ -539,67 +539,27 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
 }
 
 #ifdef __AVX2__
-// Exact replica of OpenCV's float fastAtan32f (hal::fastAtan32f, the AVX2/FMA
-// polynomial used by cv::phase) in degrees. Verified bit-identical to cv::phase
-// on 5M+ Sobel and random gradient pairs (phase_verify).
-static const float SHM_ATAN2_P1 = 0.9997878412794807f * (float)(180 / CV_PI);
-static const float SHM_ATAN2_P3 = -0.3258083974640975f * (float)(180 / CV_PI);
-static const float SHM_ATAN2_P5 = 0.1555786518463281f * (float)(180 / CV_PI);
-static const float SHM_ATAN2_P7 = -0.04432655554792128f * (float)(180 / CV_PI);
-
-static inline __m256 shmAtan2DegAvx2(__m256 y, __m256 x)
+// Exact quantized orientation bin for integer 3x3 Sobel gradients gx, gy in
+// [-1020, 1020]. Replaces the OpenCV phase (fastAtan32f) -> double scale ->
+// cvRound -> &7 chain for the match path with an exact integer classifier.
+// The first-quadrant bin depends only on d/m = min(|gx|,|gy|)/max(|gx|,|gy|):
+//   q = [d/m > P1/Q] + [d/m > P2/Q], base = (|gy|>|gx|) ? 4-q : q,
+// with Q = 2^21, P1 = 417141, P2 = 1401638. Reflections follow from the
+// symmetry of atan2 and round-half-even (round(8-x) = 8-round(x)).
+// d*Q and m*P fit in signed 32-bit for every reachable Sobel pair.
+// Exhaustively verified over all 2041^2 pairs against cv::phase + cvRound.
+static inline uchar shmFastBinFromSobel(int gx, int gy)
 {
-    const __m256 eps = _mm256_set1_ps((float)DBL_EPSILON);
-    const __m256 z = _mm256_setzero_ps();
-    const __m256 p7 = _mm256_set1_ps(SHM_ATAN2_P7);
-    const __m256 p5 = _mm256_set1_ps(SHM_ATAN2_P5);
-    const __m256 p3 = _mm256_set1_ps(SHM_ATAN2_P3);
-    const __m256 p1 = _mm256_set1_ps(SHM_ATAN2_P1);
-    const __m256 val90 = _mm256_set1_ps(90.f);
-    const __m256 val180 = _mm256_set1_ps(180.f);
-    const __m256 val360 = _mm256_set1_ps(360.f);
-    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    const __m256 ax = _mm256_and_ps(x, absmask);
-    const __m256 ay = _mm256_and_ps(y, absmask);
-    const __m256 c = _mm256_div_ps(_mm256_min_ps(ax, ay),
-                                   _mm256_add_ps(_mm256_max_ps(ax, ay), eps));
-    const __m256 cc = _mm256_mul_ps(c, c);
-    __m256 a = _mm256_mul_ps(
-        _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(cc, p7, p5), cc, p3), cc, p1), c);
-    {
-        const __m256 alt = _mm256_sub_ps(val90, a);
-        a = _mm256_blendv_ps(alt, a, _mm256_cmp_ps(ax, ay, _CMP_GE_OQ));
-    }
-    {
-        const __m256 alt = _mm256_sub_ps(val180, a);
-        a = _mm256_blendv_ps(a, alt, _mm256_cmp_ps(x, z, _CMP_LT_OQ));
-    }
-    {
-        const __m256 alt = _mm256_sub_ps(val360, a);
-        a = _mm256_blendv_ps(a, alt, _mm256_cmp_ps(y, z, _CMP_LT_OQ));
-    }
-    return a;
-}
-
-static inline float shmAtan2DegScalarExact(float y, float x)
-{
-    const float ax = std::fabs(x), ay = std::fabs(y);
-    const float c = std::min(ax, ay) / (std::max(ax, ay) + (float)DBL_EPSILON);
-    const float cc = c * c;
-    const __m128 vcc = _mm_set_ss(cc);
-    __m128 t = _mm_fmadd_ss(vcc, _mm_set_ss(SHM_ATAN2_P7), _mm_set_ss(SHM_ATAN2_P5));
-    t = _mm_fmadd_ss(vcc, t, _mm_set_ss(SHM_ATAN2_P3));
-    t = _mm_fmadd_ss(vcc, t, _mm_set_ss(SHM_ATAN2_P1));
-    float a = _mm_cvtss_f32(_mm_mul_ss(t, _mm_set_ss(c)));
-    if (!(ax >= ay)) a = 90.f - a;
-    if (x < 0.f) a = 180.f - a;
-    if (y < 0.f) a = 360.f - a;
-    return a;
-}
-
-static inline uchar shmBinFromAngle(float a)
-{
-    return uchar(cvRound(double(a) * (16.0 / 360.0))) & 7;
+    const int a = gx < 0 ? -gx : gx;
+    const int b = gy < 0 ? -gy : gy;
+    const int d = a < b ? a : b;
+    const int m = a > b ? a : b;
+    const int dq = d << 21;
+    const int q = (dq > m * 417141 ? 1 : 0) + (dq > m * 1401638 ? 1 : 0);
+    const int b0 = (b > a) ? (4 - q) : q;
+    if ((gx < 0) != (gy < 0))
+        return uchar((8 - b0) & 7);
+    return uchar(b0);
 }
 
 // Compute one row of the fused match-path gradient stage: 3x3 Sobel (identical
@@ -622,8 +582,12 @@ static void computeGradientQuRow(const Mat &smoothed, int r, int rows, int cols,
     if (cols <= 2)
         return;
     const __m256 thrv = _mm256_set1_ps(thr);
-    const __m256d kScale = _mm256_set1_pd(16.0 / 360.0);
-    const __m128i kMask7 = _mm_set1_epi8(7);
+    const __m256i kOne = _mm256_set1_epi32(1);
+    const __m256i kFour = _mm256_set1_epi32(4);
+    const __m256i kEight = _mm256_set1_epi32(8);
+    const __m256i kSeven = _mm256_set1_epi32(7);
+    const __m256i kP1 = _mm256_set1_epi32(417141);
+    const __m256i kP2 = _mm256_set1_epi32(1401638);
     const __m128i kValidBit = _mm_set1_epi8(8);
     const __m128i zero = _mm_setzero_si128();
     int c = 1;
@@ -649,22 +613,30 @@ static void computeGradientQuRow(const Mat &smoothed, int r, int rows, int cols,
         const __m256 gx = _mm256_cvtepi32_ps(gxv);
         const __m256 gy = _mm256_cvtepi32_ps(gyv);
         const __m256 mag = _mm256_add_ps(_mm256_mul_ps(gx, gx), _mm256_mul_ps(gy, gy));
-        const __m256 ang = shmAtan2DegAvx2(gy, gx);
-
         const __m256i cmp32 = _mm256_castps_si256(_mm256_cmp_ps(mag, thrv, _CMP_GT_OQ));
         const __m128i c16 = _mm_packs_epi32(_mm256_castsi256_si128(cmp32),
                                             _mm256_extracti128_si256(cmp32, 1));
         const __m128i c8 = _mm_packs_epi16(c16, zero);
         const __m128i valid = _mm_and_si128(c8, kValidBit);
 
-        const __m256d d0 = _mm256_cvtps_pd(_mm256_castps256_ps128(ang));
-        const __m256d d1 = _mm256_cvtps_pd(_mm256_extractf128_ps(ang, 1));
-        const __m128i i0 = _mm256_cvttpd_epi32(_mm256_round_pd(
-            _mm256_mul_pd(d0, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        const __m128i i1 = _mm256_cvttpd_epi32(_mm256_round_pd(
-            _mm256_mul_pd(d1, kScale), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        __m128i bins = _mm_packus_epi16(_mm_packs_epi32(i0, i1), zero);
-        bins = _mm_and_si128(bins, kMask7);
+        // Exact integer orientation-bin classification (see shmFastBinFromSobel).
+        const __m256i abx = _mm256_abs_epi32(gxv);
+        const __m256i aby = _mm256_abs_epi32(gyv);
+        const __m256i d = _mm256_min_epi32(abx, aby);
+        const __m256i m = _mm256_max_epi32(abx, aby);
+        const __m256i dq = _mm256_slli_epi32(d, 21);
+        const __m256i hit1 = _mm256_cmpgt_epi32(dq, _mm256_mullo_epi32(m, kP1));
+        const __m256i hit2 = _mm256_cmpgt_epi32(dq, _mm256_mullo_epi32(m, kP2));
+        const __m256i q = _mm256_add_epi32(_mm256_and_si256(hit1, kOne),
+                                           _mm256_and_si256(hit2, kOne));
+        const __m256i cmpBA = _mm256_cmpgt_epi32(aby, abx);
+        const __m256i b0 = _mm256_blendv_epi8(q, _mm256_sub_epi32(kFour, q), cmpBA);
+        const __m256i signDiff = _mm256_srai_epi32(_mm256_xor_si256(gxv, gyv), 31);
+        const __m256i alt = _mm256_and_si256(_mm256_sub_epi32(kEight, b0), kSeven);
+        const __m256i binv = _mm256_blendv_epi8(b0, alt, signDiff);
+        const __m128i b16 = _mm_packs_epi32(_mm256_castsi256_si128(binv),
+                                            _mm256_extracti128_si256(binv, 1));
+        const __m128i bins = _mm_packs_epi16(b16, zero);
         const __m128i out = _mm_or_si128(bins, valid);
         _mm_storel_epi64(reinterpret_cast<__m128i *>(dst + c), out);
     }
@@ -679,7 +651,7 @@ static void computeGradientQuRow(const Mat &smoothed, int r, int rows, int cols,
                        (int(dn[cr]) - int(up[cr]));
         const float gxf = float(gx), gyf = float(gy);
         const float mag = gxf * gxf + gyf * gyf;
-        const uchar bin = shmBinFromAngle(shmAtan2DegScalarExact(gyf, gxf));
+        const uchar bin = shmFastBinFromSobel(gx, gy);
         dst[c] = uchar(bin | (mag > thr ? 8 : 0));
     }
 }
