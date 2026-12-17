@@ -606,6 +606,13 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *                               SHM_CODE_FLAG_FORMAT_SHIFT)
  * Unknown/reserved bits are rejected with SHM_ERR_INVALID_ARG.
  *
+ * Rescue pass (unless SHM_CODE_FLAG_FAST): when the classical full-frame pass
+ * finds nothing, the (ROI) image is retried on a 2x cubic upscale and then on
+ * CLAHE + 2x upscale — this recovers small dot-matrix laser-etched DataMatrix
+ * codes that only decode at magnification.  It runs only on a first-pass miss,
+ * so successful-decode latency is unchanged; miss latency grows by the two
+ * extra passes (bounded to ROIs of 2 MP and below).
+ *
  * max_results: output capacity AND maximum symbols decoded, 1..255.
  *
  * Outputs (all caller-allocated, max_results slots each):

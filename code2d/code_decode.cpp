@@ -10,6 +10,9 @@
 #include "ImageView.h"
 #include "Content.h"
 
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -212,6 +215,38 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
 
         ZXing::Barcodes barcodes = ZXing::ReadBarcodes(view, zx_opts);
 
+        /* Rescue pass for small dot-matrix laser-etched codes (real customer
+         * samples decode at 2x scale but not 1x): when the first pass found
+         * nothing and try_harder is on (i.e. not FAST), retry on a 2x cubic
+         * upscale, then on CLAHE + 2x upscale.  Only ever runs on a first-pass
+         * miss, so successful-decode latency is unchanged.  Bounded by a pixel
+         * budget so huge ROIs cannot blow up the retry cost. */
+        double qscale = 1.0;
+        const int64_t resort_max_px = 2000000;
+        if (barcodes.empty() && options.try_harder &&
+            static_cast<int64_t>(roi_w) * roi_h <= resort_max_px)
+        {
+            const cv::Mat src(roi_h, roi_w, CV_8UC1, const_cast<uint8_t *>(roi_data),
+                              static_cast<size_t>(stride));
+            cv::Mat up;
+            cv::resize(src, up, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+            barcodes = ZXing::ReadBarcodes(
+                ZXing::ImageView(up.data, up.cols, up.rows, ZXing::ImageFormat::Lum,
+                                 static_cast<int>(up.step)),
+                zx_opts);
+            if (barcodes.empty())
+            {
+                cv::Mat cl;
+                cv::createCLAHE(3.0, cv::Size(8, 8))->apply(src, cl);
+                cv::resize(cl, up, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+                barcodes = ZXing::ReadBarcodes(
+                    ZXing::ImageView(up.data, up.cols, up.rows, ZXing::ImageFormat::Lum,
+                                     static_cast<int>(up.step)),
+                    zx_opts);
+            }
+            qscale = 0.5; /* rescue quads live in the 2x frame */
+        }
+
         std::vector<DecodeResult> results;
         results.reserve(barcodes.size());
         for (const auto &bc : barcodes)
@@ -232,8 +267,8 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
             const ZXing::Position &pos = bc.position();
             for (int i = 0; i < 4; ++i)
             {
-                r.quad[i].x = static_cast<double>(pos[i].x) + roi_x;
-                r.quad[i].y = static_cast<double>(pos[i].y) + roi_y;
+                r.quad[i].x = pos[i].x * qscale + roi_x;
+                r.quad[i].y = pos[i].y * qscale + roi_y;
             }
 
             r.ec_level = bc.ecLevel();
