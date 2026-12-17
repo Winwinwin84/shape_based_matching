@@ -21,13 +21,34 @@ import numpy as np
 import onnxruntime as ort
 from onnxruntime.quantization import QuantType, quantize_dynamic
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "train_det"))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "train_rec"))
-from train_det import evaluate as det_evaluate  # noqa: E402
-from train_det.dataset import load_rows as det_rows  # noqa: E402
-from train_rec.dataset import load_rows as rec_rows, load_strip, to_blob, bucket_w  # noqa: E402
-from train_rec.train_rec import evaluate_strips  # noqa: E402
-from train_rec.model import CHARSET  # noqa: E402
+_here = os.path.dirname(__file__)
+_det_dir = os.path.abspath(os.path.join(_here, "..", "train_det"))
+_rec_dir = os.path.abspath(os.path.join(_here, "..", "train_rec"))
+
+
+def _isolate_load(dirpath, modname):
+    """Both trainers import top-level modules named `dataset`/`model`, so they
+    cannot coexist on sys.path. Load one trainer with its own dir first, capture
+    what we need, drop the shared names, then load the other."""
+    import importlib
+    for m in ("dataset", "model"):
+        sys.modules.pop(m, None)
+    sys.path.insert(0, dirpath)
+    try:
+        return importlib.import_module(modname)
+    finally:
+        sys.path.remove(dirpath)
+
+
+_td = _isolate_load(_det_dir, "train_det")
+det_evaluate = _td.evaluate
+det_rows = sys.modules["dataset"].load_rows  # train_det/dataset.py
+
+_tr = _isolate_load(_rec_dir, "train_rec")  # binds dataset/model to the rec versions
+_rds = sys.modules["dataset"]  # train_rec/dataset.py
+evaluate_strips = _tr.evaluate_strips
+rec_rows, load_strip, to_blob, bucket_w = _rds.load_rows, _rds.load_strip, _rds.to_blob, _rds.bucket_w
+CHARSET = sys.modules["model"].CHARSET
 
 
 def sess(path, threads):
