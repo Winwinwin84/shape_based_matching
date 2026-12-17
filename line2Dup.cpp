@@ -1552,11 +1552,22 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             g.tps = &tps;
             g.template_id = static_cast<int>(tid);
             g.class_id = cid;
-            coarseSearchTemplate(lm_pyramid[lowest][0], sizes[lowest], T_at_level[lowest],
-                                 coarse_threshold, tps[tid], cid, g.template_id, g.cands);
             groups.push_back(std::move(g));
         }
     }
+    // Templates are independent: search them in parallel into their own
+    // groups. Candidate order inside each group (raster scan) and group order
+    // are unchanged, so the result is bit-identical to the serial loop.
+    parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
+    {
+        for (int gi = a; gi < b; ++gi)
+        {
+            Group &g = groups[gi];
+            coarseSearchTemplate(lm_pyramid[lowest][0], sizes[lowest], T_at_level[lowest],
+                                 coarse_threshold, (*g.tps)[g.template_id], g.class_id,
+                                 g.template_id, g.cands);
+        }
+    });
 
     // Funnel narrowing (opt-in, see setMaxCandidatesPerTemplate): keep only the
     // top-K scoring candidates per template. Match::operator< orders by score
@@ -1576,9 +1587,15 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         cap_group(groups[gi].cands);
 
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
-    for (size_t gi = 0; gi < groups.size(); ++gi)
-        refineIntermediate(lm_pyramid, sizes, threshold,
-                           (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
+    if (pyramid_levels > 2)
+    {
+        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
+        {
+            for (int gi = a; gi < b; ++gi)
+                refineIntermediate(lm_pyramid, sizes, threshold,
+                                   (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
+        });
+    }
     for (size_t gi = 0; gi < groups.size(); ++gi)
         cap_group(groups[gi].cands);
 
@@ -1816,13 +1833,24 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     }
 
     // ---- Phase 4: level-0 refinement (skipped when the multi-patch path already
-    // refined every surviving candidate), then collect in the original order
+    // refined every surviving candidate), then collect in the original order.
+    // Groups are independent; each refineLevel0() call keeps its candidate order.
+    if (!multi_refined)
+    {
+        parallel_for_items(static_cast<int>(groups.size()), [&](int a, int b)
+        {
+            for (int gi = a; gi < b; ++gi)
+            {
+                Group &g = groups[gi];
+                if (!g.cands.empty())
+                    refineLevel0(lm0[0], sizes[0], psize0, tl0, threshold,
+                                 (*g.tps)[g.template_id][0], g.cands);
+            }
+        });
+    }
     for (size_t gi = 0; gi < groups.size(); ++gi)
     {
         Group &g = groups[gi];
-        if (!multi_refined && !g.cands.empty())
-            refineLevel0(lm0[0], sizes[0], psize0, tl0, threshold,
-                         (*g.tps)[g.template_id][0], g.cands);
         matches.insert(matches.end(), g.cands.begin(), g.cands.end());
     }
 
