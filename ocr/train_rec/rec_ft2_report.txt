@@ -1,0 +1,8 @@
+B5 chip-marking recognizer training report
+generated_by=ocr/train_rec/train_rec.py epochs=20 batch=128 lr=0.0003 seed=13
+model=chiprec_ft2.onnx bytes=13052641 sha256=f0f1323e0463d101c7592930ffc624383942b8c9e6485a5b87184317260588f8
+embed_model=chiprec_embed.onnx sha256=b812dd5c6bc5befa22a0e073777901b5ad53e72086504f80a0cff20f57c4634d
+strips: train=37906 val=1827 hold=3661 (hold uses a disjoint generator seed)
+train_seconds=3488
+val  CER=0.0549 exact-read=0.783
+hold CER=0.0510 exact-read=0.793
