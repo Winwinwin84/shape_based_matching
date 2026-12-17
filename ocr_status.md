@@ -65,16 +65,30 @@ Findings (spot-checked):
 - Net: detection is largely correct on real images; the OCR misses are a mix of
   (a) line-merge in det and (b) recognizer dot-matrix misreads.
 
-## PAUSED 2026-12-17 ~19:45 — resume here
+## PAUSED 2026-12-17 ~20:05 — resume here
 
-- All work committed on `feature/ocr-ocv` (this worktree) and
-  `feature/dm-real-robustness` (release_r1 worktree). Nothing pushed.
-- Forward plan is in `ocr/FORWARD_STRATEGY.md`. Next action = **P1** (CPU
-  latency trims: ORT opts/threads, det input size, rec batching) and the
-  **WS-C step-0 probe** (is zxing failing at DM corner geometry or per-module
-  sampling?).
-- Open detection lead from the Line overlays: AHOK line-merge → try line-split /
-  unclip in det (WS-B).
+- All work committed on `feature/ocr-ocv` (this worktree, HEAD `2399e3a`) and
+  `feature/dm-real-robustness` (release_r1 worktree, `c76b630`). Nothing pushed.
+- Forward plan is in `ocr/FORWARD_STRATEGY.md`.
+
+### Resumed P1 (latency), partial
+- Checked ORT session config: `ocr_api.cpp` uses `SessionParams` CPU defaults =
+  `optimize_graphs=true` (**ORT_ENABLE_ALL already on**), intra/inter threads = 0
+  (ORT defaults). So the "ORT graph-opt/threads" sub-lever is **already applied —
+  no win there**. The real P1 levers are **det input size** (320→256/192, trades
+  recall) and **rec batching** (one ORT call for all lines vs per-line).
+- Started a det-vs-rec latency profiler (`dbg1/ocr_profile.py`, NOT committed —
+  temp) to find where the 13.3 ms goes before changing anything. It hit a minor
+  numpy transpose bug (rec crop channel order) and was not run yet.
+
+### Next action on resume
+1. Fix `ocr_profile.py` rec-crop transpose (`np.transpose(cr3,(2,0,1))`) and run
+   it idle → get DET vs REC median split.
+2. If DET dominates → test det input 256/192 (measure recall + latency, keep only
+   if accuracy holds). If REC dominates → implement rec batching in `ocr_read.cpp`.
+3. Alternative high-value path: **WS-C step-0 probe** (is zxing failing at DM
+   corner geometry or per-module sampling?) and the **AHOK line-merge** det lead
+   (line-split / unclip tuning in WS-B).
 
 ## Honest limitations (do not present numbers without these)
 
