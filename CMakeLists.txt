@@ -34,6 +34,11 @@ target_link_libraries(shm_test PRIVATE shm)
 add_executable(shm_stress shm_stress.cpp)
 target_link_libraries(shm_stress PRIVATE shm)
 
+# Task C benchmark harness (SHM_TASK_C_BRIEF.md § 2.2): reads prod_data\
+# (outside the repo) and writes bench_results.csv + bench_report.md per part.
+add_executable(shm_bench shm_bench.cpp)
+target_link_libraries(shm_bench PRIVATE shm)
+
 # Phase-profile harness: compiles the library sources directly into the exe
 # with SHM_PROFILE so the PROF() timers are live; the shm DLL above is
 # unaffected (timers compile to nothing there).
