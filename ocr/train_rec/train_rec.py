@@ -65,6 +65,8 @@ def main():
                     help="continue from the checkpoint (model+optimizer+schedule state)")
     ap.add_argument("--warm", default="",
                     help="warm-start model weights from a checkpoint (fresh optimizer/schedule)")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                    help="training device (auto = cuda if available)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -86,10 +88,14 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     ctc = torch.nn.CTCLoss(blank=0, reduction="mean", zero_infinity=True)
 
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available())
+                          else args.device)
     if args.warm:
         st = torch.load(args.warm, map_location="cpu", weights_only=True)
         model.load_state_dict(st["model"])
         print(f"warm-started weights from {args.warm}")
+    model.to(device)
+    print(f"device: {device}")
 
     # epoch checkpointing: a power loss costs at most one epoch, not the run
     ckpt_path = args.checkpoint or (args.out + ".ckpt.pt")
@@ -108,6 +114,7 @@ def main():
         model.train()
         tot = 0.0
         for x, y, wl, tl in loader:
+            x, y, wl, tl = x.to(device), y.to(device), wl.to(device), tl.to(device)
             logits = model(x)                                  # [N,T,NC]
             logp = F.log_softmax(logits, dim=-1).permute(1, 0, 2)
             loss = ctc(logp, y, wl, tl)
@@ -117,11 +124,12 @@ def main():
             opt.step()
             tot += float(loss.detach()) * x.shape[0]
         sched.step()
-        torch.save({"epoch": ep, "model": model.state_dict(),
+        torch.save({"epoch": ep, "model": {k: v.cpu() for k, v in model.state_dict().items()},
                     "opt": opt.state_dict(), "sched": sched.state_dict()}, ckpt_path)
         if ep % 5 == 0 or ep == args.epochs - 1:
             print(f"epoch {ep:3d} ctc {tot / len(ds):.4f} ({time.time() - t0:.0f}s)")
     model.eval()
+    model.cpu()  # export + ORT eval stay on CPU (product runtime contract)
 
     dummy = torch.zeros(1, 3, 48, 128, dtype=torch.float32)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["logits"],

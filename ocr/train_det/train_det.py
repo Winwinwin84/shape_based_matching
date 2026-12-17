@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--report", default="det_train_report.txt")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--init", default="", help="warm-start weights file (fine-tune)")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                    help="training device (auto = cuda if available)")
     ap.add_argument("--eval-only", action="store_true",
                     help="skip training; evaluate + re-export the report for --out")
     args = ap.parse_args()
@@ -163,6 +165,10 @@ def main():
                 new[k] = torch.from_numpy(init[k].copy()) if k in init else v
         model.load_state_dict(new)
         print(f"warm-started from {args.init}")
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available())
+                          else args.device)
+    model.to(device)
+    print(f"device: {device}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
@@ -172,6 +178,7 @@ def main():
         model.train()
         tot = 0.0
         for x, y in loader:
+            x, y = x.to(device), y.to(device)
             opt.zero_grad()
             loss = bce_dice_loss(model(x), y)
             loss.backward()
@@ -181,6 +188,7 @@ def main():
         if ep % 5 == 0 or ep == args.epochs - 1:
             print(f"epoch {ep:3d} loss {tot / len(ds):.4f} ({time.time() - t0:.0f}s)")
     model.eval()
+    model.cpu()  # export + ORT eval stay on CPU (product runtime contract)
 
     # export with the C++ tensor contract (dynamic H/W, multiples of 16 enforced by caller)
     dummy = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
