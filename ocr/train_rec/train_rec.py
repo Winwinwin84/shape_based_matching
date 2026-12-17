@@ -132,8 +132,11 @@ def main():
     model.cpu()  # export + ORT eval stay on CPU (product runtime contract)
 
     dummy = torch.zeros(1, 3, 48, 128, dtype=torch.float32)
+    # dynamo=False: the torch>=2.14 dynamo exporter fails on this LSTM with
+    # dynamic width axis ("stack expects each tensor to be equal size"); the
+    # legacy TorchScript exporter handles it and produced the original model.
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["logits"],
-                      opset_version=18, do_constant_folding=True,
+                      opset_version=18, do_constant_folding=True, dynamo=False,
                       dynamic_axes={"input": {0: "n", 3: "w"}, "logits": {0: "n", 1: "t"}})
     import onnx
     onnx.save(onnx.load(args.out), args.out)
@@ -146,7 +149,7 @@ def main():
     # B13: line-embedding model from the same trained trunk
     emb = EmbedNet(model).eval()
     torch.onnx.export(emb, dummy, args.embed_out, input_names=["input"], output_names=["embed"],
-                      opset_version=18, do_constant_folding=True,
+                      opset_version=18, do_constant_folding=True, dynamo=False,
                       dynamic_axes={"input": {0: "n", 3: "w"}})
     onnx.save(onnx.load(args.embed_out), args.embed_out)
     eext = args.embed_out + ".data"

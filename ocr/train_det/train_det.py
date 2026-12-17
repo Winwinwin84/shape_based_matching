@@ -193,7 +193,7 @@ def main():
     # export with the C++ tensor contract (dynamic H/W, multiples of 16 enforced by caller)
     dummy = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["probmap"],
-                      opset_version=18, do_constant_folding=True,
+                      opset_version=18, do_constant_folding=True, dynamo=False,
                       dynamic_axes={"input": {2: "h", 3: "w"}, "probmap": {2: "h4", 3: "w4"}})
     import onnx
     onnx.save(onnx.load(args.out), args.out)          # fold external data
