@@ -481,8 +481,10 @@ bool radialVerify(const cv::Mat &scene, const cv::Mat &E, const cv::Mat &V,
     if (!ref.ok)
         return true;
     const double thr = ref.drop_t - drop_margin;
-    const double orient = orient_gate >= 0.0 ? orientScoreAt(E, ref, acx, acy) : 1.0;
-    if (radialDrop(E, V, acx, acy, core_r, o0, o1) >= thr && orient >= orient_gate)
+    // Cheapest gate first: the Sobel-based orientation check only runs for
+    // candidates whose drop already passed (flat confusers fail the drop).
+    if (radialDrop(E, V, acx, acy, core_r, o0, o1) >= thr &&
+        (orient_gate < 0.0 || orientScoreAt(E, ref, acx, acy) >= orient_gate))
         return true;
     if (snap_ncc <= 0.0)
         return false;
@@ -505,14 +507,39 @@ bool radialVerify(const cv::Mat &scene, const cv::Mat &E, const cv::Mat &V,
     cv::Mat W;
     cv::warpAffine(scene, W, M, cv::Size(side, side), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
                    cv::BORDER_REPLICATE);
+    // Two-stage correlation: a full-resolution sweep of the whole window is
+    // the single most expensive step of verification (~1.5 ms), so locate the
+    // optimum on a 2x-downsampled copy first (~6x cheaper) and refine at full
+    // resolution in a +-4 px box around it. The gate value is the full-res
+    // correlation at the refined position, as before.
+    const int S = 2 * half + 1;
+    const int rf = 4;
+    int ox = 0, oy = 0;
     cv::Mat corr;
-    cv::matchTemplate(W, core, corr, cv::TM_CCOEFF_NORMED);
+    if (side >= S + 2 * rf)
+    {
+        cv::Mat W2, core2;
+        cv::resize(W, W2, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+        cv::resize(core, core2, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+        cv::Mat corr2;
+        cv::matchTemplate(W2, core2, corr2, cv::TM_CCOEFF_NORMED);
+        double mv2 = 0.0;
+        cv::Point ml2;
+        cv::minMaxLoc(corr2, nullptr, &mv2, nullptr, &ml2);
+        const int ccx = 2 * ml2.x + core.cols / 2, ccy = 2 * ml2.y + core.rows / 2;
+        ox = std::min(std::max(ccx - half - rf, 0), side - S - 2 * rf);
+        oy = std::min(std::max(ccy - half - rf, 0), side - S - 2 * rf);
+        cv::matchTemplate(W(cv::Rect(ox, oy, S + 2 * rf, S + 2 * rf)), core, corr,
+                          cv::TM_CCOEFF_NORMED);
+    }
+    else
+        cv::matchTemplate(W, core, corr, cv::TM_CCOEFF_NORMED);
     double max_v = 0.0;
     cv::Point max_l;
     cv::minMaxLoc(corr, nullptr, &max_v, nullptr, &max_l);
     if (max_v < snap_ncc)
         return false;
-    const double ncx = max_l.x + half, ncy = max_l.y + half;
+    const double ncx = ox + max_l.x + half, ncy = oy + max_l.y + half;
     if (radialDrop(W, cv::Mat(), ncx, ncy, core_r, o0, o1) < thr)
         return false;
     if (orient_gate >= 0.0 && orientScoreAt(W, ref, ncx, ncy) < orient_gate)

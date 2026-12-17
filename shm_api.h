@@ -454,9 +454,10 @@ SHM_EXPORT int SHM_CALL shm_set_verify_shape(ShmHandle handle, int32_t enable,
  * Needs the training image like shm_set_verify_ncc. Last call wins;
  * per-instance; values ARE stored in the model file and restored by
  * shm_load(). Cost: one extra pass over the template ROI per candidate
- * (~10 us) plus one Sobel (~30 us) when orient_gate >= 0; the snap path adds
- * one warp + matchTemplate per failing candidate (~0.5 ms) and only runs
- * when snap_ncc > 0.
+ * (~10 us) plus one Sobel (~30 us, only when the drop gate passed); the snap
+ * path adds one warp + a two-stage (coarse 2x + full-res refine)
+ * matchTemplate per failing candidate (~0.5 ms) and only runs when
+ * snap_ncc > 0.
  */
 SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
                                               float drop_margin, float snap_ncc,
