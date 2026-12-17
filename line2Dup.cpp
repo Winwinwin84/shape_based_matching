@@ -2069,7 +2069,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                         if (tl.y == 0) quantized.row(0) = 0;
                         if (tl.x + psz.width == source.cols) quantized.col(psz.width - 1) = 0;
                         if (tl.y + psz.height == source.rows) quantized.row(psz.height - 1) = 0;
-                        LinearMemories lmj;
+                        LinearMemories lmj(8); // quantizedToLinearMemories fills lm[0..7]
                         quantizedToLinearMemories(quantized, T0, lmj, &sc0);
                         size_t mi = 0;
                         while (mi < j.members.size())
