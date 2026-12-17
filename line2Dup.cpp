@@ -1036,6 +1036,58 @@ int Detector::inspectPyramidDepth(const cv::Mat &source, const cv::Mat &mask,
     return features_at_level2 >= min_points ? 3 : 2;
 }
 
+#ifdef __AVX2__
+static inline void store_u16(uchar *p, unsigned v) { std::memcpy(p, &v, 2); }
+static inline void store_u32(uchar *p, unsigned v) { std::memcpy(p, &v, 4); }
+static inline void store_u64(uchar *p, unsigned long long v) { std::memcpy(p, &v, 8); }
+
+// 32 pixels of one orientation -> the T destination rows of the linear memory
+// (each gets 32/T consecutive bytes). Short SIMD transposes replace the
+// per-pixel scalar scatter (8 stores/px -> 0.5-1 wide stores/px).
+template <int T>
+static inline void scatter32(uchar *dst[16], int col, const __m256i r)
+{
+    if constexpr (T == 4)
+    {
+        // 8 blocks of 4: rows c=0..3 get bytes c, c+4, ..., c+28 (8 bytes each)
+        const __m256i shuf = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+                                              0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        const __m256i p = _mm256_permutevar8x32_epi32(
+            _mm256_shuffle_epi8(r, shuf), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        store_u64(dst[0] + col, (unsigned long long)_mm256_extract_epi64(p, 0));
+        store_u64(dst[1] + col, (unsigned long long)_mm256_extract_epi64(p, 1));
+        store_u64(dst[2] + col, (unsigned long long)_mm256_extract_epi64(p, 2));
+        store_u64(dst[3] + col, (unsigned long long)_mm256_extract_epi64(p, 3));
+    }
+    else if constexpr (T == 8)
+    {
+        // 4 blocks of 8: rows c=0..7 get bytes c, c+8, c+16, c+24 (4 bytes each)
+        const __m256i shuf = _mm256_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+                                              0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+        const __m256i sh = _mm256_shuffle_epi8(r, shuf);
+        const __m128i lo = _mm256_castsi256_si128(sh);
+        const __m128i hi = _mm256_extracti128_si256(sh, 1);
+        const __m128i v03 = _mm_unpacklo_epi16(lo, hi);
+        const __m128i v47 = _mm_unpackhi_epi16(lo, hi);
+        store_u32(dst[0] + col, (unsigned)_mm_cvtsi128_si32(v03));
+        store_u32(dst[1] + col, (unsigned)_mm_extract_epi32(v03, 1));
+        store_u32(dst[2] + col, (unsigned)_mm_extract_epi32(v03, 2));
+        store_u32(dst[3] + col, (unsigned)_mm_extract_epi32(v03, 3));
+        store_u32(dst[4] + col, (unsigned)_mm_cvtsi128_si32(v47));
+        store_u32(dst[5] + col, (unsigned)_mm_extract_epi32(v47, 1));
+        store_u32(dst[6] + col, (unsigned)_mm_extract_epi32(v47, 2));
+        store_u32(dst[7] + col, (unsigned)_mm_extract_epi32(v47, 3));
+    }
+    else // T == 16: 2 blocks of 16 -> 16 rows, 2 bytes each
+    {
+        alignas(32) uchar o[32];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(o), r);
+        for (int c = 0; c < 16; ++c)
+            store_u16(dst[c] + col, (unsigned)(o[c] | (o[c + 16] << 8)));
+    }
+}
+#endif
+
 // Build the 8 linear memories from a quantized orientation map.
 // P1: fused response map + linearize. For each pixel of the spread quantized
 // image, compute the 8 SIMILARITY_LUT responses (AVX2 vpshufb resolves 32
@@ -1045,21 +1097,12 @@ int Detector::inspectPyramidDepth(const cv::Mat &source, const cv::Mat &mask,
 // With sc, every buffer comes from the per-level scratch pool: the lm[j]
 // headers are pre-sized on the caller thread (so the chunk threads below
 // only write disjoint pixel data into already-allocated memory).
-static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<Mat> &lm,
-                                      LevelScratch *sc = nullptr)
+template <int T>
+static void fusedScatterT(const Mat &spread_quantized, std::vector<Mat> &lm)
 {
-    const int rows = quantized.rows;
-    const int cols = quantized.cols;
-    CV_Assert(rows % T == 0 && cols % T == 0);
+    const int rows = spread_quantized.rows;
+    const int cols = spread_quantized.cols;
     const int mem_w = cols / T;
-    const int mem_h = rows / T;
-    const int mem_cells = mem_w * mem_h;
-
-    Mat spread_quantized = scratchMat(sc ? &sc->spread : nullptr, quantized.size(), CV_8U);
-    spread(quantized, spread_quantized, T);
-    for (int j = 0; j < 8; ++j)
-        lm[j] = scratchMat(sc ? &sc->lm[j] : nullptr, Size(mem_cells, T * T), CV_8U);
-
     parallel_for_items(rows, [&](int a, int b)
     {
 #ifdef __AVX2__
@@ -1075,7 +1118,6 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
                 _mm_loadu_si128(reinterpret_cast<const __m128i *>(l + 16)));
         }
         const __m256i mask0f = _mm256_set1_epi8(0x0F);
-        alignas(32) uchar out[8][32];
 #endif
         for (int y = a; y < b; ++y)
         {
@@ -1101,16 +1143,8 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
                 {
                     const __m256i r = _mm256_max_epu8(_mm256_shuffle_epi8(lut_lo[j], lo),
                                                       _mm256_shuffle_epi8(lut_hi[j], hi));
-                    _mm256_store_si256(reinterpret_cast<__m256i *>(out[j]), r);
+                    scatter32<T>(dst[j], col, r);
                 }
-                for (int k = 0; k < 32; k += T)
-                    for (int c = 0; c < T; ++c)
-                    {
-                        const int idx = k + c;
-                        const int cc = col + k / T;
-                        for (int j = 0; j < 8; ++j)
-                            dst[j][c][cc] = out[j][idx];
-                    }
             }
 #endif
             for (; x < cols; x += T, ++col)
@@ -1129,6 +1163,60 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
             }
         }
     });
+}
+
+// Generic scalar fallback for a T other than 4/8/16 (not used by any current
+// pyramid, kept so the format contract stays valid for arbitrary power-of-2 T).
+static void fusedScatterGeneric(const Mat &spread_quantized, std::vector<Mat> &lm, int T)
+{
+    const int rows = spread_quantized.rows;
+    const int cols = spread_quantized.cols;
+    const int mem_w = cols / T;
+    parallel_for_items(rows, [&](int a, int b)
+    {
+        for (int y = a; y < b; ++y)
+        {
+            const uchar *sp = spread_quantized.ptr<uchar>(y);
+            const int gy = (y % T) * T;
+            const int col_base = (y / T) * mem_w;
+            for (int x = 0; x < cols; ++x)
+            {
+                const unsigned s = sp[x];
+                const unsigned lo = s & 15u;
+                const unsigned hi = s >> 4;
+                const int grid = gy + x % T;
+                const int col = col_base + x / T;
+                for (int j = 0; j < 8; ++j)
+                {
+                    const uchar *l = SIMILARITY_LUT + 32 * j;
+                    lm[j].ptr<uchar>(grid)[col] = std::max(l[lo], l[16 + hi]);
+                }
+            }
+        }
+    });
+}
+
+static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<Mat> &lm,
+                                      LevelScratch *sc = nullptr)
+{
+    const int rows = quantized.rows;
+    const int cols = quantized.cols;
+    CV_Assert(rows % T == 0 && cols % T == 0);
+    const int mem_cells = (cols / T) * (rows / T);
+
+    Mat spread_quantized = scratchMat(sc ? &sc->spread : nullptr, quantized.size(), CV_8U);
+    spread(quantized, spread_quantized, T);
+    for (int j = 0; j < 8; ++j)
+        lm[j] = scratchMat(sc ? &sc->lm[j] : nullptr, Size(mem_cells, T * T), CV_8U);
+
+    if (T == 4)
+        fusedScatterT<4>(spread_quantized, lm);
+    else if (T == 8)
+        fusedScatterT<8>(spread_quantized, lm);
+    else if (T == 16)
+        fusedScatterT<16>(spread_quantized, lm);
+    else
+        fusedScatterGeneric(spread_quantized, lm, T);
 }
 
 std::vector<Match> Detector::match(Mat source, float threshold,
