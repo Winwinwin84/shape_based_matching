@@ -215,12 +215,15 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
 
         ZXing::Barcodes barcodes = ZXing::ReadBarcodes(view, zx_opts);
 
-        /* Rescue pass for small dot-matrix laser-etched codes (real customer
-         * samples decode at 2x scale but not 1x): when the first pass found
-         * nothing and try_harder is on (i.e. not FAST), retry on a 2x cubic
-         * upscale, then on CLAHE + 2x upscale.  Only ever runs on a first-pass
-         * miss, so successful-decode latency is unchanged.  Bounded by a pixel
-         * budget so huge ROIs cannot blow up the retry cost. */
+        /* Rescue passes for small dot-matrix laser-etched codes (real customer
+         * samples decode magnified or with dots merged, not raw): when the
+         * first pass found nothing and try_harder is on (i.e. not FAST), retry
+         * in order — 2x cubic upscale, CLAHE + 2x upscale, then pitch-matched
+         * morphological closings that fuse dot-matrix modules into solid ones
+         * (9px and 5px at 1x, 3px + 2x upscale, 9px + CLAHE + 2x upscale).
+         * They only ever run on a first-pass miss, so successful-decode
+         * latency is unchanged.  Bounded by a pixel budget so huge ROIs cannot
+         * blow up the retry cost. */
         double qscale = 1.0;
         const int64_t resort_max_px = 2000000;
         if (barcodes.empty() && options.try_harder &&
@@ -228,23 +231,53 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
         {
             const cv::Mat src(roi_h, roi_w, CV_8UC1, const_cast<uint8_t *>(roi_data),
                               static_cast<size_t>(stride));
-            cv::Mat up;
-            cv::resize(src, up, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
-            barcodes = ZXing::ReadBarcodes(
-                ZXing::ImageView(up.data, up.cols, up.rows, ZXing::ImageFormat::Lum,
-                                 static_cast<int>(up.step)),
-                zx_opts);
+            const auto decode_mat = [&zx_opts](const cv::Mat &m) {
+                return ZXing::ReadBarcodes(
+                    ZXing::ImageView(m.data, m.cols, m.rows, ZXing::ImageFormat::Lum,
+                                     static_cast<int>(m.step)),
+                    zx_opts);
+            };
+            const auto close_k = [&src](cv::Mat *dst, int k) {
+                cv::morphologyEx(src, *dst, cv::MORPH_CLOSE,
+                                 cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k, k)));
+            };
+            cv::Mat v;
+            cv::resize(src, v, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+            barcodes = decode_mat(v);
+            if (!barcodes.empty())
+                qscale = 0.5;
             if (barcodes.empty())
             {
                 cv::Mat cl;
                 cv::createCLAHE(3.0, cv::Size(8, 8))->apply(src, cl);
-                cv::resize(cl, up, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
-                barcodes = ZXing::ReadBarcodes(
-                    ZXing::ImageView(up.data, up.cols, up.rows, ZXing::ImageFormat::Lum,
-                                     static_cast<int>(up.step)),
-                    zx_opts);
+                cv::resize(cl, v, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+                barcodes = decode_mat(v);
+                if (!barcodes.empty())
+                    qscale = 0.5;
             }
-            qscale = 0.5; /* rescue quads live in the 2x frame */
+            for (int k = 9; k >= 5 && barcodes.empty(); k -= 4)
+            {
+                close_k(&v, k);
+                barcodes = decode_mat(v);
+            }
+            if (barcodes.empty())
+            {
+                close_k(&v, 3);
+                cv::resize(v, v, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+                barcodes = decode_mat(v);
+                if (!barcodes.empty())
+                    qscale = 0.5;
+            }
+            if (barcodes.empty())
+            {
+                close_k(&v, 9);
+                cv::Mat cl9;
+                cv::createCLAHE(3.0, cv::Size(8, 8))->apply(v, cl9);
+                cv::resize(cl9, v, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+                barcodes = decode_mat(v);
+                if (!barcodes.empty())
+                    qscale = 0.5;
+            }
         }
 
         std::vector<DecodeResult> results;
