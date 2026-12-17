@@ -96,7 +96,7 @@ def main():
         cv2.imwrite(os.path.join(out, "images", name), img)
         for payload, quad in res:
             q = "\t".join(f"{v:.1f}" for v in quad)
-            rows.append(f"{name}\t{payload}\treal\tdm_real\treal\t{q}\t1")
+            rows.append(f"images/{name}\t{payload}\treal\tdm_real\treal\t{q}\t1")
         if len(res) > 1:
             print("NOTE multi-code:", f, len(res))
     with open(os.path.join(out, "annotations.tsv"), "w", encoding="utf-8") as fp:
