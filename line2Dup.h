@@ -45,6 +45,7 @@ public:
     ColorGradientPyramid(const cv::Mat &src, const cv::Mat &mask,
                                              float weak_threshold, size_t num_features,
                                              float strong_threshold,
+                                             int nms_kernel_size = 5,
                                              GradScratch *gs = nullptr);
 
     void quantize(cv::Mat &dst) const;
@@ -81,6 +82,7 @@ public:
     float weak_threshold;
     size_t num_features;
     float strong_threshold;
+    int nms_kernel_size; // non-maximum-suppression kernel for candidate spacing (odd, default 5)
     GradScratch *gs_; // pooled buffers for update(); null = fresh allocations (training)
     static bool selectScatteredFeatures(const std::vector<Candidate> &candidates,
                                                                             std::vector<Feature> &features,
@@ -92,20 +94,23 @@ class ColorGradient
 {
 public:
     ColorGradient();
-    ColorGradient(float weak_threshold, size_t num_features, float strong_threshold);
+    ColorGradient(float weak_threshold, size_t num_features, float strong_threshold,
+                  int nms_kernel_size = 5);
 
     std::string name() const;
 
     float weak_threshold;
     size_t num_features;
     float strong_threshold;
+    int nms_kernel_size; // see ColorGradientPyramid::nms_kernel_size
     void read(const cv::FileNode &fn);
     void write(cv::FileStorage &fs) const;
 
     cv::Ptr<ColorGradientPyramid> process(const cv::Mat src, const cv::Mat &mask = cv::Mat(),
                                           GradScratch *gs = nullptr) const
     {
-        return cv::makePtr<ColorGradientPyramid>(src, mask, weak_threshold, num_features, strong_threshold, gs);
+        return cv::makePtr<ColorGradientPyramid>(src, mask, weak_threshold, num_features, strong_threshold,
+                                                 nms_kernel_size, gs);
     }
 };
 
@@ -274,6 +279,22 @@ public:
     {
         modality->weak_threshold = weak;
         modality->strong_threshold = strong;
+    }
+
+    /**
+      * \brief Override the strong-gradient threshold and the candidate non-maximum
+      * suppression kernel used when extracting template features (training time
+      * only; does not affect matching or already-trained templates). Lowering
+      * strong (default 60) admits weaker features from low-contrast parts; a
+      * smaller odd nms kernel (default 5) spaces them more densely, raising the
+      * feature count and the achievable score. 0 keeps the current value.
+      */
+    void setFeatureSensitivity(float strong, int nms_kernel)
+    {
+        if (strong > 0.f)
+            modality->strong_threshold = strong;
+        if (nms_kernel > 0)
+            modality->nms_kernel_size = nms_kernel;
     }
 
     const std::vector<Template> &getTemplates(const std::string &class_id, int template_id) const;

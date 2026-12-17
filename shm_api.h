@@ -318,6 +318,28 @@ SHM_EXPORT int SHM_CALL shm_set_score_relax(ShmHandle handle, float factor);
 SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable);
 
 /*
+ * Override the feature-extraction parameters used at training time (opt-in;
+ * defaults reproduce the library behaviour exactly). Two independent knobs,
+ * either may be left at its default by passing 0:
+ *   strong_threshold  linear-gradient magnitude a candidate must exceed to
+ *                     become a template feature (default 60). Lower it to
+ *                     admit weaker edges from low-contrast or blurry parts,
+ *                     raising the feature count and the achievable score.
+ *                     Ignored when shm_set_auto_contrast is on (that path
+ *                     derives the threshold per template instead).
+ *   nms_kernel        odd size of the non-maximum-suppression window that
+ *                     spaces candidate features (default 5). A smaller kernel
+ *                     packs features more densely on small parts.
+ * Affects templates trained AFTER the call; existing templates are unchanged.
+ * Per-instance, not stored in the model file; re-applied automatically after
+ * shm_load/shm_clear. Returns SHM_ERR_INVALID_ARG if strong_threshold is not
+ * 0 or in [1,255], or nms_kernel is not 0 or an odd value in [1,15].
+ */
+SHM_EXPORT int SHM_CALL shm_set_feature_sensitivity(ShmHandle handle,
+                                                    float strong_threshold,
+                                                    int32_t nms_kernel);
+
+/*
  * Cap the number of candidate positions kept per template at each pyramid
  * funnel stage (opt-in runtime knob for wide search spaces). After the coarse
  * search and after intermediate refinement, only the K highest-scoring

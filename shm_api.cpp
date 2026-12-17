@@ -46,6 +46,8 @@ struct Instance
     float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
     bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
+    float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
+    int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -349,6 +351,44 @@ SHM_EXPORT int SHM_CALL shm_set_auto_contrast(ShmHandle handle, int32_t enable)
     catch (...)
     {
         set_error("shm_set_auto_contrast: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_feature_sensitivity(ShmHandle handle,
+                                                    float strong_threshold,
+                                                    int32_t nms_kernel)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_feature_sensitivity: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        // nms_kernel: 0 = default, else an odd value in [1, 15].
+        if (nms_kernel != 0 && (nms_kernel < 1 || nms_kernel > 15 || (nms_kernel % 2) == 0))
+        {
+            set_error("shm_set_feature_sensitivity: nms_kernel must be 0 or an odd value in [1,15]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        // strong_threshold: 0 = default, else a linear-gradient magnitude in [1, 255].
+        if (strong_threshold != 0.f && !(strong_threshold >= 1.f && strong_threshold <= 255.f))
+        {
+            set_error("shm_set_feature_sensitivity: strong_threshold must be 0 or in [1,255]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->feat_strong = strong_threshold;
+        inst->feat_nms = nms_kernel;
+        inst->det.setFeatureSensitivity(strong_threshold, nms_kernel);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_feature_sensitivity: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -804,6 +844,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
+        inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
 
         cv::FileNode classes = fs["classes"];
         for (cv::FileNodeIterator it = classes.begin(); it != classes.end(); ++it)
@@ -858,6 +899,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
+        inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
         inst->classes.clear();
         return SHM_OK;
     }

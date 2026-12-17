@@ -901,13 +901,15 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
 
 ColorGradientPyramid::ColorGradientPyramid(const Mat &_src, const Mat &_mask,
                                            float _weak_threshold, size_t _num_features,
-                                           float _strong_threshold, GradScratch *_gs)
+                                           float _strong_threshold, int _nms_kernel_size,
+                                           GradScratch *_gs)
     : src(_src),
       mask(_mask),
       pyramid_level(0),
       weak_threshold(_weak_threshold),
       num_features(_num_features),
       strong_threshold(_strong_threshold),
+      nms_kernel_size(_nms_kernel_size),
       gs_(_gs)
 {
     update();
@@ -975,7 +977,7 @@ bool ColorGradientPyramid::extractTemplate(Template &templ) const
     bool no_mask = local_mask.empty();
     float threshold_sq = strong_threshold * strong_threshold;
 
-    int nms_kernel_size = 5;
+    const int nms_kernel_size = this->nms_kernel_size > 0 ? this->nms_kernel_size : 5;
     cv::Mat magnitude_valid = cv::Mat(magnitude.size(), CV_8UC1, cv::Scalar(255));
 
     for (int r = 0+nms_kernel_size/2; r < magnitude.rows-nms_kernel_size/2; ++r)
@@ -1055,14 +1057,17 @@ bool ColorGradientPyramid::extractTemplate(Template &templ) const
 ColorGradient::ColorGradient()
     : weak_threshold(30.0f),
       num_features(63),
-      strong_threshold(60.0f)
+      strong_threshold(60.0f),
+      nms_kernel_size(5)
 {
 }
 
-ColorGradient::ColorGradient(float _weak_threshold, size_t _num_features, float _strong_threshold)
+ColorGradient::ColorGradient(float _weak_threshold, size_t _num_features, float _strong_threshold,
+                             int _nms_kernel_size)
     : weak_threshold(_weak_threshold),
       num_features(_num_features),
-      strong_threshold(_strong_threshold)
+      strong_threshold(_strong_threshold),
+      nms_kernel_size(_nms_kernel_size)
 {
 }
 
@@ -1081,6 +1086,9 @@ void ColorGradient::read(const FileNode &fn)
     weak_threshold = fn["weak_threshold"];
     num_features = int(fn["num_features"]);
     strong_threshold = fn["strong_threshold"];
+    // nms_kernel_size was added later; older model files omit it (default 5).
+    const cv::FileNode nk = fn["nms_kernel_size"];
+    nms_kernel_size = nk.empty() ? 5 : int(nk);
 }
 
 void ColorGradient::write(FileStorage &fs) const
@@ -1089,6 +1097,7 @@ void ColorGradient::write(FileStorage &fs) const
     fs << "weak_threshold" << weak_threshold;
     fs << "num_features" << int(num_features);
     fs << "strong_threshold" << strong_threshold;
+    fs << "nms_kernel_size" << nms_kernel_size;
 }
 /****************************************************************************************\
 *                                                                 Response maps                                                                                    *
