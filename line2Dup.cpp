@@ -2294,19 +2294,12 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
 {
     const int T = T_at_level[0];
 
-    Template tp_local;
-    const Template *ptempl = &tp0;
-    if (tl.x != 0 || tl.y != 0)
-    {
-        tp_local = tp0;
-        for (size_t i = 0; i < tp_local.features.size(); ++i)
-        {
-            tp_local.features[i].x -= tl.x;
-            tp_local.features[i].y -= tl.y;
-        }
-        ptempl = &tp_local;
-    }
-    const Template &templ = *ptempl;
+    // Feature coordinates are template-local (0..template size), and the candidate
+    // center below is translated into patch coordinates, so localSimilarity16()
+    // already lands every feature in patch coordinates. Translating the features by
+    // -tl as well would double-subtract the patch origin and score every patch
+    // candidate at a shifted position (this was the multi-patch recall bug).
+    const Template &templ = tp0;
 
     int border = 8 * T;
     int offset = T / 2 + (T % 2 - 1);
