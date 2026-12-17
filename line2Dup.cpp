@@ -716,6 +716,35 @@ static void fusedGradientForMatch(const Mat &src, Mat &quantized_angle,
         std::vector<uchar> q0(cols), q1(cols), q2(cols);
         computeGradientQuRow(smoothed, a, rows, cols, q0.data(), thr);
         computeGradientQuRow(smoothed, a + 1, rows, cols, q1.data(), thr);
+
+        // AVX2 majority vote, 8 pixels per iteration. Each of the 9 neighbors
+        // contributes a one-hot nibble value (bin&7 -> 1 << 4*(bin&7)) so the
+        // 8 bin counts accumulate in the 8 nibbles of a 32-bit lane, exactly
+        // like the scalar packed-nibble code below (whose table ignores the
+        // valid bit, entries 8..15 duplicate 0..7). The center's valid bit
+        // (byte & 8) gates the output.
+        const __m256i lut = _mm256_setr_epi32(1, 1 << 4, 1 << 8, 1 << 12,
+                                              1 << 16, 1 << 20, 1 << 24, 1 << 28);
+        const __m256i mask7 = _mm256_set1_epi32(7);
+        const __m256i maskValid = _mm256_set1_epi32(8);
+        const __m256i c333 = _mm256_set1_epi32(0x33333333);
+        const __m256i c888 = _mm256_set1_epi32((int)0x88888888u);
+        const __m256i c127 = _mm256_set1_epi32(127);
+        const __m256i vone = _mm256_set1_epi32(1);
+        const __m256i vzero = _mm256_setzero_si256();
+        auto oneHot3 = [&](const uchar *row, int c) -> __m256i
+        {
+            __m256i s = vzero;
+            for (int k = -1; k <= 1; ++k)
+            {
+                const __m256i v = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i *>(row + c + k)));
+                s = _mm256_add_epi32(s, _mm256_permutevar8x32_epi32(
+                    lut, _mm256_and_si256(v, mask7)));
+            }
+            return s;
+        };
+
         for (int r = a + 1; r <= b; ++r)
         {
             computeGradientQuRow(smoothed, r + 1, rows, cols, q2.data(), thr);
@@ -723,7 +752,38 @@ static void fusedGradientForMatch(const Mat &src, Mat &quantized_angle,
             out[0] = 0;
             out[cols - 1] = 0;
             const uchar *qup = q0.data(), *qmd = q1.data(), *qdn = q2.data();
-            for (int c = 1; c < cols - 1; ++c)
+            int c = 1;
+            for (; c + 8 <= cols - 1; c += 8)
+            {
+                const __m256i cbytes = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i *>(qmd + c)));
+                const __m256i vbits = _mm256_and_si256(cbytes, maskValid);
+                const __m256i vcmp = _mm256_cmpeq_epi32(vbits, maskValid);
+                if (_mm256_movemask_ps(_mm256_castsi256_ps(vcmp)) == 0)
+                {
+                    _mm_storel_epi64(reinterpret_cast<__m128i *>(out + c),
+                                     _mm_setzero_si128());
+                    continue;
+                }
+                __m256i acc = _mm256_add_epi32(oneHot3(qup, c),
+                                               _mm256_add_epi32(oneHot3(qmd, c), oneHot3(qdn, c)));
+                const __m256i hit = _mm256_and_si256(_mm256_add_epi32(acc, c333), c888);
+                // Unique majority hit: one bit at position 3+4*bin. Convert
+                // that to bin via 2^(4*bin) in float and its exponent field.
+                const __m256i h3 = _mm256_srli_epi32(hit, 3);
+                const __m256 f = _mm256_cvtepi32_ps(h3);
+                const __m256i e = _mm256_srli_epi32(_mm256_castps_si256(f), 23);
+                const __m256i bin = _mm256_srli_epi32(_mm256_sub_epi32(e, c127), 2);
+                __m256i oh = _mm256_sllv_epi32(vone, bin);
+                oh = _mm256_andnot_si256(_mm256_cmpeq_epi32(hit, vzero), oh);
+                oh = _mm256_and_si256(oh, vcmp);
+                const __m128i lo = _mm256_castsi256_si128(oh);
+                const __m128i hi = _mm256_extracti128_si256(oh, 1);
+                const __m128i p16 = _mm_packus_epi32(lo, hi);
+                const __m128i p8 = _mm_packus_epi16(p16, p16);
+                _mm_storel_epi64(reinterpret_cast<__m128i *>(out + c), p8);
+            }
+            for (; c < cols - 1; ++c)
             {
                 uchar o = 0;
                 if (qmd[c] & 8)
