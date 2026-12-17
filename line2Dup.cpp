@@ -14,6 +14,10 @@ using namespace cv;
 
 #include <atomic>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <vector>
 #include <immintrin.h>   // spread() uses AVX2 byte-OR when the build sets /arch:AVX2
 
 static std::atomic<int> g_parallelism{4};
@@ -31,10 +35,165 @@ void setParallelism(int n)
 int getParallelism() { return g_parallelism.load(); }
 } // namespace line2Dup
 
+// Persistent worker pool, one per calling (LabVIEW worker) thread.
+//
+// parallel_for_items() used to spawn and join up to getParallelism()-1 fresh
+// OS threads on every call; a single find() makes many such calls, so thread
+// creation was a measurable part of the runtime and of the latency tail. The
+// pool lives in a thread_local object: concurrent finds on different caller
+// threads never share or queue on each other's workers, and the workers are
+// reused across calls. The caller executes chunk 0 itself and helps drain the
+// job; the job descriptor lives on the caller's stack and is reclaimed only
+// after every worker chunk has finished and every participating worker has
+// released it, so no per-call heap allocation happens.
+//
+// Chunk ranges (and therefore which worker writes which rows) are identical
+// to the old spawn-per-call implementation, and all writes are to disjoint
+// data, so results remain bit-identical and deterministic.
+//
+// Teardown must NOT join the workers: on Windows/MSVC a DLL's thread_local
+// destructors run inside DLL_THREAD_DETACH, where the loader lock is held.
+// Joining a worker there deadlocks as soon as that worker finishes and needs
+// the loader lock for its own thread-exit processing. Instead the pool owner
+// sets stop, wakes the workers, detaches them and drops its reference to the
+// heap-allocated shared state; every worker owns a reference as well and the
+// state (mutex, condvars) is freed by the last worker on its way out.
+namespace
+{
+struct WorkerPoolState
+{
+    struct Job
+    {
+        void (*run)(void *, int);
+        void *ctx;
+        int items;
+        int chunk;
+        int chunks;
+        std::atomic<int> next;
+        int left;
+    };
+
+    std::mutex m;
+    std::condition_variable cv_start, cv_done;
+    Job *job = nullptr;
+    unsigned gen = 0;
+    int active = 0;
+    bool stop = false;
+    std::vector<std::thread> workers; // owned by the pool owner thread only
+};
+
+static void workerLoop(std::shared_ptr<WorkerPoolState> s)
+{
+    unsigned seen = 0;
+    std::unique_lock<std::mutex> lk(s->m);
+    for (;;)
+    {
+        s->cv_start.wait(lk, [&] { return s->stop || s->gen != seen; });
+        if (s->stop)
+            return;
+        seen = s->gen;
+        WorkerPoolState::Job *j = s->job;
+        if (!j)
+            continue;
+        ++s->active;
+        void (*runFn)(void *, int) = j->run;
+        void *ctx = j->ctx;
+        const int chunks = j->chunks;
+        lk.unlock();
+        int done = 0;
+        for (;;)
+        {
+            const int ci = j->next.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= chunks)
+                break;
+            runFn(ctx, ci);
+            ++done;
+        }
+        lk.lock();
+        j->left -= done;
+        if (--s->active == 0)
+            s->cv_done.notify_all();
+    }
+}
+
+class WorkerPool
+{
+public:
+    WorkerPool() = default;
+    ~WorkerPool()
+    {
+        if (!st_)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(st_->m);
+            st_->stop = true;
+            ++st_->gen;
+        }
+        st_->cv_start.notify_all();
+        for (auto &t : st_->workers)
+            if (t.joinable())
+                t.detach();
+        st_->workers.clear();
+        st_.reset();
+    }
+    WorkerPool(const WorkerPool &) = delete;
+    WorkerPool &operator=(const WorkerPool &) = delete;
+
+    void run(int threads, void (*runFn)(void *, int), void *ctx, WorkerPoolState::Job &j)
+    {
+        if (!st_)
+            st_ = std::make_shared<WorkerPoolState>();
+        WorkerPoolState &s = *st_;
+        const int need = threads - 1;
+        if (static_cast<int>(s.workers.size()) < need)
+        {
+            std::lock_guard<std::mutex> lk(s.m);
+            while (static_cast<int>(s.workers.size()) < need)
+            {
+                std::shared_ptr<WorkerPoolState> ref = st_;
+                s.workers.emplace_back([ref] { workerLoop(ref); });
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(s.m);
+            s.job = &j;
+            ++s.gen;
+        }
+        s.cv_start.notify_all();
+        runFn(ctx, 0);
+        std::unique_lock<std::mutex> lk(s.m);
+        s.cv_done.wait(lk, [&] { return j.left == 0 && s.active == 0; });
+        s.job = nullptr;
+    }
+
+private:
+    std::shared_ptr<WorkerPoolState> st_;
+};
+
+thread_local WorkerPool g_worker_pool;
+
+template <class Fn>
+struct ParallelCtx
+{
+    const Fn *fn;
+    int items;
+    int chunk;
+};
+
+template <class Fn>
+static void parallelTrampoline(void *ctx, int ci)
+{
+    const ParallelCtx<Fn> *c = static_cast<const ParallelCtx<Fn> *>(ctx);
+    const int a = ci * c->chunk;
+    const int b = std::min(c->items, a + c->chunk);
+    (*c->fn)(a, b);
+}
+} // namespace
+
 // Run fn([begin,end)) over `items` split into at most getParallelism() chunks.
 // Chunks write disjoint data, so results are independent of thread interleaving.
 template <class Fn>
-static void parallel_for_items(int items, Fn fn)
+static void parallel_for_items(int items, Fn &&fn)
 {
     const int n = g_parallelism.load();
     if (n <= 1 || items <= 1)
@@ -43,14 +202,22 @@ static void parallel_for_items(int items, Fn fn)
         return;
     }
     const int chunk = (items + n - 1) / n;
-    std::vector<std::thread> threads;
-    for (int a = 0; a < items; a += chunk)
+    const int chunks = (items + chunk - 1) / chunk;
+    if (chunks <= 1)
     {
-        const int b = std::min(items, a + chunk);
-        threads.emplace_back([&fn, a, b] { fn(a, b); });
+        fn(0, items);
+        return;
     }
-    for (auto &t : threads)
-        t.join();
+    ParallelCtx<Fn> ctx{&fn, items, chunk};
+    WorkerPoolState::Job j;
+    j.run = &parallelTrampoline<Fn>;
+    j.ctx = &ctx;
+    j.items = items;
+    j.chunk = chunk;
+    j.chunks = chunks;
+    j.next.store(1, std::memory_order_relaxed);
+    j.left = chunks - 1;
+    g_worker_pool.run(n, &parallelTrampoline<Fn>, &ctx, j);
 }
 
 namespace line2Dup
