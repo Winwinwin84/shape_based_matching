@@ -92,8 +92,51 @@ No synthetic regression; real-domain effect measured via `real_eval.py` after pa
 
 ## 6. Recognizer fine-tune
 
-IN PROGRESS — warm start from `chiprec.onnx` ckpt, 8 epochs @ lr 1.5e-4,
-mix = 25456 synth + 83 real strips ×60. Numbers here when the run completes.
+Round 1: warm start from `chiprec.onnx` ckpt, 8 epochs @ lr 2e-4 batch 128 (GPU),
+mix = 25456 synth + 83 real strips ×60. Export via `--resume` after the
+dynamo-exporter LSTM bug was fixed (`dynamo=False`).
+
+Synthetic val/hold (regression check) — no regression, slight gain:
+
+| Model | val CER | val exact | hold CER | hold exact |
+|---|---:|---:|---:|---:|
+| chiprec.onnx (baseline) | 0.0607 | 0.761 | 0.0559 | 0.776 |
+| chiprec_ft.onnx | 0.0590 | 0.764 | 0.0532 | 0.781 |
+
+Real-domain effect — recognizer alone on the 83 labeled real strips (ORT greedy):
+
+| Model | real-strip CER | exact |
+|---|---:|---:|
+| chiprec.onnx (baseline) | 0.7453 | 1/83 |
+| chiprec_ft.onnx | 0.2882 | 29/83 |
+
+Full OCR pipeline (`real_eval.py ocr`, `pkg_mix` = textdet_ft + chiprec_ft +
+embed_ft) on the 33 real images: exact=2, concat=2, contains=5 (baseline was
+0/33). The `V` folder (single-char) reads; multi-line dot-matrix still fails.
+
+Diagnosis: the detector now localizes real text blocks well (visual check:
+tight boxes on AHOK/AZI lines), but the recognizer still misreads dot-matrix
+glyphs ("AZI149"→"A7Z79", conf 0.84 — confidently wrong, so a conf gate won't
+help). 8 epochs ×60 oversample is too little. Round 2 running: warm from
+chiprec_ft ckpt, 20 epochs @ lr 3e-4, real oversample ×150 (rec_mix2).
+
+## 6b. code2d real-domain detector (self-labeled)
+
+Self-labeled 37 ECC-valid decode quads from the customer DM folder
+(`selflabel_real.py`), oversampled ×10 into the synthetic set (691 rows).
+Trained `detector_real.onnx` (sha 17ab2dd0…, 3603 s): held-out synthetic eval
+152/152 located (100%), 0 FP on negatives, meanIoU 0.944 (baseline 0.960) — no
+synthetic regression.
+
+FLAG_AI on real samples: **37/54 — same as the classical+rescue default (0
+rescues).** Root cause found: the real-mix detector *localizes* 16/17 remaining
+misses (only the phone-unreadable `113715.87` has no box), but zxing-cpp cannot
+decode the cropped dot-matrix symbols. An exhaustive crop preprocessing sweep
+(zoom 1–3 × raw/invert/close3–11/Otsu/adaptive, both polarities) decodes
+**0/3** tested stubborn crops. These sparse dot-matrix DataMatrix codes are
+beyond zxing-cpp's grid sampler; recovering them needs a dedicated dot-matrix
+DM decoder (learned module-grid rectification), not classical preprocessing.
+
 
 ## 7. Context: synthetic acceptance (pre-release, for reference)
 
