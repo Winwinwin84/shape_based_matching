@@ -154,6 +154,109 @@ beyond zxing-cpp's grid sampler; recovering them needs a dedicated dot-matrix
 DM decoder (learned module-grid rectification), not classical preprocessing.
 
 
+## 6c. Post-detection line-split prototype — NEGATIVE result
+
+Hypothesis: the detector merges adjacent lines (e.g. AHOK `AH`+`OK` into one
+box), so splitting merged boxes into single lines would give the recognizer
+cleaner crops and raise accuracy. Tested a faithful Python replica of the
+pipeline (same `pkg_mix` det+rec, same preprocessing/CTC) with a split stage
+(height prior + valley fallback, per the chosen design) + per-band ink trim.
+
+Result on the 33 real images — **no change**: baseline exact=2/concat=2/
+contains=5, split exact=2/concat=2/contains=5.
+
+Why it does not help (root cause, measured):
+- The recognizer adds **phantom characters** on dot-matrix even on *tight*
+  crops. Per-product rec accuracy on the 83 tight manual strips:
+  AHOK 10/12 (reads `AH`/`OK` fine) but ASI019890 10/45 — it systematically
+  emits a spurious trailing char (`ASI`→`ASI9`, `019`→`0199`).
+- In the full pipeline the merged AHOK box splits to `['AH9','OKG2']` (phantom
+  chars), and on some images the det box is wide enough that splitting also
+  reads the adjacent DataMatrix code as text.
+- Detection granularity (the merge) is real but **secondary**: fixing it alone
+  does not move the score because the recognizer then misreads the cleaner
+  crops. The rate-limiter is the **recognizer's dot-matrix misreads**, not
+  detection.
+
+Conclusion: the OCR accuracy lever is **WS-B (recognizer retrained on
+customer-matched dot-matrix data, incl. background negatives to kill phantom
+chars)**, not detection/pipeline tweaks. Line-split is set aside.
+
+## 6d. OCV (embedding mode) on REAL images — below gate with synth-trained embed
+
+P2's alternate gate is "OCV ≥90% correct verdicts". Measured embedding-mode OCV
+(`shm_ocr_ocv_train`/`shm_ocr_ocv_verify`, `pkg_mix` embed = ft1 trunk,
+defaults pass≥0.90 / reject<0.60) on the real samples, through the dll:
+
+- **Test A (strip-level)**: enroll one strip per (product,text) class, verify
+  held-out strips of the same class (POS, n=69) vs foreign-text verifications
+  (NEG, n=72). POS sim med **0.743**, NEG sim med **0.674** — heavily
+  overlapping. Best accuracy over the pass-thresh sweep ≈ **63.8%** (at 0.70).
+  At the default 0.90: POS 0/69 PASS (threshold far too strict for real).
+- **Test B (image-level, production sim)**: enroll each product's constant
+  lines from one image, verify the other images (POS n=68) + foreign-product
+  verifications (NEG n=24). Best ≈ **85.9%** at pass≥0.80 (POS 62/68,
+  NEG 17/24). Still below the 90% gate.
+
+Verdict: the embed model (trained on solid-stroke synthetic) does **not**
+transfer to real dot-matrix well enough for OCV ≥90%. Same root cause as the
+rec gap: domain mismatch, not architecture. Actions: re-test with the round-3
+(dot-matrix-trained) trunk embed; if still short, a contrastive embed fine-tune
+on real strips is the identified path. Thresholds here were swept on the same
+data (calibration, not held-out) — treat the best-case numbers as optimistic.
+
+## 6e. Recognizer round 3 — dot-matrix synthetic data — BIG WIN, shipped candidate
+
+Round-2's lesson was that the data, not epochs, is the lever. Built
+`ocr/tools/synth_dotmatrix.py`: renders text → converts glyph strokes to a dot
+pattern (pitch 3–5 px, radius ~0.5·pitch) → Gaussian dot-bleed → etched on
+light OR dark substrate (random polarity) → reuses synth_chip photometric.
+5% empty-label (background-only) strips teach the CTC blank to suppress
+phantom chars. Includes the real per-line strings (AH/OK/ASI/019/890/AZI/149/
+229/…). 15000 strips, seed 777, montage visually matched to customer style.
+
+Mix `rec_mix3` = 30436 (round-1 mix: solid synth + real×60) + 15000 dot-matrix
+= 45436. Real-strip weight kept at round-1 level (round-2's ×150 over-weighting
+was the regression cause). Warm-start from round-1 ckpt, 8 ep, lr 1e-4, cosine,
+GPU train, CPU export/eval (contract). Model `chiprec_ft3.onnx`
+(c76618fbdf29…), embed `chiprec_embed3.onnx` (469b1160f2cf…).
+
+| Gate | ft1 (shipped) | ft3 (round 3) | verdict |
+|---|---|---|---|
+| Real strips exact (83) | 29/83 | **60/83** | ✅ +31 |
+| Real strips CER | 0.366 | **0.106** | ✅ |
+| — AHOK | 10/12 | 10/12 | = |
+| — ASI019890 | 10/45 | **32/45** | ✅ phantom chars mostly gone |
+| — AZI149150 | 4/21 | **13/21** | ✅ |
+| — V | 5/5 | 5/5 | = |
+| Synth hold CER / exact | 0.0532 / 0.781 | 0.0533 / 0.763 | ✅ no CER regression |
+| Pipeline exact (33, dll) | 2/33 | **5/33** | ✅ |
+| Pipeline contains (33) | 5/33 | 5/33 | = |
+| OCR latency (idle CPU) | 13.3/18.0 ms | **10.6/18.0 ms** | ✅ (same arch) |
+
+Note: an intermediate epoch-5 export scored 62/83 strips (the last 2 epochs at
+near-zero cosine lr slightly overfit: 60/83). Kept the fully-documented epoch-7
+export; the 2-strip difference is within noise.
+
+Line-split re-test with ft3: now that rec reads clean crops, the valley split
+produces correct per-line reads (`ASI`,`019`,`890`; `AH`; `OK`) and lifts
+contains 5→6, but exact stays 5: residual phantom chars on loose split bands
+(`AHH`, `8900`) and over-segmentation reading the DataMatrix code as text
+(`LOTA34681`) pollute the concat. NOT shipped to C++ (no exact gain, added
+complexity, DM-as-text false-positive risk).
+
+OCV re-test with the ft3 trunk embed (dot-matrix trained): strip-level best
+61.0% (pass≥0.70), image-level best 87.0% (pass≥0.75) — essentially unchanged
+vs ft1-embed (63.8%/85.9%). Rec-domain training does NOT fix the embed;
+real-domain OCV ≥90% needs a dedicated contrastive fine-tune of the embed on
+real strips (next lever, not yet done).
+
+P2 gate status ("OCR exact ≥8/33 OR OCV ≥90%"): exact 5/33, OCV 87% — both
+improved substantially, neither gate fully met yet. Remaining exact-read
+blockers are now specific: (a) det merges AHOK's two lines (split helps but
+over-segments), (b) residual phantom chars on det-crops looser than training
+strips, (c) DM code inside text boxes read as text.
+
 ## 7. Context: synthetic acceptance (pre-release, for reference)
 
 | Metric | value |

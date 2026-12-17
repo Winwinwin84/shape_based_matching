@@ -1,29 +1,33 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-17 ~19:25 — Track B + RELEASE done on synthetic data
+Last updated: 2026-12-18 ~02:15 — Track B + RELEASE done on synthetic data
 (tag `ocr-v1.0.0-synth`); real-sample validation done (OCR + DM), fine-tunes
-evaluated. Nothing pushed (local commits + tag only).
+evaluated. Rec round-3 (dot-matrix synth) is a big real-data win. Nothing
+pushed (local commits + tag only).
 
 ## Current state
 
 | Item | Value |
 |---|---|
-| Branch (this work) | `feature/ocr-ocv` @ `6604a9f` (worktree `ocr_ocv`) |
+| Branch (this work) | `feature/ocr-ocv` (worktree `ocr_ocv`) |
 | DM robustness branch | `feature/dm-real-robustness` @ `c76b630` (worktree `release_r1`, off `release/r1-merge`) |
 | Release | `release/r1-merge` @ `dbcec3c`, tag **`ocr-v1.0.0-synth`** |
 | Real OCR samples | `D:\OpenCode\Projects\BitmapAI\Image\OCR` (33 imgs, 4 products) |
 | Real DM samples | `D:\OpenCode\Projects\BitmapAI\Image\Datamatrix` (54 imgs) |
 | Results tables | `ocr/real_results.md` (authoritative, kept current) |
 | Training device | RTX 4060 Laptop (torch 2.14.1+cu126); export + ORT eval on CPU |
+| Candidate package (real domain) | `pkg_mix3`: textdet_ft + **chiprec_ft3** + embed3 |
 
 ## Real-sample results (vs VDM target: OCR/OCV ~2.5 ms, DM ~2 ms)
 
-| Leg | Baseline (synth-trained) | After real fine-tune |
-|---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 (rec ft1; ft2 regressed to 0) |
-| DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) |
-| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ **2.8 ms** (unchanged) |
-| OCR latency (idle CPU) | — | 13.3 ms med / 18.0 ms p95 |
+| Leg | Baseline (synth-trained) | ft1 | **ft3 (dot-matrix, current best)** |
+|---|---|---|---|
+| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** |
+| OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
+| OCV verify (real, image-level best) | — | — | 87% (needs contrastive embed ft) |
+| DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) | 37/54 |
+| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | 27/54 @ 2.8 ms |
+| OCR latency (idle CPU) | — | 13.3/18.0 ms | **10.6/18.0 ms** |
 
 Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
 
@@ -34,10 +38,17 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
    originals are UPRIGHT (earlier 90CW assumption was rotated glyphs).
 2. **Det fine-tune** — `textdet_ft.onnx` (f11e459e…): synth val recall 0.8147 vs
    0.8114 baseline (no regression); localizes real text blocks tightly.
-3. **Rec fine-tune** — `chiprec_ft.onnx` (c6c20675…): real-strip CER 0.745→0.288,
+3. **Rec fine-tune round 1** — `chiprec_ft.onnx` (c6c20675…): real-strip CER 0.745→0.288,
    exact 1→29/83; synth no regression. Round-2 (real ×150, 20 ep, lr 3e-4)
    improved synthetic (hold CER 0.051) but REGRESSED real (strip CER 0.482,
-   pipeline exact 0/33) → **kept round 1**; round 2 is a dead-end.
+   pipeline exact 0/33) → round 2 is a dead-end.
+3b. **Rec fine-tune round 3 (dot-matrix) — current best** — `chiprec_ft3.onnx`
+   (c76618fbdf29…): added a customer-matched **dot-matrix synthetic generator**
+   (`ocr/tools/synth_dotmatrix.py`, 15k strips, both polarities, 5% empty-label
+   negatives) to the round-1 mix (real weight unchanged). Real-strip exact
+   **29→60/83** (CER 0.366→0.106), pipeline exact **2→5/33**, synth hold CER
+   unchanged (0.0533). Warm-start from round-1, 8 ep, lr 1e-4. This is the
+   single biggest real-data win — confirms the "matched data, not epochs" thesis.
 4. **DM rescue chain** (`code2d/code_decode.cpp`, branch `feature/dm-real-robustness`)
    — on first-pass miss (not FAST): 2x upscale → CLAHE+2x → pitch-matched closings.
    Real DM 29→37/54, payload disagreements 0, FAST unchanged.
@@ -65,37 +76,36 @@ Findings (spot-checked):
 - Net: detection is largely correct on real images; the OCR misses are a mix of
   (a) line-merge in det and (b) recognizer dot-matrix misreads.
 
-## PAUSED 2026-12-17 ~20:05 — resume here
+## Progress 2026-12-18 — rec round-3 shipped candidate
 
-- All work committed on `feature/ocr-ocv` (this worktree, HEAD `2399e3a`) and
-  `feature/dm-real-robustness` (release_r1 worktree, `c76b630`). Nothing pushed.
-- Forward plan is in `ocr/FORWARD_STRATEGY.md`.
+- Rec round-3 (dot-matrix synth) is the current best: pipeline exact 5/33,
+  real-strip 60/83, latency 10.6/18.0 ms idle. Candidate package `pkg_mix3`.
+- Line-split prototype re-tested with ft3: lifts contains 5→6 but not exact
+  (residual phantom chars + DM-code over-segmentation) → NOT shipped to C++.
+- OCV (embedding mode) measured on real images for the first time: image-level
+  best 87%, strip-level best 61% — below the 90% gate; the rec-domain embed does
+  not transfer, needs a dedicated contrastive embed fine-tune on real strips.
 
-### Resumed P1 (latency), partial
-- Checked ORT session config: `ocr_api.cpp` uses `SessionParams` CPU defaults =
-  `optimize_graphs=true` (**ORT_ENABLE_ALL already on**), intra/inter threads = 0
-  (ORT defaults). So the "ORT graph-opt/threads" sub-lever is **already applied —
-  no win there**. The real P1 levers are **det input size** (320→256/192, trades
-  recall) and **rec batching** (one ORT call for all lines vs per-line).
-- Started a det-vs-rec latency profiler (`dbg1/ocr_profile.py`, NOT committed —
-  temp) to find where the 13.3 ms goes before changing anything. It hit a minor
-  numpy transpose bug (rec crop channel order) and was not run yet.
-
-### Next action on resume
-1. Fix `ocr_profile.py` rec-crop transpose (`np.transpose(cr3,(2,0,1))`) and run
-   it idle → get DET vs REC median split.
-2. If DET dominates → test det input 256/192 (measure recall + latency, keep only
-   if accuracy holds). If REC dominates → implement rec batching in `ocr_read.cpp`.
-3. Alternative high-value path: **WS-C step-0 probe** (is zxing failing at DM
-   corner geometry or per-module sampling?) and the **AHOK line-merge** det lead
-   (line-split / unclip tuning in WS-B).
+### Next actions (forward strategy P2/P3)
+1. **Push OCR exact ≥8/33**: the blockers are now specific — (a) AHOK two-line
+   merge (split helps but over-segments), (b) phantom chars on det-crops looser
+   than training strips, (c) DataMatrix code read as text. Highest-value: a
+   det-crop-consistency fine-tune (train rec on det-cropped real strips, not
+   just tight manual crops) + more dot-matrix variety.
+2. **OCV ≥90% path**: contrastive (triplet/arcface) fine-tune of the embed on the
+   83 real strips + dot-matrix synth; enroll multiple references per text.
+3. **P1 latency** (idle CPU): det input 320→256/192 (measure recall tradeoff),
+   rec batching (one ORT call per image). Already at ORT_ENABLE_ALL/default
+   threads (no win there). det/rec profiler `dbg1/ocr_profile.py` (temp).
+4. **WS-C** (DM learned sampler) deferred per user: OCR accuracy first, DM later.
 
 ## Honest limitations (do not present numbers without these)
 
-1. **OCR real accuracy still low** (2/33 exact). Detector localizes real text
-   well, but the recognizer misreads dot-matrix glyphs ("AZI149"→"A7Z79",
-   conf 0.84 — confidently wrong, conf gate won't help). Round-2 fine-tune aims
-   to close this; 83 real strips is a small domain sample.
+1. **OCR real accuracy improved but still low** (5/33 exact). The dot-matrix
+   round-3 rec fixed most phantom-char misreads on tight strips (60/83), but
+   full-image exact is capped by det line-merge, looser det-crops than training
+   strips, and the DataMatrix code being read as text. 33 real images / 83
+   strips is a small domain sample — synthetic realism is the main lever.
 2. **16 stubborn DM codes are a zxing-cpp limit, not a pipeline bug.** The real
    detector localizes 16/17 remaining misses, but an exhaustive crop-preprocessing
    sweep (zoom 1–3 × raw/invert/close3–11/Otsu/adaptive, both polarities) decodes
@@ -103,7 +113,7 @@ Findings (spot-checked):
    sampler. Recovery needs a learned dot-matrix DM decoder (future work).
    Only `113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails).
 3. **Latency not yet at VDM parity.** DM FAST path is close (2.8 ms med vs 2 ms
-   target). OCR engine is 13.3 ms med vs 2.5 ms target — needs smaller det input
+   target). OCR engine is 10.6 ms med vs 2.5 ms target — needs smaller det input
    / ROI / ORT graph opts. DM default p95 (135 ms) is the miss-only rescue chain.
    All latency re-measured on idle CPU.
 4. **Filename `Fail_<reason>`** = rejected by OTHER inspection tests
@@ -113,11 +123,11 @@ Findings (spot-checked):
 
 ## Remaining follow-ups
 
-- OCR real accuracy: collect MORE real labeled strips (round-2 showed more epochs
-  on the same 83 hurts); add dot-matrix synthetic augmentation matched to the
-  customer laser style.
-- OCR latency toward VDM parity (det input size / ROI / ORT graph opts) — currently
-  13.3 ms vs 2.5 ms target.
+- OCR real accuracy: dot-matrix synth (round-3) worked — add MORE variety and a
+  det-crop-consistency fine-tune; collect MORE real labeled strips if available.
+- OCV: contrastive embed fine-tune on real strips to reach ≥90% (currently 87%).
+- OCR latency toward VDM parity (det input size / ROI / rec batching) — currently
+  10.6 ms vs 2.5 ms target.
 - Decide merge of `feature/dm-real-robustness` into release branch; whether to push.
 - `feature/shm-dll-api` NOT fast-forwarded (main worktree dirty `line2Dup.cpp`).
 
