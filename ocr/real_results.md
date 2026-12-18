@@ -365,3 +365,64 @@ because far fewer images now run the full rescue chain. Latency work
 (b) FAST path unchanged at 27/54 @ 3.4 ms — single-pass by definition.
 (c) The morph-close rescue chain now earns its keep on only 2 images
 (`close9`); candidate for trimming once per-frame latency is tuned.
+
+## 9. DM latency optimization — pre-downscaled fast path (2026-12-19)
+
+Plan: `ocr/DM_LATENCY_PLAN.md`. Code: commit `734bb8e`, tests `7a4b659`
+on `feature/dm-real-robustness` (no push).
+
+**Finding.** zxing-cpp builds a 1/3-size pyramid layer for camera frames
+(`max(w,h) > 500`) and almost all real DM decodes happen on that layer, after
+the wasted full-resolution scan. Pre-building the exact same 3× box average
+(`(sum+4)/9`, strided ROI aware) and scanning it once with `tryDownscale=false`
+reproduces the payloads at ~1/10 the scan work. `tryDenoise` is what makes 3.x
+decode the sparse dot-matrix grids (without it: 27/54, the FAST hit set).
+
+**Pipeline for eligible ROIs** (`try_downscale && !is_pure`, `max > 500`,
+`min >= 3`, and zxing would build exactly one 1/3 layer; disabled for
+`NO_DOWNSCALE`, `PURE`, small frames and multi-layer huge frames, which keep
+the legacy path unchanged):
+
+1. Default (try-harder): 1/3-scale `GlobalHistogram + denoise` → if miss,
+   `LocalAverage + denoise`.
+2. Non-FAST miss: 1/3-scale 3×3 morphological close → `LocalAverage + denoise`
+   (recovers `115345.73`, `115406.48`; 1/3-scale close3 is equivalent to
+   close9 at full resolution).
+3. Still miss: bounded full-resolution single-layer fallback (LocalAverage,
+   GlobalHistogram, LocalAverage+denoise; `tryDownscale=false`), then stop —
+   no legacy upscale/CLAHE/close sweep on large frames.
+4. FAST: single 1/3-scale `LocalAverage` pass, no denoise, no rescue (same
+   27/54 hit set and payload parity as before).
+5. Thread-local grow-only downscale buffer; manual 3×3 box average is
+   0.25 ms/image vs OpenCV `INTER_AREA` 1.08 ms (measured on the 54 samples).
+
+**Real-sample results** (idle CPU, `shm.dll`, `real_eval.py dm` 3 runs):
+
+| Metric | Baseline (`08eaf21`) | **After pre3 path** |
+|---|---:|---:|
+| Default decode (`flags=0`) | 53/54 | **53/54** (only miss `113715.87`) |
+| Default median / p95 | 13.2 / 56 ms | **2.0–2.1 / 4.0–5.0 ms** |
+| DM-only default median / p95 / max | 10.8 / 45.9 / 540 ms | **1.3–1.5 / 3.4–4.0 / 26.9–30.2 ms** |
+| All-format default median / p95 / max | 13.2 / 56 / ~580 ms | **1.3–1.8 / 3.8–4.3 / 37.9–42.3 ms** |
+| FAST decode / median / p95 / max | 27/54 / 2.3 / 3.8 / 4.7 ms | **27/54 / 0.7 / 1.1–1.6 / 1.2–1.8 ms** |
+| Payload disagreements vs old DLL / def-vs-fast | 0 | **0** |
+
+Per-image breakdown (54 samples): 45 decode on pre3 GH+denoise, 6 on pre3
+LA+denoise (`094336.81`, `112446.11`, `113026.10`, `113133.57`, `113232.72`,
+`115257.49`), 2 on pre3 close3+LA+denoise (`115345.73`, `115406.48`),
+1 expected miss (`113715.87`, ~27 ms median; worst all-format ~38–42 ms).
+The previous 540–700 ms worst case was the full-res upscale/CLAHE/close chain,
+now gone for large frames. Per-image timings appended in
+`Image\Datamatrix\decode_results.csv` (`pre3_pass`, `pre3_def_ms`,
+`pre3_fast_ok`, `pre3_fast_ms`).
+
+**Validation.** Suites all pass: probe 60/60, API 135/135 (added large-frame
+pre3 coverage: DataMatrix/QR quad mapping, FAST, NO_DOWNSCALE, PURE, ROI,
+padded stride, multi-code), pipeline 26/26, grade 30/30, pattern 15/15,
+`shm_test`, `shm_vision_stress` PASS. `NO_DOWNSCALE`/`PURE` paths are
+intentionally unchanged and remain slow on the 54 real samples
+(`NO_DOWNSCALE`: 15/54 @ ~300 ms median — documented, not a regression).
+Honest caveats: the pre3 path targets the >500 px single-pyramid-layer domain;
+codes visible only at full resolution in such frames rely on the 3-pass
+fallback (not hit by the 54 real samples), and multi-layer giant frames still
+use the legacy pipeline.

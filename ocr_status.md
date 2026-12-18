@@ -1,16 +1,17 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-18 ~02:15 — Track B + RELEASE done on synthetic data
-(tag `ocr-v1.0.0-synth`); real-sample validation done (OCR + DM), fine-tunes
-evaluated. Rec round-3 (dot-matrix synth) is a big real-data win. Nothing
-pushed (local commits + tag only).
+Last updated: 2026-12-19 — DM latency pre3 fast path landed
+(`feature/dm-real-robustness` @ `7a4b659`): default 53/54 at ~2.1 ms med /
+4–5 ms p95 (was 13.2 / 56 ms), FAST 27/54 at ~0.7 ms. Rec round-3
+(dot-matrix synth) is a big real-data win. Nothing pushed (local commits +
+tag only).
 
 ## Current state
 
 | Item | Value |
 |---|---|
 | Branch (this work) | `feature/ocr-ocv` (worktree `ocr_ocv`) |
-| DM robustness branch | `feature/dm-real-robustness` @ `c76b630` (worktree `release_r1`, off `release/r1-merge`) |
+| DM robustness branch | `feature/dm-real-robustness` @ `7a4b659` (worktree `release_r1`, off `release/r1-merge`) |
 | Release | `release/r1-merge` @ `dbcec3c`, tag **`ocr-v1.0.0-synth`** |
 | Real OCR samples | `D:\OpenCode\Projects\BitmapAI\Image\OCR` (33 imgs, 4 products) |
 | Real DM samples | `D:\OpenCode\Projects\BitmapAI\Image\Datamatrix` (54 imgs) |
@@ -26,8 +27,9 @@ pushed (local commits + tag only).
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
 | OCR contains (33) | — | 5/33 | 5/33 → **10/33** w/ splitter |
 | OCV verify (real, image-level best) | — | — | 87% (needs contrastive embed ft) |
-| DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 upgrade, `08eaf21`) |
-| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | 27/54 @ 3.4 ms (single-pass by design) |
+| DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 + pre3, `734bb8e`) |
+| DM latency (idle CPU, default) | 4.4/136 ms (2.3.0) | 13.2/56 ms (3.2.2) | **~2.1/4–5 ms** (DM-only 1.4/3.7 ms) |
+| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | **27/54 @ 0.7 ms** (single-pass by design) |
 | OCR latency (idle CPU) | — | 13.3/18.0 ms | **10.6/18.0 ms** |
 
 Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
@@ -55,6 +57,12 @@ Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
    Real DM 29→37/54, payload disagreements 0, FAST unchanged.
 5. **code2d real detector** — self-labeled 37 ECC-valid quads (`selflabel_real.py`),
    `detector_real.onnx` (17ab2dd0…): synth eval 152/152, 0 FP, no regression.
+6. **DM latency pre3 path** (`734bb8e`, tests `7a4b659`, 2026-12-19) — build
+   zxing's 1/3-size pyramid layer once and scan it with `tryDownscale=false`:
+   GH+denoise → LA+denoise → close3+LA+denoise → bounded full-res single-layer
+   fallback; FAST stays one LA pass. Default median 13.2→~2.1 ms, p95 56→4–5 ms,
+   53/54 and 0 payload disagreements; legacy path kept for small/PURE/
+   NO_DOWNSCALE/multi-layer frames. Details: `ocr/real_results.md` §9.
 
 ## Detection verification (Line overlays) — new tool
 
@@ -113,12 +121,11 @@ Findings (spot-checked):
    2.3.0's grid sampler rejected (no learned decoder needed after all). Only
    `113715.87_Fail_Im1.2DID_Cap2_B.png` remains (phone fails on it too).
    Per-image table: `Image\Datamatrix\decode_results.csv`.
-3. **Latency not yet at VDM parity.** DM FAST path is close (2.8 ms med vs 2 ms
-   target). OCR engine is 10.6 ms med vs 2.5 ms target — needs smaller det input
-   / ROI / ORT graph opts. DM default median rose 4.4→13.2 ms with the 3.2.2
-   upgrade (binarizer sweep on hard frames; p95 improved 136→56 ms since far
-   fewer images run the rescue chain) — pass-ordering/chain-capping is open work.
-   All latency re-measured on idle CPU.
+3. **DM reaches VDM parity; OCR latency still open.** DM pre3 path is ~2.1 ms
+   default med (target ~2 ms) and 0.7 ms FAST, p95 4–5 ms, worst miss ~27–
+   42 ms (bounded). `NO_DOWNSCALE`/`PURE`/small legacy path remains slow by
+   design. OCR engine is 10.6 ms med vs 2.5 ms target — needs smaller det
+   input / ROI / ORT graph opts. All latency re-measured on idle CPU.
 4. **Filename `Fail_<reason>`** = rejected by OTHER inspection tests
    (contamination/edge chip/mold void), NOT unreadable markings — every miss is
    an engine failure, not a bad sample (see `real_results.md` §0).
