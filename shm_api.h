@@ -606,12 +606,19 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *                               SHM_CODE_FLAG_FORMAT_SHIFT)
  * Unknown/reserved bits are rejected with SHM_ERR_INVALID_ARG.
  *
- * Rescue pass (unless SHM_CODE_FLAG_FAST): when the classical full-frame pass
- * finds nothing, the (ROI) image is retried on a 2x cubic upscale and then on
- * CLAHE + 2x upscale — this recovers small dot-matrix laser-etched DataMatrix
- * codes that only decode at magnification.  It runs only on a first-pass miss,
- * so successful-decode latency is unchanged; miss latency grows by the two
- * extra passes (bounded to ROIs of 2 MP and below).
+ * Large-frame fast path: when SHM_CODE_FLAG_NO_DOWNSCALE is not set and the
+ * (ROI) image would produce a single zxing-cpp 1/3-size pyramid layer, decoding
+ * starts on a 1/3-size copy (GlobalHistogram+denoise first by default,
+ * LocalAverage for FAST).  On a non-FAST miss the small image gets a 3x3
+ * closing rescue (the 1/3-scale counterpart of close9), then bounded
+ * single-layer full-resolution fallback passes.  This is transparent to
+ * callers; returned quads are still in source-image pixels.
+ *
+ * Legacy rescue (small/ineligible frames, unless SHM_CODE_FLAG_FAST): when
+ * the classical full-frame pass finds nothing, the (ROI) image is retried on
+ * 2x cubic upscale, CLAHE + 2x upscale, and pitch-matched closings; this
+ * recovers small dot-matrix laser-etched codes that need magnification.  It
+ * runs only on a first-pass miss, bounded to ROIs of 2 MP and below.
  *
  * max_results: output capacity AND maximum symbols decoded, 1..255.
  *
