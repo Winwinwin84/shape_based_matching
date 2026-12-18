@@ -57,6 +57,7 @@ struct Instance
     float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
     bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
+    int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
     int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
     int verify_ncc = 0;           // NCC pose verification: 0 off (see shm_set_verify_ncc)
@@ -1097,6 +1098,34 @@ SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode)
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_occlusion(ShmHandle handle, int32_t percent)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_occlusion: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (percent < 0 || percent > 75)
+        {
+            set_error("shm_set_occlusion: percent must be in [0,75] (0 = off)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->occlusion = percent;
+        inst->det.setOcclusion(percent);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_occlusion: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -1765,8 +1794,65 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             class_ids.push_back(class_id);
         }
 
+        // Occlusion tolerance (shm_set_occlusion): pad the scene so poses whose
+        // template bounding box extends beyond the true frame are evaluated at
+        // all (partially out-of-frame parts). The border REPLICATES the frame
+        // content: a constant border would create a step edge along the true
+        // frame that straight model edges harvest for free credit (measured:
+        // ~84 raw credit on the torture set). Out-of-frame features find no
+        // real edge in the replicated band, so they simply fail to contribute,
+        // while the detector's budget denominator (numFeatures - allowed)
+        // implements the PatMax-style "up to percent% may be missing" scoring.
+        // The pad is sized from the largest level-0 template bbox among the
+        // searched classes and rounded up to the pyramid alignment. Internal
+        // coordinates stay in padded space; the output loop shifts x/y back.
+        int occl_pad = 0;
+        if (inst->occlusion > 0)
+        {
+            int max_ext = 0;
+            for (const auto &kv : inst->classes)
+            {
+                if (!class_ids.empty() && kv.first != class_ids[0])
+                    continue;
+                for (size_t t = 0; t < kv.second.infos.size(); ++t)
+                {
+                    const std::vector<line2Dup::Template> &tp =
+                        inst->det.getTemplates(kv.first, int(t));
+                    if (!tp.empty())
+                        max_ext = std::max(max_ext, std::max(tp[0].width, tp[0].height));
+                }
+            }
+            occl_pad = int(std::ceil(inst->occlusion / 100.0 * max_ext));
+            occl_pad = (occl_pad + align - 1) & ~(align - 1);
+            if (occl_pad > 0)
+            {
+                // REPLICATE, not constant: a black border creates a strong step
+                // edge along the true frame (a "seam") that straight model edges
+                // near the boundary harvest for free credit - measured on the
+                // Cognex torture set: a false out-of-frame pose earned ~84 raw
+                // credit from the seam alone. Replicated border content produces
+                // no step, so out-of-frame features see a content continuation
+                // (mostly flat) instead of an artificial straight edge. Padded
+                // straight from the true image so the alignment pad adds no seam.
+                cv::Mat padded;
+                cv::copyMakeBorder(img, padded, occl_pad, occl_pad + (H2 - height),
+                                   occl_pad, occl_pad + (W2 - width), cv::BORDER_REPLICATE);
+                scene = padded;
+            }
+        }
+
         std::vector<line2Dup::Match> matches;
-        { PROF(t_m, api_match); matches = inst->det.match(scene, min_score, class_ids); }
+        // Per-pose occlusion normalization: the true frame inside the padded
+        // scene (see padding above). Features clipped by it are excused exactly,
+        // separate from the in-frame occlusion budget in the detector.
+        line2Dup::OcclInfo occl_info;
+        const line2Dup::OcclInfo *occl = nullptr;
+        if (inst->occlusion > 0)
+        {
+            occl_info.valid = cv::Rect(occl_pad, occl_pad, width, height);
+            occl = &occl_info;
+        }
+        { PROF(t_m, api_match); matches = inst->det.match(scene, min_score, class_ids, cv::Mat(), occl); }
 
         struct Result
         {
@@ -2009,11 +2095,14 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         for (int32_t i = 0; i < n_out; ++i)
         {
             const Result &r = results[size_t(keep[size_t(i)])];
-            xs[i] = r.x;
-            ys[i] = r.y;
+            xs[i] = r.x - occl_pad; // back to true scene coordinates
+            ys[i] = r.y - occl_pad;
             angles[i] = r.angle;
             scales[i] = r.scale;
-            scores[i] = r.score;
+            // Occlusion renormalization can push the raw score above 100
+            // (fewer missing features than the budget allows); the API score
+            // stays in [0,100]. With occlusion off this min() is a no-op.
+            scores[i] = std::min(100.0, r.score);
         }
         *out_count = n_out;
         return SHM_OK;

@@ -1741,8 +1741,51 @@ static void quantizedToLinearMemories(const Mat &quantized, int T, std::vector<M
         fusedScatterGeneric(spread_quantized, lm, T);
 }
 
+// Number of template features whose scene position at pose origin (template
+// bbox top-left in scene coordinates) falls inside the valid rectangle.
+// Used for the occlusion frame guard (see OcclInfo).
+static int visibleFeatures(const Template &templ, Point origin, const Rect &valid)
+{
+    int vis = 0;
+    for (size_t i = 0; i < templ.features.size(); ++i)
+    {
+        const int sx = origin.x + templ.features[i].x;
+        const int sy = origin.y + templ.features[i].y;
+        if (sx >= valid.x && sx < valid.x + valid.width &&
+            sy >= valid.y && sy < valid.y + valid.height)
+            ++vis;
+    }
+    return vis;
+}
+
+// Zero the gradient codes outside the true frame (OcclInfo::valid, full-resolution
+// coordinates). The quantized map covers [origin, origin + size*2^l) in full
+// coordinates; pixels outside valid are set to code 0 ("no edge"), so features
+// landing in the occlusion padding earn exactly zero LUT credit instead of
+// harvesting border/seam content. Boundary-straddling pixels round inward
+// (conservative: a few real edge pixels at the frame rim are dropped, matching
+// the existing hysteresis outer-ring zeroing).
+static void zeroOutsideValid(Mat &quantized, Point origin, int l, const Rect &valid)
+{
+    const int s = 1 << l;
+    int x0 = (valid.x - origin.x + s - 1) / s;
+    int y0 = (valid.y - origin.y + s - 1) / s;
+    int x1 = (valid.x + valid.width - origin.x) / s;
+    int y1 = (valid.y + valid.height - origin.y) / s;
+    const int R = quantized.rows, C = quantized.cols;
+    x0 = std::max(0, std::min(x0, C));
+    x1 = std::max(0, std::min(x1, C));
+    y0 = std::max(0, std::min(y0, R));
+    y1 = std::max(0, std::min(y1, R));
+    if (x0 > 0) quantized(Rect(0, 0, x0, R)).setTo(0);
+    if (x1 < C) quantized(Rect(x1, 0, C - x1, R)).setTo(0);
+    if (y0 > 0) quantized(Rect(0, 0, C, y0)).setTo(0);
+    if (y1 < R) quantized(Rect(0, y1, C, R - y1)).setTo(0);
+}
+
 std::vector<Match> Detector::match(Mat source, float threshold,
-                                   const std::vector<std::string> &class_ids, const Mat mask) const
+                                   const std::vector<std::string> &class_ids, const Mat mask,
+                                   const OcclInfo *occl) const
 {
     PROF(t_match, match_total);
     PROF_COUNT(finds);
@@ -1794,6 +1837,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             { PROF(t2, grad); q = modality->process(lvl_src, lvl_mask, &sc.grad); }
             Mat &quantized = sc.quantized.get(sz, CV_8U);
             { PROF(t3, quant); q->quantize(quantized); }
+            if (occl) zeroOutsideValid(quantized, Point(0, 0), l, occl->valid);
             { PROF(t4, lm); quantizedToLinearMemories(quantized, T_at_level[l], lm_pyramid[l][0], &sc); }
             sizes[l] = quantized.size();
         }
@@ -1900,7 +1944,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         {
             for (int gi = a; gi < b; ++gi)
                 refineIntermediate(lm_pyramid, sizes, threshold,
-                                   (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands);
+                                   (*groups[gi].tps)[groups[gi].template_id], groups[gi].cands, occl);
         });
     }
 
@@ -1992,6 +2036,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
             if (tl0.y == 0) quantized.row(0) = 0;
             if (tl0.x + psize0.width == source.cols) quantized.col(psize0.width - 1) = 0;
             if (tl0.y + psize0.height == source.rows) quantized.row(psize0.height - 1) = 0;
+            if (occl) zeroOutsideValid(quantized, tl0, 0, occl->valid);
             { PROF(tl0m, l0_lm); quantizedToLinearMemories(quantized, T0, lm0[0], &sc0); }
         }
         else
@@ -2094,6 +2139,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                         if (tl.y == 0) quantized.row(0) = 0;
                         if (tl.x + psz.width == source.cols) quantized.col(psz.width - 1) = 0;
                         if (tl.y + psz.height == source.rows) quantized.row(psz.height - 1) = 0;
+                        if (occl) zeroOutsideValid(quantized, tl, 0, occl->valid);
                         LinearMemories lmj(8); // quantizedToLinearMemories fills lm[0..7]
                         { PROF(tml, l0_lm); quantizedToLinearMemories(quantized, T0, lmj, &sc0); }
                         size_t mi = 0;
@@ -2110,7 +2156,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                                 ++mi;
                             }
                             refineLevel0(lmj, sizes[0], psz, tl, threshold,
-                                         (*g.tps)[g.template_id][0], sub);
+                                         (*g.tps)[g.template_id][0], sub, occl);
                             for (size_t s = 0; s < sub.size(); ++s)
                                 surv[gi].push_back(std::make_pair(size_t(sub[s].origin_idx), sub[s]));
                         }
@@ -2138,6 +2184,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                 { PROF(tfg, l0_grad); q0 = modality->process(source, mask, &sc0.grad); }
                 Mat &quantized = sc0.quantized.get(source.size(), CV_8U);
                 { PROF(tfq, l0_quant); q0->quantize(quantized); }
+                if (occl) zeroOutsideValid(quantized, Point(0, 0), 0, occl->valid);
                 { PROF(tfl, l0_lm); quantizedToLinearMemories(quantized, T0, lm0[0], &sc0); }
             }
         }
@@ -2156,7 +2203,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                 Group &g = groups[gi];
                 if (!g.cands.empty())
                     refineLevel0(lm0[0], sizes[0], psize0, tl0, threshold,
-                                 (*g.tps)[g.template_id][0], g.cands);
+                                 (*g.tps)[g.template_id][0], g.cands, occl);
             }
         });
     }
@@ -2220,14 +2267,16 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
     // candidate vector geometrically would move (string-carrying) Match objects
     // repeatedly for every template.
     PROF(t_scan, coarse_scan);
-    // Gate as an integer compare: score(raw) = (raw*100.f)/(4*num_features) is
+    // Gate as an integer compare: score(raw) = (raw*100.f)/(4*denom) is
     // non-decreasing in the raw sum (each feature contributes at most 4, so
     // raw is in [0, 4*num_features]), hence "score > threshold" is a threshold
     // on raw itself. raw_thr is found by binary search evaluating the original
     // float expression O(log) times; the per-pixel test then needs no float
-    // arithmetic at all. Bit-identical: same predicate, same score expression.
+    // arithmetic at all. Bit-identical: same predicate, same score expression
+    // (denom == num_features unless occlusion tolerance is enabled).
     const int max_raw = 4 * num_features;
-    const auto score_of = [num_features](int v) { return (v * 100.f) / (4 * num_features); };
+    const int denom = score_denom(num_features);
+    const auto score_of = [denom](int v) { return (v * 100.f) / (4 * denom); };
     int raw_thr = max_raw + 1; // nothing passes unless some raw clears the gate
     {
         int lo = 0, hi = max_raw;
@@ -2271,7 +2320,7 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
 // global linear memories). Level 0 is handled by refineLevel0().
 void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const std::vector<Size> &sizes,
                                   float threshold, const TemplatePyramid &tp,
-                                  std::vector<Match> &candidates) const
+                                  std::vector<Match> &candidates, const OcclInfo *occl) const
 {
     for (int l = pyramid_levels - 2; l >= 1; --l)
     {
@@ -2283,6 +2332,12 @@ void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const s
         int offset = T / 2 + (T % 2 - 1);
         int max_x = size.width - tp[start].width - border;
         int max_y = size.height - tp[start].height - border;
+
+        // True frame at this pyramid level (reduction factor 2 per level).
+        Rect valid_l;
+        if (occl)
+            valid_l = Rect(occl->valid.x >> l, occl->valid.y >> l,
+                           occl->valid.width >> l, occl->valid.height >> l);
 
         const Template &templ = tp[start];
         const int numFeatures = static_cast<int>(templ.features.size());
@@ -2317,7 +2372,19 @@ void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const s
             {
                 best_r = best_idx >> 4;
                 best_c = best_idx & 15;
-                best_score = (best_raw * 100.f) / (4 * numFeatures);
+                int denom = score_denom(numFeatures);
+                if (occl)
+                {
+                    // Budget semantics: the denominator stays numFeatures -
+                    // allowed (clipping beyond the budget lowers the score, it
+                    // does not renormalize it away); poses with < 25% of the
+                    // model inside the true frame are rejected outright.
+                    const int vis = visibleFeatures(templ,
+                        Point((x / T - 8 + best_c) * T, (y / T - 8 + best_r) * T), valid_l);
+                    if (vis * 4 < numFeatures)
+                        denom = 0;
+                }
+                best_score = denom > 0 ? (best_raw * 100.f) / (4 * denom) : 0.f;
             }
             // Update current match
             match2.similarity = best_score;
@@ -2339,7 +2406,7 @@ void Detector::refineIntermediate(const LinearMemoryPyramid &lm_pyramid, const s
 // refinement result is bit-identical to the global computation.
 void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, Point tl,
                             float threshold, const Template &tp0,
-                            std::vector<Match> &candidates) const
+                            std::vector<Match> &candidates, const OcclInfo *occl) const
 {
     const int T = T_at_level[0];
 
@@ -2388,7 +2455,17 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         {
             best_r = best_idx >> 4;
             best_c = best_idx & 15;
-            best_score = (best_raw * 100.f) / (4 * numFeatures);
+            int denom = score_denom(numFeatures);
+            if (occl)
+            {
+                // Budget semantics (see refineIntermediate): the pose origin
+                // in full scene coordinates is (xl/T - 8 + best_c)*T + tl.
+                const Point org((xl / T - 8 + best_c) * T + tl.x, (yl / T - 8 + best_r) * T + tl.y);
+                const int vis = visibleFeatures(templ, org, occl->valid);
+                if (vis * 4 < numFeatures)
+                    denom = 0;
+            }
+            best_score = denom > 0 ? (best_raw * 100.f) / (4 * denom) : 0.f;
         }
         // Update current match (translate back to image coordinates)
         match2.similarity = best_score;

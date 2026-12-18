@@ -162,6 +162,24 @@ inline Match::Match(int _x, int _y, float _similarity, const std::string &_class
 }
 
 /**
+ * \brief Occlusion-tolerance context for one match() call (see Detector::setOcclusion).
+ *
+ * `valid` is the TRUE scene rectangle inside the (padded) image passed to
+ * match(): the caller pads the scene so out-of-frame poses can be evaluated,
+ * and `valid` marks where real image data actually is. At each refined pose
+ * the score denominator stays 4*(numFeatures - allowed) with allowed =
+ * numFeatures * percent / 100 (a fixed budget: features clipped by the frame
+ * beyond the budget lower the score, they do not renormalize it), but poses
+ * with less than 25% of the model features inside `valid` score 0 - too
+ * little of the part is present to trust. Null = no frame guard (bit-identical
+ * when occlusion is 0).
+ */
+struct OcclInfo
+{
+    cv::Rect valid; // true frame inside the padded scene, full-resolution coords
+};
+
+/**
  * \brief Set the number of threads used internally by match() for per-image work
  * (gradient quantization, response maps). Clamped to [1, hardware_concurrency].
  * Process-wide setting; thread-safe to call, but call it before starting finds.
@@ -182,7 +200,8 @@ public:
 
     std::vector<Match> match(cv::Mat sources, float threshold,
                                                      const std::vector<std::string> &class_ids = std::vector<std::string>(),
-                                                     const cv::Mat masks = cv::Mat()) const;
+                                                     const cv::Mat masks = cv::Mat(),
+                                                     const OcclInfo *occl = nullptr) const;
 
     int addTemplate(const cv::Mat sources, const std::string &class_id,
                                     const cv::Mat &object_mask, int num_features = 0);
@@ -270,6 +289,29 @@ public:
     void setMaxCandidatesPerTemplate(int k) { max_cands_per_template_ = k < 0 ? 0 : k; }
 
     /**
+     * \brief Occlusion tolerance (opt-in, default 0 = bit-identical behavior).
+     *
+     * Up to this percent of the model's features may be missing (hidden by
+     * another object, or outside the scene) while the pose is still scored as
+     * if only the remaining features existed: the score denominator becomes
+     * 4*(numFeatures - allowed) instead of 4*numFeatures, so a pose where the
+     * visible features match perfectly scores 100 even when heavily occluded.
+     * Raw scores above 100 are NOT capped inside the detector (ordering is
+     * preserved); the API layer clamps reported scores to 100.
+     *
+     * The caller (shm_api) must pad the scene so poses whose template bounding
+     * box extends beyond the frame are evaluated at all; features landing in
+     * the padding contribute little credit (the padding replicates the border
+     * content, see shm_find). When match() is given an OcclInfo (see there),
+     * poses with < 25% of the model inside the true frame score 0.
+     *
+     * Cost: renormalization lowers the bar for EVERY pose, so false-positive
+     * pressure rises with the percent; pair it with a higher score threshold.
+     */
+    void setOcclusion(int percent) { occlusion_ = percent < 0 ? 0 : (percent > 75 ? 75 : percent); }
+    int occlusion() const { return occlusion_; }
+
+    /**
      * \brief Override the gradient-magnitude thresholds used at training time
      * (squared-gradient units: a feature survives when magnitude = dx^2+dy^2 >
      * strong^2, and the orientation quantization uses weak^2). Used by the
@@ -322,6 +364,16 @@ protected:
     int refine_mode_ = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float coarse_score_factor_ = 1.0f;
     int max_cands_per_template_ = 0; // 0 = unlimited (see setMaxCandidatesPerTemplate)
+    int occlusion_ = 0; // occlusion tolerance percent (see setOcclusion)
+
+    // Score denominator with occlusion tolerance: the raw sum is divided by
+    // 4*score_denom(numFeatures) instead of 4*numFeatures. With occlusion_ == 0
+    // this returns numFeatures, so the score expression is bit-identical.
+    int score_denom(int numFeatures) const
+    {
+        const int d = numFeatures - (numFeatures * occlusion_) / 100;
+        return d < 1 ? 1 : d;
+    }
 
     typedef std::vector<Template> TemplatePyramid;
     typedef std::map<std::string, std::vector<TemplatePyramid>> TemplatesMap;
@@ -339,11 +391,12 @@ protected:
     void refineIntermediate(const LinearMemoryPyramid &lm_pyramid,
                             const std::vector<cv::Size> &sizes,
                             float threshold, const TemplatePyramid &tp,
-                            std::vector<Match> &candidates) const;
+                            std::vector<Match> &candidates,
+                            const OcclInfo *occl) const;
 
     void refineLevel0(const LinearMemories &lm0, cv::Size gsize, cv::Size psize, cv::Point tl,
                       float threshold, const Template &tp0,
-                      std::vector<Match> &candidates) const;
+                      std::vector<Match> &candidates, const OcclInfo *occl) const;
 };
 
 } // namespace line2Dup

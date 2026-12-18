@@ -484,6 +484,44 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
  */
 SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode);
 
+/*
+ * shm_set_occlusion: occlusion tolerance for shm_find() (opt-in).
+ *
+ * percent = 0 (default): every model feature must find an edge; a score is a
+ *   fraction of the FULL model. This is the historical, validated behaviour.
+ * percent = 1..75: up to this percent of the model's features may be missing
+ *   (hidden by another object, or outside the scene) and the score is
+ *   renormalized over the rest: score = raw*100 / (4*(features - allowed)).
+ *   A pose whose visible features match perfectly scores 100 even when 75% of
+ *   the part is hidden. This mirrors the occlusion tolerance of HALCON
+ *   find_shape_models / Cognex PatMax occlusion settings.
+ *
+ * With percent > 0, shm_find() additionally searches poses whose template
+ * bounding box extends beyond the scene frame: the scene is padded with a
+ * replicated border (a black border would create a step edge along the frame
+ * that straight model edges could harvest for free credit), and features
+ * CLIPPED BY THE FRAME simply find no edge there, so they lower the raw score
+ * without renormalizing it: the denominator stays 4*(features - allowed) with
+ * allowed = features * percent / 100. A pose with more of the model clipped
+ * than the budget allows scores below 100 accordingly; poses with less than
+ * 25% of the model inside the frame score 0. So a part partially OUT OF FRAME
+ * can be found at its true pose as long as the visible portion matches well.
+ * Reported x/y remain in true scene coordinates (a part centre may be outside
+ * the frame). Cost: the padded scene is larger, so the coarse search slows
+ * down roughly with the padded area (a 50% setting on a large template can
+ * multiply find time), and renormalization lowers the bar for EVERY pose -
+ * false-positive pressure rises with the percent, so raise min_score
+ * accordingly (a heavily renormalized false match can otherwise pass a low
+ * threshold). The opt-in verification gates judge occluded poses against the
+ * padded border and will typically reject them; disable them or accept the
+ * stricter behaviour. ICP refinement may decline a heavily occluded pose
+ * (too few correspondences) and fall back to the un-refined pose.
+ *
+ * Last call wins; per-instance; NOT stored in the model file (re-apply after
+ * shm_load(), like shm_set_refine / shm_set_max_candidates).
+ */
+SHM_EXPORT int SHM_CALL shm_set_occlusion(ShmHandle handle, int32_t percent);
+
 #ifdef SHM_PROFILE
 /* Diagnostics only: these exist solely in builds that define SHM_PROFILE
  * (the shm_prof harness). They accumulate wall time per pipeline phase and

@@ -1477,6 +1477,78 @@ static void test_verify_radial()
     shm_destroy(h2);
 }
 
+// ---------------------------------------------------------------------------
+// Occlusion tolerance (shm_set_occlusion)
+// ---------------------------------------------------------------------------
+static void test_occlusion(const cv::Mat &templ)
+{
+    printf("\n[occlusion] shm_set_occlusion (partially out-of-frame part)\n");
+    // Flat black scene (matches shm_add_template's zero padding context) with
+    // the part pasted clipped at the left edge: template columns 155..269 land
+    // at x 0..114, rows at y 165..434 -> true centre (-20.5, 299.5). That is
+    // 57% clipped: beyond a 50% budget (such poses are not even searched: the
+    // pad only covers pct% of the model extent) but inside a 60% one.
+    const int S = 640;
+    const double cx = -20.5, cy = 299.5;
+    cv::Mat scene = cv::Mat::zeros(S, S, CV_8U);
+    templ.colRange(155, templ.cols).copyTo(
+        scene(cv::Rect(0, 165, templ.cols - 155, templ.rows)));
+
+    ShmHandle h = shm_create();
+    int rc = shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                              0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "t");
+    CHECK(rc == SHM_OK, "occlusion: train translation model");
+
+    // Argument contract: only [0,75] accepted; 0 (off) is the default.
+    CHECK(shm_set_occlusion(h, -1) == SHM_ERR_INVALID_ARG, "occlusion: rejects -1");
+    CHECK(shm_set_occlusion(h, 76) == SHM_ERR_INVALID_ARG, "occlusion: rejects 76");
+    CHECK(shm_set_occlusion(h, 0) == SHM_OK, "occlusion: accepts 0");
+
+    // Off (default): poses whose bbox leaves the frame are never evaluated, so
+    // nothing is found near the true pose (nearest evaluable pose is ~155 px in).
+    FindResult off = do_find(h, scene, "t", 40.f, 8, 0.5f, 0.5f);
+    bool off_near = false;
+    for (int i = 0; i < off.count; ++i)
+        if (std::hypot(off.x[i] - cx, off.y[i] - cy) < 20.0)
+            off_near = true;
+    CHECK(!off_near, "occlusion off: out-of-frame part not found at true pose");
+
+    // On at 60%: the true pose is found with a full score (the clip is inside
+    // the budget); the reported centre is negative, proving the padded-
+    // coordinate shift-back. Position tolerance is loose on purpose: a score
+    // plateau of ~100 spans a few px around the true pose.
+    rc = shm_set_occlusion(h, 60);
+    CHECK(rc == SHM_OK, "occlusion: accepts 60");
+    FindResult on = do_find(h, scene, "t", 40.f, 8, 0.5f, 0.5f);
+    int best = -1;
+    for (int i = 0; i < on.count; ++i)
+        if (best < 0 || on.score[i] > on.score[best])
+            best = i;
+    bool on_near = best >= 0 && std::hypot(on.x[best] - cx, on.y[best] - cy) <= 6.0;
+    CHECK(on_near, "occlusion 60%: out-of-frame part found at true pose");
+    if (on_near)
+    {
+        CHECK(on.score[best] >= 90.f, "occlusion 60%: in-budget clip scores >= 90");
+        CHECK(on.x[best] < 0.0, "occlusion 60%: out-of-frame centre reported");
+        printf("  found (%.1f,%.1f) score=%.1f (gt %.1f,%.1f)\n",
+               on.x[best], on.y[best], on.score[best], cx, cy);
+    }
+
+    // Determinism: the padded search is bit-identical across repeats.
+    FindResult on2 = do_find(h, scene, "t", 40.f, 8, 0.5f, 0.5f);
+    CHECK(on2.count == on.count && on2.x == on.x && on2.y == on.y && on2.score == on.score,
+          "occlusion: repeat find bit-identical");
+
+    // A fully visible part is still found with the flag on (no regression).
+    cv::Mat full = cv::Mat::zeros(S, S, CV_8U);
+    templ.copyTo(full(cv::Rect(166, 166, templ.cols, templ.rows)));
+    FindResult f = do_find(h, full, "t", 40.f, 8, 0.5f, 0.5f);
+    CHECK(f.count > 0 && std::hypot(f.x[0] - 301.0, f.y[0] - 301.0) <= 6.0,
+          "occlusion 60%: fully visible part still found");
+
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1519,6 +1591,7 @@ int main(int argc, char **argv)
     test_verify_ncc(scene, templ);
     test_verify_shape();
     test_verify_radial();
+    test_occlusion(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
