@@ -26,8 +26,8 @@ pushed (local commits + tag only).
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
 | OCR contains (33) | — | 5/33 | 5/33 → **10/33** w/ splitter |
 | OCV verify (real, image-level best) | — | — | 87% (needs contrastive embed ft) |
-| DM decode (54 imgs) | 29/54 | **37/54** (rescue chain) | 37/54 |
-| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | 27/54 @ 2.8 ms |
+| DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 upgrade, `08eaf21`) |
+| DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | 27/54 @ 3.4 ms (single-pass by design) |
 | OCR latency (idle CPU) | — | 13.3/18.0 ms | **10.6/18.0 ms** |
 
 Full per-run numbers, latency, and caveats in `ocr/real_results.md`.
@@ -107,15 +107,17 @@ Findings (spot-checked):
    full-image exact is capped by det line-merge, looser det-crops than training
    strips, and the DataMatrix code being read as text. 33 real images / 83
    strips is a small domain sample — synthetic realism is the main lever.
-2. **16 stubborn DM codes are a zxing-cpp limit, not a pipeline bug.** The real
-   detector localizes 16/17 remaining misses, but an exhaustive crop-preprocessing
-   sweep (zoom 1–3 × raw/invert/close3–11/Otsu/adaptive, both polarities) decodes
-   0/3 — these sparse dot-matrix DataMatrix codes are beyond zxing-cpp's grid
-   sampler. Recovery needs a learned dot-matrix DM decoder (future work).
-   Only `113715.87_Fail_Im1.2DID_Cap2_B.png` is genuinely unreadable (phone fails).
+2. **RESOLVED: the 16 stubborn DM codes were a zxing-cpp VERSION limit.** The
+   vendored engine upgrade 2.3.0 → 3.2.2 (`08eaf21`, `feature/dm-real-robustness`)
+   decodes 53/54 — the 3.x DM reader handles the sparse dot-matrix grids that
+   2.3.0's grid sampler rejected (no learned decoder needed after all). Only
+   `113715.87_Fail_Im1.2DID_Cap2_B.png` remains (phone fails on it too).
+   Per-image table: `Image\Datamatrix\decode_results.csv`.
 3. **Latency not yet at VDM parity.** DM FAST path is close (2.8 ms med vs 2 ms
    target). OCR engine is 10.6 ms med vs 2.5 ms target — needs smaller det input
-   / ROI / ORT graph opts. DM default p95 (135 ms) is the miss-only rescue chain.
+   / ROI / ORT graph opts. DM default median rose 4.4→13.2 ms with the 3.2.2
+   upgrade (binarizer sweep on hard frames; p95 improved 136→56 ms since far
+   fewer images run the rescue chain) — pass-ordering/chain-capping is open work.
    All latency re-measured on idle CPU.
 4. **Filename `Fail_<reason>`** = rejected by OTHER inspection tests
    (contamination/edge chip/mold void), NOT unreadable markings — every miss is

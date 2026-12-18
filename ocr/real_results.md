@@ -37,6 +37,9 @@ Full domain shift confirmed: engine hallucinates synthetic-charset text
 
 ## 2. DataMatrix leg — `shm_code_decode` on 54 real images
 
+> **SUPERSEDED by §8** (zxing-cpp 3.2.2 upgrade → 53/54). Table below is the
+> historical 2.3.0-engine record, kept for traceability.
+
 | Pass | flags | decoded | inverted used | median | p95 |
 |---|---|---:|---:|---:|---:|
 | default | try-harder+rotate+invert+downscale | 29/54 | 6 | 3.3 ms | 6.6 ms |
@@ -330,3 +333,35 @@ multi-line images. Opt-in flag keeps the latency-sensitive default path fast.
 | CER | 0.157 |
 | acceptance checks passed | 47/47 |
 | engine latency (synthetic bench) | 20.4 ms median |
+
+## 8. DM engine upgrade: vendored zxing-cpp 2.3.0 → 3.2.2 — 37 → 53/54
+
+The §2 ceiling (37/54) was an **engine-version limit, not a pipeline limit**.
+Bake-off on the same 54 images with the same rescue policy:
+
+| Engine | Reads | Only miss | med / p95 |
+|---|---|---|---|
+| dll: zxing-cpp 2.3.0 + rescue v2 (§2) | 37/54 | 17 misses | 4.4 / 136 ms |
+| zxing-cpp 3.2.2 (python bindings, raw+close9 only) | 53/54 | `113715.87` | 12.8 / 324 ms |
+| **dll: zxing-cpp 3.2.2 + rescue (shipped)** | **53/54** | **`113715.87`** | **13.2 / 56 ms** |
+
+`113715.87_Fail_Im1.2DID_Cap2_B.png` is the sample phone readers also fail —
+matching the customer's expectation exactly (53/54). Payload disagreements
+default-vs-fast: 0. Per-image table: `Image\Datamatrix\decode_results.csv`.
+
+Key 3.x behavior changes found & adapted (all in `code2d/code_decode.cpp`,
+details in `third_party/zxing/VENDORED.md`): `tryHarder` no longer sweeps
+binarizers (emulated: LocalAverage → GlobalHistogram → +denoise — this alone
+was worth 38→53); `symbol()` polarity flipped to luminance (grading fix);
+DM `version()` now "HxW" (mapped back to numeric, public API unchanged).
+Project moved C++17 → C++20 (3.x headers require it). All suites pass:
+probe 60/60, api 120/120, pipeline 26/26, grade 30/30, shm_test,
+vision_stress. Commit `08eaf21` on `feature/dm-real-robustness`.
+
+Honest notes: (a) default-path median rose 4.4 → 13.2 ms — the binarizer
+sweep + 3.x tryHarder is heavier on hard frames; p95 *improved* 136 → 56 ms
+because far fewer images now run the full rescue chain. Latency work
+(pass ordering, chain capping, ROI from detector) is the open P1 task.
+(b) FAST path unchanged at 27/54 @ 3.4 ms — single-pass by definition.
+(c) The morph-close rescue chain now earns its keep on only 2 images
+(`close9`); candidate for trimming once per-frame latency is tuned.
