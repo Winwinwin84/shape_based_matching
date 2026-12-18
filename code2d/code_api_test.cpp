@@ -572,6 +572,123 @@ int main()
         check(rc == SHM_OK && one.count == 1, "max_results=1 limits decoding to one symbol");
     }
 
+    std::cout << "[A3] large-frame pre3 path: quads, flags, multi-code, ROI\n";
+    {
+        const cv::Mat dm_large = make_matrix(kDmHello, 30, 4);
+        Buffers b(1);
+        int rc = decode_mat(h, dm_large, 0, 0, 0, 0, 0, b);
+        check(rc == SHM_OK && b.count == 1 && slot_text_is(b, 0, "HELLO-123"),
+              "large DataMatrix decodes through pre3 path");
+        if (b.count == 1)
+        {
+            double cx = 0.0, cy = 0.0;
+            center_of(b, 0, &cx, &cy);
+            check(std::fabs(cx - dm_large.cols * 0.5) < 6.0 &&
+                      std::fabs(cy - dm_large.rows * 0.5) < 6.0,
+                  "large DataMatrix quad center mapped back to source coordinates");
+        }
+
+        const std::string payload = "PRE3-LARGE-QR";
+        const cv::Mat qr = make_qr(payload, 1, cv::QRCodeEncoder::CORRECT_LEVEL_L, 8);
+        const int qx0 = 120, qy0 = 130;
+        cv::Mat canvas(900, 1000, CV_8UC1, cv::Scalar(255));
+        qr.copyTo(canvas(cv::Rect(qx0, qy0, qr.cols, qr.rows)));
+        const double exp_cx = qx0 + qr.cols * 0.5;
+        const double exp_cy = qy0 + qr.rows * 0.5;
+
+        Buffers qb(1);
+        rc = decode_mat(h, canvas, 0, 0, 0, 0, 0, qb);
+        check(rc == SHM_OK && qb.count == 1 && slot_text_is(qb, 0, payload.c_str()),
+              "large-frame QR decodes through pre3 path");
+        if (qb.count == 1)
+        {
+            double cx = 0.0, cy = 0.0;
+            center_of(qb, 0, &cx, &cy);
+            check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                  "large-frame QR quad center mapped back to source coordinates");
+        }
+
+        Buffers fast(1);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_FAST, 0, 0, 0, 0, fast);
+        check(rc == SHM_OK && fast.count == 1 && slot_text_is(fast, 0, payload.c_str()),
+              "FAST decodes large-frame QR through pre3 path");
+
+        Buffers nodown(1);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_NO_DOWNSCALE, 0, 0, 0, 0, nodown);
+        check(rc == SHM_OK && nodown.count == 1 && slot_text_is(nodown, 0, payload.c_str()),
+              "NO_DOWNSCALE decodes large-frame QR through legacy path");
+
+        Buffers pure(1);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_PURE, 0, 0, 0, 0, pure);
+        check(rc == SHM_OK && pure.count == 1 && slot_text_is(pure, 0, payload.c_str()),
+              "PURE decodes large-frame QR through legacy path");
+        if (pure.count == 1)
+        {
+            double cx = 0.0, cy = 0.0;
+            center_of(pure, 0, &cx, &cy);
+            check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                  "large-frame PURE quad center mapped back to source coordinates");
+        }
+
+        {
+            const int pad = 37;
+            cv::Mat padded(canvas.rows, canvas.cols + pad, CV_8UC1, cv::Scalar(0));
+            canvas.copyTo(padded(cv::Rect(0, 0, canvas.cols, canvas.rows)));
+            Buffers sb(1);
+            rc = shm_code_decode(h, padded.data, canvas.cols, canvas.rows,
+                                 static_cast<int32_t>(padded.step), 0, 0, 0, 0, 0, 1,
+                                 sb.text.data(), sb.qx.data(), sb.qy.data(), sb.info.data(),
+                                 &sb.count);
+            check(rc == SHM_OK && sb.count == 1 && slot_text_is(sb, 0, payload.c_str()),
+                  "large-frame padded-stride image decodes through pre3 path");
+            if (sb.count == 1)
+            {
+                double cx = 0.0, cy = 0.0;
+                center_of(sb, 0, &cx, &cy);
+                check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                      "large-frame padded-stride quad center mapped back to source coordinates");
+            }
+
+            Buffers sbr(1);
+            rc = shm_code_decode(h, padded.data, canvas.cols, canvas.rows,
+                                 static_cast<int32_t>(padded.step), 0, 100, 100, 700, 700,
+                                 1, sbr.text.data(), sbr.qx.data(), sbr.qy.data(),
+                                 sbr.info.data(), &sbr.count);
+            check(rc == SHM_OK && sbr.count == 1 && slot_text_is(sbr, 0, payload.c_str()),
+                  "large-frame padded-stride ROI decodes through pre3 path");
+            if (sbr.count == 1)
+            {
+                double cx = 0.0, cy = 0.0;
+                center_of(sbr, 0, &cx, &cy);
+                check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                      "large-frame padded-stride ROI quad translated to source coordinates");
+            }
+        }
+
+        cv::Mat canvas2(900, 1000, CV_8UC1, cv::Scalar(255));
+        const cv::Mat qr_l = make_qr("PRE3-LEFT", 1, cv::QRCodeEncoder::CORRECT_LEVEL_L, 8);
+        const cv::Mat qr_r = make_qr("PRE3-RIGHT", 1, cv::QRCodeEncoder::CORRECT_LEVEL_L, 8);
+        qr_l.copyTo(canvas2(cv::Rect(80, 280, qr_l.cols, qr_l.rows)));
+        qr_r.copyTo(canvas2(cv::Rect(620, 280, qr_r.cols, qr_r.rows)));
+        Buffers mb(2);
+        rc = decode_mat(h, canvas2, 0, 0, 0, 0, 0, mb);
+        check(rc == SHM_OK && mb.count == 2 && has_payload(mb, "PRE3-LEFT") &&
+                  has_payload(mb, "PRE3-RIGHT"),
+              "large-frame two-code image returns both payloads");
+
+        Buffers rb(1);
+        rc = decode_mat(h, canvas, 0, 100, 100, 700, 700, rb);
+        check(rc == SHM_OK && rb.count == 1 && slot_text_is(rb, 0, payload.c_str()),
+              "large-frame ROI decodes through pre3 path");
+        if (rb.count == 1)
+        {
+            double cx = 0.0, cy = 0.0;
+            center_of(rb, 0, &cx, &cy);
+            check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                  "large-frame ROI quad translated to source coordinates");
+        }
+    }
+
     std::cout << "[A3] text buffer overflow -> SHM_ERR_BUFFER_TOO_SMALL\n";
     {
         const std::string ok_payload(511, 'A');
