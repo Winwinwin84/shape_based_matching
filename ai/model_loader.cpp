@@ -169,7 +169,9 @@ void fill_model_info(const ModelPackage &pkg, ShmModelInfo *out)
 
 std::string path_to_utf8(const fs::path &p)
 {
-    return p.u8string();
+    /* C++20: u8string() returns std::u8string; cast back preserving UTF-8 bytes. */
+    const std::u8string u = p.u8string();
+    return std::string(reinterpret_cast<const char *>(u.data()), u.size());
 }
 
 /* Public API paths arrive as narrow strings from the caller (LabVIEW ANSI on
@@ -180,7 +182,7 @@ std::string input_path_to_utf8(const char *path)
         return std::string();
     try
     {
-        return fs::path(std::string(path)).u8string();
+        return path_to_utf8(fs::path(std::string(path)));
     }
     catch (...)
     {

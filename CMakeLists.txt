@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(shm LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+# C++20: required by the vendored zxing-cpp 3.2.2 interface headers
+# (ZXAlgorithms.h uses std::ranges + requires unconditionally). All shm sources
+# compile under the same standard - one ABI, no mixed-standard ODR risk.
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(MSVC)

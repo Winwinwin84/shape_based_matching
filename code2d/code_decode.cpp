@@ -9,12 +9,14 @@
 #include "ReaderOptions.h"
 #include "ImageView.h"
 #include "Content.h"
+#include "datamatrix/DMVersion.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <string>
 #include <utility>
@@ -94,24 +96,25 @@ bool build_formats(uint32_t mask, ZXing::BarcodeFormats *formats) noexcept
     if (!formats || mask == 0 || (mask & ~uint32_t(CODE_FMT_MASK_ALL)) != 0)
         return false;
 
-    ZXing::BarcodeFormats f;
+    /* zxing-cpp 3.x: BarcodeFormats is an ordered collection, not a flag set. */
+    std::vector<ZXing::BarcodeFormat> fs;
     if (mask & CODE_FMT_MASK_QR)
-        f |= ZXing::BarcodeFormat::QRCode;
+        fs.push_back(ZXing::BarcodeFormat::QRCode);
     if (mask & CODE_FMT_MASK_DATAMATRIX)
-        f |= ZXing::BarcodeFormat::DataMatrix;
+        fs.push_back(ZXing::BarcodeFormat::DataMatrix);
     if (mask & CODE_FMT_MASK_MICRO_QR)
-        f |= ZXing::BarcodeFormat::MicroQRCode;
+        fs.push_back(ZXing::BarcodeFormat::MicroQRCode);
     if (mask & CODE_FMT_MASK_RMQR)
-        f |= ZXing::BarcodeFormat::RMQRCode;
+        fs.push_back(ZXing::BarcodeFormat::RMQRCode);
     if (mask & CODE_FMT_MASK_AZTEC)
-        f |= ZXing::BarcodeFormat::Aztec;
+        fs.push_back(ZXing::BarcodeFormat::Aztec);
     if (mask & CODE_FMT_MASK_PDF417)
-        f |= ZXing::BarcodeFormat::PDF417;
+        fs.push_back(ZXing::BarcodeFormat::PDF417);
     if (mask & CODE_FMT_MASK_MAXICODE)
-        f |= ZXing::BarcodeFormat::MaxiCode;
-    if (f.empty())
+        fs.push_back(ZXing::BarcodeFormat::MaxiCode);
+    if (fs.empty())
         return false;
-    *formats = f;
+    *formats = ZXing::BarcodeFormats(std::move(fs));
     return true;
 }
 
@@ -208,12 +211,31 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
             .setIsPure(options.is_pure)
             .setMaxNumberOfSymbols(static_cast<uint8_t>(options.max_symbols));
 
+        /* zxing-cpp 3.x moved the binarizer sweep out of tryHarder (the option
+         * no longer switches binarizers).  Emulate the classic try-harder
+         * semantics: after the default LocalAverage pass fails, retry with
+         * GlobalHistogram, then with LocalAverage + denoise.  FAST
+         * (try_harder = false) stays a single cheap pass. */
+        const auto read_hard = [&](ZXing::ImageView v) -> ZXing::Barcodes {
+            ZXing::Barcodes r = ZXing::ReadBarcodes(v, zx_opts);
+            if (!r.empty() || !options.try_harder)
+                return r;
+            ZXing::ReaderOptions alt = zx_opts;
+            alt.setBinarizer(ZXing::Binarizer::GlobalHistogram);
+            r = ZXing::ReadBarcodes(v, alt);
+            if (!r.empty())
+                return r;
+            alt = zx_opts;
+            alt.setTryDenoise(true);
+            return ZXing::ReadBarcodes(v, alt);
+        };
+
         const uint8_t *roi_data =
             gray + static_cast<size_t>(roi_y) * static_cast<size_t>(stride) +
             static_cast<size_t>(roi_x);
         ZXing::ImageView view(roi_data, roi_w, roi_h, ZXing::ImageFormat::Lum, stride);
 
-        ZXing::Barcodes barcodes = ZXing::ReadBarcodes(view, zx_opts);
+        ZXing::Barcodes barcodes = read_hard(view);
 
         /* Rescue passes for small dot-matrix laser-etched codes (real customer
          * samples decode magnified or with dots merged, not raw): when the
@@ -231,11 +253,10 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
         {
             const cv::Mat src(roi_h, roi_w, CV_8UC1, const_cast<uint8_t *>(roi_data),
                               static_cast<size_t>(stride));
-            const auto decode_mat = [&zx_opts](const cv::Mat &m) {
-                return ZXing::ReadBarcodes(
+            const auto decode_mat = [&read_hard](const cv::Mat &m) {
+                return read_hard(
                     ZXing::ImageView(m.data, m.cols, m.rows, ZXing::ImageFormat::Lum,
-                                     static_cast<int>(m.step)),
-                    zx_opts);
+                                     static_cast<int>(m.step)));
             };
             const auto close_k = [&src](cv::Mat *dst, int k) {
                 cv::morphologyEx(src, *dst, cv::MORPH_CLOSE,
@@ -293,7 +314,7 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
                 continue;
 
             r.text = bc.text();
-            const ZXing::ByteArray &raw = bc.bytes();
+            const std::vector<uint8_t> &raw = bc.bytes();
             r.bytes.assign(raw.begin(), raw.end());
             r.orientation = bc.orientation();
 
@@ -306,6 +327,14 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
 
             r.ec_level = bc.ecLevel();
             r.version = bc.version();
+            if (r.format == CODE_FMT_DATAMATRIX) {
+                /* zxing-cpp 3.x reports the DM version as "HxW"; keep the
+                 * public API contract (numeric version string, 2.3.0). */
+                int vh = 0, vw = 0;
+                if (std::sscanf(r.version.c_str(), "%dx%d", &vh, &vw) == 2)
+                    if (const auto *v = ZXing::DataMatrix::VersionForDimensions(vh, vw))
+                        r.version = std::to_string(v->versionNumber);
+            }
             r.symbology_identifier = bc.symbologyIdentifier();
             r.content_type = ZXing::ToString(bc.contentType());
             r.sequence_index = bc.sequenceIndex();
@@ -332,8 +361,12 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
                     r.modules.assign(static_cast<size_t>(sym.width()) * sym.height(), 0);
                     for (int y = 0; y < sym.height(); ++y)
                         for (int x = 0; x < sym.width(); ++x)
+                            /* zxing-cpp 3.x: symbol() is a luminance image
+                             * (black module == 0), flipped vs the 2.3.0
+                             * set-bit matrix.  DecodeResult.modules keeps
+                             * 1 == dark. */
                             r.modules[static_cast<size_t>(y) * sym.width() + x] =
-                                (*sym.data(x, y)) ? 1 : 0;
+                                (*sym.data(x, y)) ? 0 : 1;
                 }
             }
 

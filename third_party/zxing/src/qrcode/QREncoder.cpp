@@ -8,14 +8,14 @@
 
 #include "BitArray.h"
 #include "ECI.h"
-#include "GenericGF.h"
 #include "QREncodeResult.h"
 #include "QRErrorCorrectionLevel.h"
 #include "QRMaskUtil.h"
 #include "QRMatrixUtil.h"
-#include "ReedSolomonEncoder.h"
+#include "ReedSolomon.h"
 #include "TextEncoder.h"
 #include "ZXTestSupport.h"
+#include "ZXAlgorithms.h"
 
 #include <algorithm>
 #include <array>
@@ -79,7 +79,7 @@ CodecMode ChooseMode(const std::wstring& content, CharacterSet encoding)
 	bool hasNumeric = false;
 	bool hasAlphanumeric = false;
 	for (wchar_t c : content) {
-		if (c >= '0' && c <= '9') {
+		if (IsDigit(c)) {
 			hasNumeric = true;
 		}
 		else if (GetAlphanumericCode(c) != -1) {
@@ -257,7 +257,7 @@ static bool WillFit(int numInputBits, const Version& version, ErrorCorrectionLev
 	int numBytes = version.totalCodewords();
 	// getNumECBytes = 130
 	auto& ecBlocks = version.ecBlocksForLevel(ecLevel);
-	int numEcBytes = ecBlocks.totalCodewords();
+	int numEcBytes = ecBlocks.numECCodewords();
 	// getNumDataBytes = 196 - 130 = 66
 	int numDataBytes = numBytes - numEcBytes;
 	int totalInputBytes = (numInputBits + 7) / 8;
@@ -283,7 +283,7 @@ void TerminateBits(int numDataBytes, BitArray& bits)
 {
 	int capacity = numDataBytes * 8;
 	if (bits.size() > capacity) {
-		throw std::invalid_argument("data bits cannot fit in the QR Code" + std::to_string(bits.size()) + " > "
+		throw std::invalid_argument("Data bits cannot fit in the QR Code" + std::to_string(bits.size()) + " > "
 									+ std::to_string(capacity));
 	}
 	for (int i = 0; i < 4 && bits.size() < capacity; ++i) {
@@ -371,12 +371,8 @@ void GetNumDataBytesAndNumECBytesForBlockID(int numTotalBytes, int numDataBytes,
 ZXING_EXPORT_TEST_ONLY
 void GenerateECBytes(const ByteArray& dataBytes, int numEcBytes, ByteArray& ecBytes)
 {
-	std::vector<int> message(dataBytes.size() + numEcBytes, 0);
-	std::copy(dataBytes.begin(), dataBytes.end(), message.begin());
-	ReedSolomonEncode(GenericGF::QRCodeField256(), message, numEcBytes);
-
 	ecBytes.resize(numEcBytes);
-	std::transform(message.end() - numEcBytes, message.end(), ecBytes.begin(), [](auto c) { return narrow_cast<uint8_t>(c); });
+	ReedSolomonEncode(RSField::QRCode, dataBytes, ecBytes);
 }
 
 
@@ -483,10 +479,11 @@ static const Version& RecommendVersion(ErrorCorrectionLevel ecLevel, CodecMode m
 EncodeResult Encode(const std::wstring& content, ErrorCorrectionLevel ecLevel, CharacterSet charset, int versionNumber,
 					bool useGs1Format, int maskPattern)
 {
-	bool charsetWasUnknown = charset == CharacterSet::Unknown;
-	if (charsetWasUnknown) {
+	if (charset == CharacterSet::Unknown) {
 		charset = DEFAULT_BYTE_MODE_ENCODING;
 	}
+
+	bool charsetIsDefault = (charset == DEFAULT_BYTE_MODE_ENCODING);
 
 	// Pick an encoding mode appropriate for the content. Note that this will not attempt to use
 	// multiple modes / segments even if that were more efficient. Twould be nice.
@@ -497,7 +494,7 @@ EncodeResult Encode(const std::wstring& content, ErrorCorrectionLevel ecLevel, C
 	BitArray headerBits;
 
 	// Append ECI segment if applicable
-	if (mode == CodecMode::BYTE && !charsetWasUnknown) {
+	if (mode == CodecMode::BYTE && !charsetIsDefault) {
 		AppendECI(charset, headerBits);
 	}
 
@@ -541,7 +538,7 @@ EncodeResult Encode(const std::wstring& content, ErrorCorrectionLevel ecLevel, C
 	headerAndDataBits.appendBitArray(dataBits);
 
 	auto& ecBlocks = version->ecBlocksForLevel(ecLevel);
-	int numDataBytes = version->totalCodewords() - ecBlocks.totalCodewords();
+	int numDataBytes = version->totalCodewords() - ecBlocks.numECCodewords();
 
 	// Terminate the bits properly.
 	TerminateBits(numDataBytes, headerAndDataBits);

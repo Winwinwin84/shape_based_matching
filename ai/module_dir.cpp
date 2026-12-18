@@ -1,6 +1,7 @@
 /* ai/module_dir.cpp — CORE C7/C8: resolve the directory containing the
  * current module (shm.dll or the test executable it was compiled into). */
 #include "module_dir.h"
+#include "path_u8.h"
 
 #include <filesystem>
 
@@ -28,7 +29,7 @@ std::string module_dir()
     try
     {
         std::filesystem::path p(buf, buf + n);
-        return p.parent_path().u8string();
+        return path_u8(p.parent_path());
     }
     catch (...)
     {

@@ -2,6 +2,7 @@
  * (+ CORE phase C8: optional CUDA execution provider + bounded arena). */
 #include "ort_runtime.h"
 #include "cuda_pack.h"
+#include "path_u8.h"
 
 #include <algorithm>
 #include <cstring>
@@ -366,7 +367,7 @@ std::shared_ptr<const Model> Model::get_or_load(const std::string &model_path,
         if (ec)
             abs = fs_path;
         abs = abs.lexically_normal();
-        const std::string key_path = abs.u8string();
+        const std::string key_path = shm_ai::path_u8(abs);
 
         std::string key = key_path;
         key += "|it=" + std::to_string(params.intra_threads);

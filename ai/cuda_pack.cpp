@@ -2,6 +2,7 @@
  * lazy pinned-DLL preloading, and driver minimum check. */
 #include "cuda_pack.h"
 #include "module_dir.h"
+#include "path_u8.h"
 
 #include <cctype>
 #include <cstdio>
@@ -146,7 +147,7 @@ GpuPackInfo probe_gpu_pack()
     try
     {
         const fs::path root = fs::u8path(base);
-        info.dir = (root / "cuda").u8string();
+        info.dir = shm_ai::path_u8(root / "cuda");
         for (const char *name : kRootPackFiles)
         {
             if (!file_exists(root / name))
@@ -215,7 +216,7 @@ bool load_gpu_pack(std::string *err)
             if (!h)
             {
                 const DWORD code = GetLastError();
-                std::string msg = "cannot load " + full.u8string() + " (Windows error " +
+                std::string msg = "cannot load " + shm_ai::path_u8(full) + " (Windows error " +
                                   std::to_string(code);
                 const std::string detail = win_error_text(code);
                 if (!detail.empty())
