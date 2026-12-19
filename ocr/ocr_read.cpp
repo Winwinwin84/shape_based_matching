@@ -107,8 +107,39 @@ void split_quad_bands(const cv::Mat &img, const float q[8], float exp_h,
     int k = 0;
     if (exp_h > 8.0f && H >= 1.6f * exp_h)
         k = std::max(2, (int) std::lround(H / exp_h));
-    else if (exp_h <= 8.0f && H > W) // no single-line reference: a taller-than-wide box = 2 lines
-        k = 2;
+    else if (exp_h <= 8.0f && H >= 24)
+    {
+        /* no single-line reference in the image: count ink runs in the smoothed
+         * profile (runs above 35% of peak, separated by valleys >= max(2, H/25)
+         * rows). Dot-matrix glyphs have small intra-glyph gaps, the H/25 valley
+         * guard keeps them from counting as line breaks. */
+        double peak = 0.0;
+        for (double v : prof)
+            peak = std::max(peak, v);
+        if (peak > 0.0)
+        {
+            const double thr = 0.35 * peak;
+            const int min_valley = std::max(2, H / 25);
+            int runs = 0;
+            bool in_run = false;
+            int below = 0;
+            for (int y = 0; y < H; y++)
+            {
+                if (prof[y] > thr)
+                {
+                    if (!in_run)
+                        runs++, in_run = true;
+                    below = 0;
+                }
+                else if (++below == min_valley)
+                    in_run = false;
+            }
+            if (runs >= 2 && H >= 2 * runs * 12) /* each band needs >= 12 px (cut filter) */
+                k = std::min(4, runs);
+        }
+        if (k < 2 && H > W)
+            k = 2; // legacy fallback: a taller-than-wide box = 2 lines
+    }
     std::array<float, 8> whole {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
     if (k < 2)
     {
@@ -207,6 +238,10 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         if (ok && v)
             cfg.rec_w_max = (int32_t) v;
         v = 0;
+        ok = ok && get_num("rec_pad", v);
+        if (ok && v)
+            cfg.rec_pad = (int32_t) v;
+        v = 0;
         ok = ok && get_num("box_thresh", v);
         if (ok && v)
             cfg.box_thresh = (float) v;
@@ -236,6 +271,8 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         return fail("ocr config: charset missing or empty");
     if (cfg.max_side < 64 || cfg.rec_h < 16 || cfg.rec_w_max < cfg.rec_h)
         return fail("ocr config: out-of-range sizes");
+    if (cfg.rec_pad < 0 || cfg.rec_pad > 128)
+        return fail("ocr config: rec_pad out of range");
 
     std::string e;
     eng->det_ = shm_ai::Model::get_or_load(pkg.resolve_file(cfg.det_file), sp, &e);
@@ -460,17 +497,24 @@ bool Engine::rec_logits(const cv::Mat &bgr, const float quad[8], std::vector<flo
     if (!crop_line(img, cfg_, quad, crop, &rw_rec, err))
         return false;
 
-    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_rec);
+    /* optional trailing black padding (manifest rec_pad): the CRNN emits phantom
+     * tail characters when the last glyph sits at the blob edge; training strips
+     * always carry black bucket-padding, so replicate >= rec_pad px of it. */
+    int rw_pad = rw_rec;
+    if (cfg_.rec_pad > 0)
+        rw_pad = std::min(cfg_.rec_w_max, (rw_rec + cfg_.rec_pad + 7) / 8 * 8);
+
+    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_pad, -1.0f); // black = -1 normalized
     for (int y = 0; y < cfg_.rec_h; y++)
         for (int x = 0; x < rw_rec; x++)
         {
             const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
             for (int c = 0; c < 3; c++)
-                rblob[(size_t) c * cfg_.rec_h * rw_rec + (size_t) y * rw_rec + x] =
+                rblob[(size_t) c * cfg_.rec_h * rw_pad + (size_t) y * rw_pad + x] =
                     (px[c] / 255.0f - 0.5f) / 0.5f;
         }
     std::vector<shm_ai::Tensor> rins {
-        shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_rec}, rblob)};
+        shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_pad}, rblob)};
     std::vector<shm_ai::Tensor> routs;
     if (!rec_->run(rins, routs, err))
         return false;
