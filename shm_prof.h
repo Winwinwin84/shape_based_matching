@@ -48,7 +48,7 @@ inline A icp_setup, icp_corr, icp_win, icp_sincos;
 inline A cnt_icp_vec, cnt_icp_scalar;
 inline A cnt_icp_iters, cnt_icp_feat;
 // verify sub-stages (shm_api.cpp)
-inline A v_warp, v_ncc, v_shape, v_drop, v_orient, v_snap;
+inline A v_warp, v_ncc, v_shape, v_drop, v_orient, v_snap, v_pairs;
 
 struct T
 {

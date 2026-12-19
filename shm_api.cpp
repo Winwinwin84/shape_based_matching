@@ -78,6 +78,12 @@ struct Instance
     float radial_snap_ncc = 0.f;    // >0: NCC-max translation snap on failures, gate on snap NCC
     float radial_snap_rad = 16.f;   // snap search radius, scene px
     float radial_orient_gate = -1.f; // edge-orientation gate in [-1,1]; < 0 = off
+    int verify_pairs = 0;           // edge-pair consistency verification: 0 off (see shm_set_verify_pairs)
+    float pair_tol = 4.f;           // pair spacing tolerance, template px
+    float pair_min_frac = 0.5f;     // required consistent fraction in (0,1]
+    int roi_on = 0;                 // search domain restriction: 0 off (see shm_set_search_roi)
+    int roi_x = 0, roi_y = 0;       // search rectangle, scene px
+    int roi_w = 0, roi_h = 0;
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -382,9 +388,14 @@ struct RadialRef
     std::vector<int> pidx;       // py*cols+px per edge point at (cx,cy), -1 = outside patch
 };
 
-void radialRefOf(const cv::Mat &T, const cv::Mat &V, double acx, double acy,
+void radialRefOf(const cv::Mat &Tin, const cv::Mat &V, double acx, double acy,
                  double core_r, double o0, double o1, RadialRef &ref)
 {
+    // Same non-continuous-ROI Sobel artifact as pairRefOf: the stored training
+    // image is padded, so the ROI view is not continuous and cv::Sobel reads the
+    // pad instead of reflecting the ROI border, inventing edge landmarks on the
+    // border. Work on a continuous copy.
+    const cv::Mat T = Tin.isContinuous() ? Tin : Tin.clone();
     const double c02 = core_r * core_r, o02 = o0 * o0, o12 = o1 * o1;
     int64 nc = 0, no = 0; double sc = 0.0, so = 0.0;
     for (int r = 0; r < T.rows; ++r)
@@ -573,6 +584,210 @@ double orientScoreAt(const cv::Mat &E, const RadialRef &ref, double cx, double c
         ++n;
     }
     return n ? sum / n : std::numeric_limits<double>::infinity();
+}
+
+/* Edge-pair reference and check (see shm_set_verify_pairs). A strong edge
+ * pixel is walked along its gradient direction for up to 48 px looking for
+ * an opposing edge (strong gradient pointing back within 60 deg: dot > 0.5).
+ * Returns the distance, 0 when none was found inside the patch, -1 when the
+ * walk left the patch (unknown). Integer steps, lround: fully deterministic. */
+static const double kPairMaxR = 48.0;
+static int pairWalk(const float *gxd, const float *gyd, int cols, int rows,
+                    int px, int py, double ux, double uy)
+{
+    for (int k = 2; k <= int(kPairMaxR); ++k)
+    {
+        const int qx = int(std::lround(px + ux * k));
+        const int qy = int(std::lround(py + uy * k));
+        if (qx < 0 || qy < 0 || qx >= cols || qy >= rows)
+            return -1;
+        const float gxx = gxd[size_t(qy) * cols + qx], gyy = gyd[size_t(qy) * cols + qx];
+        const double mag = std::sqrt(double(gxx) * gxx + double(gyy) * gyy);
+        if (mag > 30.0 && -(gxx * ux + gyy * uy) / mag > 0.5)
+            return k;
+    }
+    return 0;
+}
+
+static void sobelGF(const cv::Mat &m, cv::Mat &gx, cv::Mat &gy)
+{
+    cv::Sobel(m, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(m, gy, CV_32F, 0, 1, 3);
+}
+
+struct PairRef
+{
+    cv::Mat Dp, Dm;   // CV_8U per side (walk along +grad / -grad): distance 2..48, 0 = none
+    int count = 0;    // pixels with at least one side >= kPairMinD
+};
+
+static const int kPairMinD = 6; // pairs closer than this cannot discriminate scale
+
+/* Template-side precompute: per-side pair distance maps from the training image.
+ * T must be sampled with its OWN borders: the stored training image is a padded
+ * Mat and the ROI view of it is non-continuous, and cv::Sobel reads the memory
+ * just outside a non-continuous ROI instead of reflecting it - that put a fake
+ * edge on the ROI's first row (measured: gy = 120 along a flat ROI border over a
+ * black pad) and produced pair references that no candidate can reproduce.
+ * Cloning a non-continuous ROI makes the border handling match the candidate
+ * side, which is always a freshly allocated warp. */
+void pairRefOf(const cv::Mat &T, const cv::Mat &V, PairRef &ref)
+{
+    const cv::Mat Tc = T.isContinuous() ? T : T.clone();
+    cv::Mat gx, gy;
+    sobelGF(Tc, gx, gy);
+    const int cols = Tc.cols, rows = Tc.rows;
+    const float *gxd = gx.ptr<float>();
+    const float *gyd = gy.ptr<float>();
+    ref.Dp = cv::Mat::zeros(Tc.size(), CV_8U);
+    ref.Dm = cv::Mat::zeros(Tc.size(), CV_8U);
+    ref.count = 0;
+    for (int py = 1; py < rows - 1; py += 3)
+    {
+        const uchar *vr = V.ptr<uchar>(py);
+        for (int px = 1; px < cols - 1; px += 3)
+        {
+            if (!vr[px])
+                continue;
+            const size_t i = size_t(py) * cols + px;
+            const double mag = std::sqrt(double(gxd[i]) * gxd[i] + double(gyd[i]) * gyd[i]);
+            if (mag <= 30.0)
+                continue;
+            const double ux = gxd[i] / mag, uy = gyd[i] / mag;
+            const int dp = pairWalk(gxd, gyd, cols, rows, px, py, ux, uy);
+            const int dm = pairWalk(gxd, gyd, cols, rows, px, py, -ux, -uy);
+            if (std::max(dp, dm) >= kPairMinD)
+            {
+                ref.Dp.at<uchar>(py, px) = uchar(dp > 0 ? dp : 0);
+                ref.Dm.at<uchar>(py, px) = uchar(dm > 0 ? dm : 0);
+                ++ref.count;
+            }
+        }
+    }
+}
+
+/* Candidate-side check. E is the scene warped to the template grid at the
+ * pose; the warp cancels the pose scale, so a correct pose reproduces the
+ * template's pair spacings and a mosaic (parts at their own scale) does not.
+ *
+ * EVERY template pair is its own observation (PatMax scores per pair, not per
+ * point): a pixel whose +grad pair matches but whose -grad pair does not gets
+ * half credit, not full credit. An "any side matches" rule was measured weaker:
+ * on a two-bar test part the 6 px bar-thickness pair matches even when the
+ * 34 px gap was moved to 54 px, so the wrong-spacing fake passed at frac 1.0.
+ * A pair matches within tol_px + 0.12*D: the relative term is what rejects
+ * wrong-scale mosaics (a 20% scale error on a 40 px pair is 8 px - far beyond
+ * any absolute tol that still tolerates pose jitter on small features).
+ *
+ * Walk origin: the model pixel, or - when the candidate has no gradient there -
+ * the strongest candidate gradient within +-2 px. The reported pose is quantized
+ * to whole pixels, so on a thin (6 px) feature the model's edge row can miss the
+ * sampled pixel entirely; without this search a true pose 1 px off had NOTHING
+ * checkable and passed vacuously at frac 1.0 (measured on the two-bar test).
+ * A model pair with no candidate gradient even within +-2 px is a FAILED
+ * observation (the model's edge is absent), not an excluded one: that is what
+ * makes the wrong-spacing fake score 0.0 instead of 1.0.
+ *
+ * valid (nullable, true frame in scene coords) marks the occlusion case: a
+ * pixel whose scene position is within margin of the frame, or whose found
+ * pair lands outside the frame, is unverifiable and excluded from both counts
+ * (clipping is excused, absence is not). q(p) maps ROI coords to scene coords
+ * via the pose forward map (c0/c1 fold in the offsets). frac_out is
+ * consistent/total; total==0 sets frac 1 (nothing to check at all).
+ *
+ * Known limit (measured on Pattern03 4.png, a part lit bright-on-dark in the
+ * template but dark-on-bright in the scene): the pair spacings survive that
+ * partial polarity flip only partly, so this TRUE pose scores 0.44 while the
+ * best wrong candidate in the set scores 0.39 - a real but thin margin. The
+ * gate is a wrong-scale/mosaic discriminator, not a polarity discriminator;
+ * for polarity-inverted parts the detector is already polarity-invariant, so
+ * train the matching-polarity template and calibrate min_frac on the real
+ * scenes rather than raising it to a value that rejects them. */
+void pairFrac(const cv::Mat &E, const PairRef &ref, double tol,
+              const cv::Rect *valid, double al, double be,
+              double c0, double c1, double margin, double &frac_out)
+{
+    cv::Mat gx, gy;
+    sobelGF(E, gx, gy);
+    const int cols = E.cols, rows = E.rows;
+    const float *gxd = gx.ptr<float>();
+    const float *gyd = gy.ptr<float>();
+    int total = 0, ok = 0;
+    for (int py = 1; py < rows - 1; py += 3)
+    {
+        for (int px = 1; px < cols - 1; px += 3)
+        {
+            const int Dp = ref.Dp.at<uchar>(py, px), Dm = ref.Dm.at<uchar>(py, px);
+            if (Dp == 0 && Dm == 0)
+                continue;
+            int sx = px, sy = py;
+            size_t i = size_t(py) * cols + px;
+            double mag = std::sqrt(double(gxd[i]) * gxd[i] + double(gyd[i]) * gyd[i]);
+            if (mag <= 30.0)
+            {
+                double best = 0.0;
+                int bx = -1, by = -1;
+                for (int dy = -2; dy <= 2; ++dy)
+                    for (int dx = -2; dx <= 2; ++dx)
+                    {
+                        const int qx = px + dx, qy = py + dy;
+                        if (qx < 1 || qy < 1 || qx >= cols - 1 || qy >= rows - 1)
+                            continue;
+                        const size_t j = size_t(qy) * cols + qx;
+                        const double m = std::sqrt(double(gxd[j]) * gxd[j] +
+                                                   double(gyd[j]) * gyd[j]);
+                        if (m > best)
+                        {
+                            best = m;
+                            bx = qx;
+                            by = qy;
+                        }
+                    }
+                if (best <= 30.0)
+                {
+                    ++total; // model edge absent in the candidate: failed observation
+                    continue;
+                }
+                sx = bx;
+                sy = by;
+                i = size_t(sy) * cols + sx;
+                mag = best;
+            }
+            if (valid)
+            {
+                const double qx = al * px + be * py + c0;
+                const double qy = -be * px + al * py + c1;
+                if (qx < valid->x + margin || qx >= valid->x + valid->width - margin ||
+                    qy < valid->y + margin || qy >= valid->y + valid->height - margin)
+                    continue; // unverifiable near the frame
+            }
+            const double ux = gxd[i] / mag, uy = gyd[i] / mag;
+            const int dp = pairWalk(gxd, gyd, cols, rows, sx, sy, ux, uy);
+            const int dm = pairWalk(gxd, gyd, cols, rows, sx, sy, -ux, -uy);
+            for (int side = 0; side < 2; ++side)
+            {
+                const int D = side ? Dm : Dp;
+                const int d = side ? dm : dp;
+                if (D == 0)
+                    continue;                     // no template pair on this side
+                if (d < 0)
+                    continue;                     // pair may lie outside the ROI: unaskable
+                if (valid && d > 0)
+                {
+                    const double sgn = side ? -1.0 : 1.0;
+                    const double ex = al * (sx + sgn * ux * d) + be * (sy + sgn * uy * d) + c0;
+                    const double ey = -be * (sx + sgn * ux * d) + al * (sy + sgn * uy * d) + c1;
+                    if (ex < valid->x || ex >= valid->x + valid->width ||
+                        ey < valid->y || ey >= valid->y + valid->height)
+                        continue; // the found pair is outside the true frame
+                }
+                ++total;
+                if (d > 0 && std::fabs(double(d) - double(D)) <= tol + 0.12 * double(D))
+                    ++ok;
+            }
+        }
+    }
+    frac_out = total > 0 ? double(ok) / double(total) : 1.0;
 }
 
 /* Full radial verification for one candidate (see shm_set_verify_radial):
@@ -1071,6 +1286,49 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_verify_pairs(ShmHandle handle, int32_t enable,
+                                             float tol_px, float min_frac)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_verify_pairs: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (enable != 0 && enable != 1)
+        {
+            set_error("shm_set_verify_pairs: enable must be 0 or 1");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (enable && (tol_px < 0.5f || tol_px > 32.f))
+        {
+            set_error("shm_set_verify_pairs: tol_px must be in [0.5,32]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (enable && (min_frac <= 0.f || min_frac > 1.f))
+        {
+            set_error("shm_set_verify_pairs: min_frac must be in (0,1]");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->verify_pairs = enable;
+        if (enable)
+        {
+            inst->pair_tol = tol_px;
+            inst->pair_min_frac = min_frac;
+        }
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_verify_pairs: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode)
 {
     try
@@ -1122,6 +1380,39 @@ SHM_EXPORT int SHM_CALL shm_set_occlusion(ShmHandle handle, int32_t percent)
     catch (...)
     {
         set_error("shm_set_occlusion: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_search_roi(ShmHandle handle, int32_t x, int32_t y,
+                                           int32_t w, int32_t h)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_search_roi: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        const int off = (x < 0 || y < 0 || w <= 0 || h <= 0);
+        if (!off && (w > (1 << 24) || h > (1 << 24)))
+        {
+            set_error("shm_set_search_roi: w/h out of range");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->roi_on = off ? 0 : 1;
+        inst->roi_x = off ? 0 : x;
+        inst->roi_y = off ? 0 : y;
+        inst->roi_w = off ? 0 : w;
+        inst->roi_h = off ? 0 : h;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_search_roi: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -1524,6 +1815,9 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
            << "radial_out_r1" << inst->radial_out_r1
            << "radial_snap_rad" << inst->radial_snap_rad
            << "radial_orient_gate" << inst->radial_orient_gate
+           << "verify_pairs" << inst->verify_pairs
+           << "pair_tol" << inst->pair_tol
+           << "pair_min_frac" << inst->pair_min_frac
            << "pipeline" << inst->pipeline
            << "classes" << "[";
         for (const auto &kv : inst->classes)
@@ -1590,6 +1884,12 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
+        // Occlusion is a search-time knob (not stored in the file), but the pad
+        // bookkeeping lives in the API while the score budget lives in the
+        // detector: rebuilding the detector above without re-applying it would
+        // leave a loaded handle padding the scene while scoring against the
+        // FULL feature budget (clipped parts then score far too low).
+        inst->det.setOcclusion(inst->occlusion);
         // NCC verification configuration (older files lack these fields)
         cv::FileNode vn = fs["verify_ncc"];
         inst->verify_ncc = vn.empty() ? 0 : static_cast<int>(vn);
@@ -1635,6 +1935,15 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->radial_orient_gate = rog.empty() ? -1.f : static_cast<float>(rog);
         cv::FileNode pl = fs["pipeline"];
         inst->pipeline = pl.empty() ? 0 : static_cast<int>(pl);
+        cv::FileNode vp = fs["verify_pairs"];
+        inst->verify_pairs = vp.empty() ? 0 : static_cast<int>(vp);
+        cv::FileNode pt = fs["pair_tol"];
+        inst->pair_tol = pt.empty() ? 4.f : static_cast<float>(pt);
+        cv::FileNode pmf = fs["pair_min_frac"];
+        inst->pair_min_frac = pmf.empty() ? 0.5f : static_cast<float>(pmf);
+        if (inst->verify_pairs && !(inst->pair_tol >= 0.5f && inst->pair_tol <= 32.f &&
+                                    inst->pair_min_frac > 0.f && inst->pair_min_frac <= 1.f))
+            inst->verify_pairs = 0;
         if (inst->verify_radial &&
             !(inst->radial_core_r > 0.f && inst->radial_core_r < inst->radial_out_r0 &&
               inst->radial_out_r0 < inst->radial_out_r1))
@@ -1701,6 +2010,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
+        inst->det.setOcclusion(inst->occlusion); // see shm_load: budget lives in the detector
         inst->classes.clear();
         return SHM_OK;
     }
@@ -1769,6 +2079,30 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
 
         cv::Mat img = wrap(gray, width, height, step);
 
+        // Search domain (shm_set_search_roi): crop the scene to the rectangle the
+        // part may appear in BEFORE any preprocessing, so the coarse scan (the
+        // dominant cost: scan area x features x templates) only covers that
+        // region. Everything downstream - alignment padding, the occlusion pad
+        // and its "true frame", the verification warps - works on the crop, so
+        // the ROI also defines the frame that clipping is measured against.
+        // Output x/y are shifted back to the caller's coordinate system.
+        int roi_ox = 0, roi_oy = 0;
+        if (inst->roi_on)
+        {
+            cv::Rect r(inst->roi_x, inst->roi_y, inst->roi_w, inst->roi_h);
+            r &= cv::Rect(0, 0, width, height);
+            if (r.empty())
+            {
+                *out_count = 0; // ROI misses the image: zero matches, not an error
+                return SHM_OK;
+            }
+            img = img(r);
+            roi_ox = r.x;
+            roi_oy = r.y;
+            width = r.width;
+            height = r.height;
+        }
+
         // line2Dup requires (rows*cols) % 16 (SIMD: % mipp width) and each
         // pyramid level divisible by its T. Padding every dimension up to a
         // multiple of 16 satisfies all of it for the 2-level pyramid; the
@@ -1779,8 +2113,17 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         const int H2 = (height + align - 1) & ~(align - 1);
         if (W2 != width || H2 != height || !img.isContinuous())
         {
-            scene = cv::Mat::zeros(H2, W2, CV_8UC1);
-            img.copyTo(scene(cv::Rect(0, 0, width, height)));
+            // Build the padded buffer as a FRESH Mat, never by assigning the
+            // zeros MatExpr to scene: `scene = cv::Mat::zeros(H2, W2, t)` is a
+            // MatExpr assignment that REUSES scene's current buffer when the
+            // size and type already match (documented OpenCV behaviour). When
+            // the scene is a non-continuous view of the caller's image with
+            // aligned dimensions (a shm_set_search_roi crop), that buffer is
+            // the caller's memory and the zeros fill erases the caller's
+            // image in place (measured: the ROI region came back zeroed).
+            cv::Mat padded = cv::Mat::zeros(H2, W2, CV_8UC1);
+            img.copyTo(padded(cv::Rect(0, 0, width, height)));
+            scene = padded;
         }
 
         std::vector<std::string> class_ids;
@@ -1898,7 +2241,86 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             results.push_back(r);
         }
 
-        // match() returns best-first; NMS keeps the best of each cluster
+        // match() returns best-first; NMS keeps the best of each cluster.
+        // Edge-pair gate (see shm_set_verify_pairs): run lazily IN best-first
+        // order during NMS. The raw above-threshold list is huge (measured:
+        // 13,315 raw results for one clean 1336x871 scene at the unified
+        // setting; gating them all cost 85 s/find), so:
+        //  - a candidate suppressed (same overlap test as nms_rotated) by an
+        //    already accepted, gate-passing result can never be returned and
+        //    is skipped without a gate;
+        //  - the first max_matches accepted results are the complete output
+        //    (all later raw candidates have lower score), so the loop stops.
+        // This returns exactly what gate-all + NMS + top-max_matches returns
+        // without paying for suppressed candidates. It is also why a mosaic's
+        // huge footprint cannot hide the true pose: a failed candidate is
+        // never accepted, so it never suppresses anything.
+        if (inst->verify_pairs)
+        {
+            PROF(t_vp, v_pairs);
+            std::map<const ClassData *, PairRef> prefs;
+            // True frame inside the (possibly padded) scene, for the occlusion
+            // handling of pairFrac.
+            const cv::Rect occl_valid(occl_pad, occl_pad, width, height);
+            const cv::Rect *const valid_ptr = occl_pad > 0 ? &occl_valid : nullptr;
+            cv::Mat E; // warp target reused across candidates (same ROI size)
+            size_t w = 0;
+            std::vector<cv::RotatedRect> accepted_rects;
+            accepted_rects.reserve(size_t(max_matches));
+            for (size_t i = 0; i < results.size(); ++i)
+            {
+                Result &r = results[i];
+                if (max_overlap > 0.f)
+                {
+                    bool suppressed = false;
+                    for (size_t j = 0; j < accepted_rects.size(); ++j)
+                        if (shm::rotated_overlap(r.rect, accepted_rects[j]) > max_overlap)
+                        {
+                            suppressed = true;
+                            break;
+                        }
+                    if (suppressed)
+                        continue;
+                }
+                bool warp_ok = false;
+                if (r.cd && r.ti)
+                    warp_ok = warpAtPose(scene, *r.cd, r.x, r.y, r.angle, r.scale,
+                                         r.ti->anchor_x, r.ti->anchor_y, E);
+                if (!r.cd || !r.ti || !warp_ok)
+                {
+                    set_error("shm_find: pose verification unavailable: the model was loaded from a file "
+                              "without template images; retrain and save with the current library");
+                    return SHM_ERR_NOT_TRAINED;
+                }
+                auto it = prefs.find(r.cd);
+                if (it == prefs.end())
+                {
+                    PairRef ref;
+                    pairRefOf(r.cd->tpl_img(r.cd->tpl_roi), r.cd->tpl_valid(r.cd->tpl_roi), ref);
+                    it = prefs.emplace(r.cd, std::move(ref)).first;
+                }
+                // Forward map template-grid -> scene (inverse of warpAtPose):
+                // q = A*(p_roi + roi.tl - anchor) + (x, y).
+                const double a = r.angle * CV_PI / 180.0;
+                const double al = r.scale * std::cos(a), be = r.scale * std::sin(a);
+                const double dx0 = double(r.cd->tpl_roi.x) - r.ti->anchor_x;
+                const double dy0 = double(r.cd->tpl_roi.y) - r.ti->anchor_y;
+                double frac = 1.0;
+                pairFrac(E, it->second, inst->pair_tol, valid_ptr, al, be,
+                         al * dx0 + be * dy0 + r.x, -be * dx0 + al * dy0 + r.y,
+                         kPairMaxR * r.scale + 2.0, frac);
+                const bool pass = frac >= inst->pair_min_frac;
+                if (pass)
+                {
+                    results[w++] = r;
+                    if (max_overlap > 0.f)
+                        accepted_rects.push_back(r.rect);
+                    if (int32_t(w) >= max_matches)
+                        break;
+                }
+            }
+            results.resize(w);
+        }
         std::vector<float> scores_v(results.size());
         std::vector<cv::RotatedRect> rects_v(results.size());
         for (size_t i = 0; i < results.size(); ++i)
@@ -2095,8 +2517,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         for (int32_t i = 0; i < n_out; ++i)
         {
             const Result &r = results[size_t(keep[size_t(i)])];
-            xs[i] = r.x - occl_pad; // back to true scene coordinates
-            ys[i] = r.y - occl_pad;
+            xs[i] = r.x - occl_pad + roi_ox; // back to the caller's coordinates
+            ys[i] = r.y - occl_pad + roi_oy;
             angles[i] = r.angle;
             scales[i] = r.scale;
             // Occlusion renormalization can push the raw score above 100
@@ -2214,8 +2636,13 @@ SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
         const int H2 = (height + align - 1) & ~(align - 1);
         if (W2 != width || H2 != height || !img.isContinuous())
         {
-            scene = cv::Mat::zeros(H2, W2, CV_8UC1);
-            img.copyTo(scene(cv::Rect(0, 0, width, height)));
+            // Fresh Mat, not `scene = cv::Mat::zeros(...)`: the MatExpr
+            // assignment reuses scene's buffer when size/type match, which
+            // for a non-continuous view of the caller's image would zero the
+            // caller's memory in place (see the identical note in shm_find).
+            cv::Mat padded = cv::Mat::zeros(H2, W2, CV_8UC1);
+            img.copyTo(padded(cv::Rect(0, 0, width, height)));
+            scene = padded;
         }
 
         cv::Ptr<line2Dup::ColorGradientPyramid> qp = inst->det.getModalities()->process(scene);
@@ -2350,7 +2777,7 @@ SHM_EXPORT void SHM_CALL shm_profile_reset(void)
     icp_win.clear(); icp_sincos.clear();
     cnt_icp_vec.clear(); cnt_icp_scalar.clear();
     cnt_icp_iters.clear(); cnt_icp_feat.clear();
-    v_warp.clear(); v_ncc.clear(); v_shape.clear(); v_drop.clear(); v_orient.clear(); v_snap.clear();
+    v_warp.clear(); v_ncc.clear(); v_shape.clear(); v_drop.clear(); v_orient.clear(); v_snap.clear(); v_pairs.clear();
 }
 
 SHM_EXPORT void SHM_CALL shm_profile_dump(void)

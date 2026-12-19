@@ -1549,6 +1549,89 @@ static void test_occlusion(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+// ---------------------------------------------------------------------------
+// Edge-pair consistency verification (shm_set_verify_pairs)
+// ---------------------------------------------------------------------------
+static void test_verify_pairs()
+{
+    printf("\n[verify] shm_set_verify_pairs edge-pair gate\n");
+    CHECK(shm_set_verify_pairs(nullptr, 1, 4.f, 0.5f) == SHM_ERR_INVALID_HANDLE,
+          "pairs: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_verify_pairs(h, 2, 4.f, 0.5f) == SHM_ERR_INVALID_ARG,
+          "pairs: enable=2 -> INVALID_ARG");
+    CHECK(shm_set_verify_pairs(h, 1, 0.4f, 0.5f) == SHM_ERR_INVALID_ARG,
+          "pairs: tol_px=0.4 -> INVALID_ARG");
+    CHECK(shm_set_verify_pairs(h, 1, 33.f, 0.5f) == SHM_ERR_INVALID_ARG,
+          "pairs: tol_px=33 -> INVALID_ARG");
+    CHECK(shm_set_verify_pairs(h, 1, 4.f, 0.f) == SHM_ERR_INVALID_ARG,
+          "pairs: min_frac=0 -> INVALID_ARG");
+    CHECK(shm_set_verify_pairs(h, 1, 4.f, 1.5f) == SHM_ERR_INVALID_ARG,
+          "pairs: min_frac=1.5 -> INVALID_ARG");
+
+    // Synthetic part: two bright bars whose facing edges pair at 35 px. The
+    // scene holds the true instance plus a mosaic-style fake whose lower bar
+    // is shifted 20 px: every template edge exists nearby (decent feature
+    // score, the edges really are there) but the pair spacing is 55, not 35
+    // -> the gate must reject the fake while keeping the true instance.
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    cv::Mat scene = cv::Mat::ones(400, 400, CV_8U) * 30;
+    templ.copyTo(scene(cv::Rect(40, 40, 120, 100)));
+    cv::Mat bad = templ.clone();
+    bad.rowRange(60, 66).copyTo(bad.rowRange(80, 86));
+    bad.rowRange(60, 66).setTo(30);
+    bad.copyTo(scene(cv::Rect(220, 220, 120, 100)));
+
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "p") == SHM_OK,
+          "pairs: train translation model");
+
+    FindResult off = do_find(h, scene, "p", 20.f, 16, 0.5f);
+    CHECK(off.count >= 2, "pairs: gate off finds both instances");
+
+    shm_set_verify_pairs(h, 1, 4.f, 0.75f);
+    FindResult on = do_find(h, scene, "p", 20.f, 16, 0.5f);
+    int ti = -1, bi = -1;
+    for (int i = 0; i < on.count; ++i)
+    {
+        if (ti < 0 && std::hypot(on.x[i] - 100.0, on.y[i] - 90.0) < 6.0)
+            ti = i;
+        if (std::hypot(on.x[i] - 280.0, on.y[i] - 270.0) < 14.0)
+            bi = i;
+    }
+    CHECK(ti >= 0, "pairs: true instance passes the gate");
+    CHECK(bi < 0, "pairs: wrong-spacing instance rejected");
+    if (ti >= 0)
+    {
+        int oi = -1;
+        for (int i = 0; i < off.count; ++i)
+            if (std::hypot(off.x[i] - 100.0, off.y[i] - 90.0) < 6.0)
+                oi = i;
+        CHECK(oi >= 0 && on.score[ti] == off.score[oi], "pairs: gate never rescores");
+    }
+    FindResult on2 = do_find(h, scene, "p", 20.f, 16, 0.5f);
+    CHECK(same_result(on, on2), "pairs: repeat find bit-identical");
+
+    shm_set_verify_pairs(h, 0, 4.f, 0.75f);
+    FindResult off2 = do_find(h, scene, "p", 20.f, 16, 0.5f);
+    CHECK(same_result(off, off2), "pairs: disabling restores baseline bit-identical");
+
+    shm_set_verify_pairs(h, 1, 4.f, 0.75f);
+    shm_save(h, "shm_stress_pairs.yml");
+    shm_destroy(h);
+    ShmHandle h2 = shm_create();
+    CHECK(shm_load(h2, "shm_stress_pairs.yml") == SHM_OK, "pairs: save/load succeeds");
+    FindResult lb = do_find(h2, scene, "p", 20.f, 16, 0.5f);
+    CHECK(same_result(on, lb), "pairs: loaded model reproduces gated results");
+    shm_destroy(h2);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1592,6 +1675,7 @@ int main(int argc, char **argv)
     test_verify_shape();
     test_verify_radial();
     test_occlusion(templ);
+    test_verify_pairs();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

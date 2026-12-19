@@ -32,6 +32,16 @@ static double intersection_area(const cv::RotatedRect &a, const cv::RotatedRect 
     return cv::contourArea(hull);
 }
 
+double rotated_overlap(const cv::RotatedRect &a, const cv::RotatedRect &b)
+{
+    double inter = intersection_area(a, b);
+    if (inter <= 0.0)
+        return 0.0;
+    double smaller = std::min(static_cast<double>(a.size.area()),
+                              static_cast<double>(b.size.area()));
+    return smaller > 0.0 ? inter / smaller : 0.0;
+}
+
 std::vector<int> nms_rotated(const std::vector<cv::RotatedRect> &rects,
                              const std::vector<float> &scores,
                              float max_overlap)

@@ -465,6 +465,74 @@ SHM_EXPORT int SHM_CALL shm_set_verify_radial(ShmHandle handle, int32_t enable,
                                               float snap_radius, float orient_gate);
 
 /*
+ * shm_set_verify_pairs: opt-in edge-pair consistency verification of the
+ * returned poses (opt-in; default off = bit-identical behaviour). This is the
+ * PatMax-style discriminator against MOSAIC false matches: poses where the
+ * model overlaps several similar parts at once and harvests genuine edge
+ * credit from all of them (typically at a wrong scale, where straight model
+ * edges still locally align with the parts' edges). Feature scoring cannot
+ * reject those - the edges really are there. Edge PAIRS can: a model edge
+ * that sits d px from its opposing edge in the template expects the same
+ * spacing in the scene. A mosaic warped back to the template grid has the
+ * parts' spacing, not the model's, so its pair distances mismatch.
+ *
+ * Mechanism: at training-image level, every strong template edge pixel
+ * (|grad| > 30, sampled on a 3-px grid) is walked along its gradient
+ * direction up to 48 px to find an opposing edge (strong gradient pointing
+ * back within 60 deg); the distance D is stored per pixel, per side (+grad
+ * and -grad are separate pairs, each its own observation - a pixel whose
+ * +grad pair matches but whose -grad pair does not gets half credit). Per
+ * candidate the scene is warped to the template grid at the pose (same warp
+ * as the other verification gates) and walked identically: the walk starts
+ * at the model pixel, or at the strongest candidate gradient within +-2 px
+ * when the candidate has none there (reported poses are quantized to whole
+ * pixels, so on thin features the model's edge row can miss the sampled
+ * pixel). An edge counts consistent when |d_scene - D| <= tol_px (+12% of
+ * D, see tol_px); a model pair with no candidate edge even within +-2 px is
+ * a FAILED observation (the model's edge is absent), not an excluded one.
+ * Candidates with consistent/total < min_frac are dropped. Pixels whose walk
+ * would leave the true frame are unverifiable under shm_set_occlusion and
+ * excluded (a heavily clipped pose is judged only on its in-frame edges;
+ * with nothing checkable it passes).
+ *   enable    0 = off (default). 1 = on: gate runs on the raw candidate list
+ *             before NMS and before the other verification gates.
+ *   tol_px    spacing tolerance in template px, [0.5, 32]; 4 is a sensible
+ *             default. A pair counts consistent when its spacing differs
+ *             from the template's by at most tol_px + 12% of the template
+ *             distance: the relative term is what rejects wrong-scale
+ *             mosaics (a 20% scale error on a 40 px pair is 8 px), while
+ *             the absolute part absorbs warp/interpolation noise on small
+ *             features. A pose refined within ~3% scale still passes.
+ *   min_frac  required consistent fraction in (0,1]. Measured on a
+ *             multi-part torture set: correct poses score 0.83-0.91,
+ *             wrong-scale mosaics 0.62-0.66, so 0.7-0.8 separates cleanly;
+ *             0.75 is a good default. Lower it for parts with few paired
+ *             edges (thin parts), raise it to reject stronger mosaics.
+ *             CAVEAT (measured on Pattern03): a part whose polarity is
+ *             partially inverted between template and scene (the detector
+ *             itself is polarity-invariant, so such poses match at score
+ *             100) can score as low as ~0.44 as a TRUE pose, with plausible
+ *             wrong candidates at ~0.39 - calibrate min_frac on the real
+ *             scenes; the gate is a wrong-scale/mosaic discriminator, not a
+ *             polarity discriminator.
+ * NOTE: the gate judges the RAW candidate list BEFORE non-maximum suppression,
+ * which is essential: a mosaic's huge footprint suppresses the true pose
+ * buried under it, so a post-NMS gate would never see it. It is applied
+ * lazily in best-first order while NMS runs: a candidate already overlapping
+ * an accepted (gate-passing) result by more than max_overlap is skipped
+ * without gating, and the loop ends once max_matches candidates have passed.
+ * The result equals gate-all + NMS + top max_matches, so the caller does NOT
+ * need a large max_matches buffer for this gate (and a typical
+ * max_matches=1 find gates only the candidates ahead of the first passing
+ * one). Needs the training image like shm_set_verify_ncc. Last call wins;
+ * per-instance; values ARE stored in the model file and restored by
+ * shm_load(). Cost: one pair-reference precompute per class per find call,
+ * then one Sobel + ~1k walks per gated candidate (typical pose ~1-6 ms).
+ */
+SHM_EXPORT int SHM_CALL shm_set_verify_pairs(ShmHandle handle, int32_t enable,
+                                             float tol_px, float min_frac);
+
+/*
  * shm_set_pipeline: choose the refine/verify order for shm_find().
  *
  *   mode 0 (default): ICP pose refinement first, then the verification gates
@@ -521,6 +589,35 @@ SHM_EXPORT int SHM_CALL shm_set_pipeline(ShmHandle handle, int32_t mode);
  * shm_load(), like shm_set_refine / shm_set_max_candidates).
  */
 SHM_EXPORT int SHM_CALL shm_set_occlusion(ShmHandle handle, int32_t percent);
+
+/*
+ * Restrict the search to a rectangle of the scene (opt-in; default off =
+ * bit-identical behaviour). This is the vendor-standard "search ROI" /
+ * "domain": the part is only looked for inside (x, y, w, h) in scene
+ * coordinates, and the coarse scan - which costs scan area x features x
+ * templates - shrinks with it, so a tight ROI is the cheapest large speedup
+ * available (and the standard way to keep an occlusion-tolerant search cheap).
+ *
+ * Semantics:
+ *  - The scene is cropped to the intersection of (x,y,w,h) with the image
+    * before anything else. Poses whose model box reaches outside the ROI are
+ *    still evaluated (the model is not clipped by the ROI), but features
+ *    outside the ROI find no image content there: with shm_set_occlusion off
+ *    that lowers the score, with occlusion on the ROI is the frame that
+ *    clipping is measured against.
+ *  - Returned x/y are in the CALLER's scene coordinates (the crop offset is
+ *    added back), so results are directly comparable with a ROI-off find.
+ *  - A ROI that does not intersect the image returns zero matches and SHM_OK.
+ *  - A ROI smaller than a template's bounding box simply cannot produce that
+ *    template's matches; if the ROI is smaller than every template box the find
+ *    returns zero matches (SHM_OK).
+ * Disable with any negative x/y or w/h <= 0 (e.g. shm_set_search_roi(h, -1, 0,
+ * 0, 0)). Last call wins; per-instance; NOT stored in the model file (a search
+ * domain belongs to the station, not to the model), and left untouched by
+ * shm_load()/shm_clear() - a handle keeps the ROI its station configured.
+ */
+SHM_EXPORT int SHM_CALL shm_set_search_roi(ShmHandle handle, int32_t x, int32_t y,
+                                           int32_t w, int32_t h);
 
 #ifdef SHM_PROFILE
 /* Diagnostics only: these exist solely in builds that define SHM_PROFILE
