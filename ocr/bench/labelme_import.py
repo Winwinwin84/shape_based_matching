@@ -100,11 +100,10 @@ def main():
                 a = np.asarray(rows[-1]["lines"][i]["quad"]).reshape(4, 2)
                 b = np.asarray(rows[-1]["lines"][j]["quad"]).reshape(4, 2)
                 ra, rb = cv2.boundingRect(np.int32(a)), cv2.boundingRect(np.int32(b))
-                inter = cv2.rotatedRectangleIntersection(
-                    ((ra[0]+ra[2]/2, ra[1]+ra[3]/2), (ra[2], ra[3]), 0),
-                    ((rb[0]+rb[2]/2, rb[1]+rb[3]/2), (rb[2], rb[3]), 0))[1]
-                if inter and inter / max(1, min(cv2.boxArea(((ra[0]+ra[2]/2, ra[1]+ra[3]/2), (ra[2], ra[3]), 0)),
-                                                cv2.boxArea(((rb[0]+rb[2]/2, rb[1]+rb[3]/2), (rb[2], rb[3]), 0)))) > 0.3:
+                iw = min(ra[0] + ra[2], rb[0] + rb[2]) - max(ra[0], rb[0])
+                ih = min(ra[1] + ra[3], rb[1] + rb[3]) - max(ra[1], rb[1])
+                inter = max(0, iw) * max(0, ih)
+                if inter > 0.3 * min(ra[2] * ra[3], rb[2] * rb[3]):
                     warn.append(f"{rel}: overlapping boxes {rows[-1]['lines'][i]['text']!r} / "
                                 f"{rows[-1]['lines'][j]['text']!r}")
 
