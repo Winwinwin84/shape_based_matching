@@ -538,3 +538,50 @@ pairs): **0 false PASSes** at pass 0.85/0.80/0.75 — the lower pass gate is
 safe for this product family; recommended operating point flags=CONFUSABLE,
 pass=0.80, reject=0.60 (per-call API parameters, no code change).
 Remaining FAILs are the same det-merge/misread cases as the read leg.
+
+## 11. OCR speed study + code review (2026-12-19)
+
+**Stage profile on the 33 real images** (Python mirror of the C++ stages,
+same models, ORT CPU): det Run **median 8.8 ms** (~60%), rec **~2.7 ms per
+band x 2.5 bands** (~6.7 ms), preprocessing/post ~1–2 ms. Total matches the
+C++ median (~13 ms quiet machine). The leg is model-bound: det is a 0.7 MB
+model at 320x320, rec a 13 MB CRNN; non-ORT overhead is small.
+
+**Levers measured and rejected:**
+| Lever | Result |
+|---|---|
+| rec batching (dynamic batch dim exists, logits bit-identical) | +3% only (padding wastes compute) AND padding changes CTC decode (phantom tails `019`->`0191`, also fixes some `ASIT`->`ASI`) -> accuracy risk for no real gain |
+| det input 288 / 256 (manifest `--max-side`, no code change) | saves 1.3 / 2.6 ms but accuracy collapses: 3/2/5 and 2/2/4 vs 5/12/14 — det needs its 320 training size |
+| INT8 quantization | already measured in B6 (`quant_curve_b6.txt`): int8 is 2–3x SLOWER for both models on CPU |
+| ORT intra-op thread tuning | default (all cores) already optimal; intra=1 is 2.4x slower, intra=4/8 ~= default |
+
+**Shipped (this section):**
+1. **verify() reuses read()'s rec logits** — `Engine::read` gained an
+   optional logits out-param; `constrained_decode` consumes the precomputed
+   T x NC block instead of re-running recognition on the best quad.
+   `shm_ocr_verify` cost drops by a full rec Run: verify-minus-read delta
+   **+3.0 ms -> -0.1 ms** (in-process A/B on ASI 113026).
+2. **blob fills vectorized** — det/rec input blob loops rewritten as planar
+   row-pointer loops (identical float ops per element, auto-vectorizable).
+
+All gates unchanged after both: suite 45/47, pattern 15/15, real OCR
+**5/12/14**, OCV real **46/83 + 12/33**, OCV negative **0/247 false-PASS**.
+
+**Conclusion:** the ~2.5 ms VDM target is not reachable with these models on
+CPU; it needs a smaller rec (retraining currently regresses end-to-end at 33
+images — see §10) or GPU. The safe CPU headroom was ~3 ms and is now taken.
+
+**Code review (full read of ocr_read/ocr_verify/ocr_api/pattern + ORT layer).**
+No critical bugs. API boundary is exception-safe and argument-validated;
+engine/session caches are mutex-guarded; ORT concurrent Run is safe; the
+embed store is mutex-guarded; the OCV file loader validates bounds before
+allocation. Minor observations (left as-is, none affect current packages):
+- `split_quad_bands`: the `exp_h` prior path has no cap on the band count
+  (the ink-run path caps at 4); mitigated by the >=32 px `exp_h` filter.
+- greedy decode counts a charset-out-of-range emission in `emitted`
+  (unreachable: NC-1 == charset size by construction).
+- `g_embed_store` is keyed by TEXT only, shared across packages/handles.
+- `constrained_decode` rejects patterns with `2L > T` (conservative bound:
+  valid no-blank paths for alternating chars are missed -> falls back to
+  unconstrained evidence, never a wrong verdict).
+- one failing rec Run aborts the whole read (all-or-nothing by design).
