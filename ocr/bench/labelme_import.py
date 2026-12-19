@@ -32,8 +32,8 @@ CONFUSE = {"O": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "Q": "0"}
 def order_quad(pts):
     """4 points (any order) -> TL,TR,BR,BL."""
     p = np.asarray(pts, np.float32).reshape(-1, 2)
-    s, d = p.sum(1), np.diff(p, axis=1).ravel()
-    return [p[np.argmin(s)], p[np.argmax(s)], p[np.argmin(d)], p[np.argmax(d)]]
+    s, d = p.sum(1), np.diff(p, axis=1).ravel()  # d = y - x
+    return [p[np.argmin(s)], p[np.argmin(d)], p[np.argmax(s)], p[np.argmax(d)]]
 
 
 def shape_to_quad(sh):
