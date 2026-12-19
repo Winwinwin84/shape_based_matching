@@ -466,6 +466,14 @@ noise inside the quad) pad-32 collapses AHOK/ASI reads (exact 5->4, concat
 9->4). Conclusion: the phantom tail on real crops comes from the crop content,
 not the blob edge. Feature stays default 0 = byte-identical legacy.
 
+**GT artifact found (AZI folder).** real_eval uses the folder name as the
+expected string (`AZI149150`), but manual labels show 4 of the 7 AZI images
+are actually marked `AZI / 149 / 229` (only 3 carry `150`). For those four,
+concat/exact vs the folder name is impossible even with a perfect read — the
+folder-level AZI concat ceiling is 3/7, not 7/7. The engine already reads
+`149` and (mostly) `229` there; the real remaining errors are first-line
+phantoms (`AZIJ7`) and tail phantoms (`2200`, `2229`, `15I`).
+
 **Rejected fine-tunes (all measured end-to-end on the pipeline):**
 | Trial | proxy metric | pipeline exact/concat/contains |
 |---|---|---|
@@ -474,6 +482,15 @@ not the blob edge. Feature stays default 0 = byte-identical legacy.
 | det ft3 = base + real x10 @448 (`--input-size`) | synth val recall 0.815->**0.940** (hard 0.51->0.83); real recall 36/83 | 4 / 4 / 5 (max_side 448, +8 ms) |
 | rec ft4 (det-crop consistency) | real strips 61/83 (up) | 4 / 3 / 5 |
 | rec ft5 = ft4 + 4k confusion-digit dot-matrix + real x20 | real strips 59/83 | 3–4 / 2–3 / 4 |
+| rec ft6 = ft3 + 4k confusion-digit dot-matrix (clean warm from the champion) | hold CER 0.111 | 4 / 3 / 5 |
+
+Three independent fine-tune rounds (det x2, rec x3) all regressed end-to-end
+while improving their proxy metrics. ft3 + textdet_ft is a hard local optimum
+for this pipeline: the shipped rec/det contract (box shapes, crop statistics)
+is what the splitter and verify were tuned against, and any retrain shifts it.
+Further recognizer gains need either the true pipeline-band domain (real
+split-band crops with per-band labels, >= hundreds of images) or a larger
+base rec model — both out of scope for this phase.
 
 Lesson recorded: GT-quad recall and clean-strip exact-read do NOT predict
 pipeline accuracy; det fine-tunes change box shapes and break the rec/split
