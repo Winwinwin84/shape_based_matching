@@ -94,6 +94,53 @@ void quad_ink_profile(const cv::Mat &img, const float q[8], cv::Mat &up,
     }
 }
 
+/* Count ink runs in a smoothed row profile: ink segments above thr_frac of the
+ * peak, separated by gaps of >= max(2, H/25) rows whose floor also dips below
+ * depth_frac of the peak. Dot-matrix glyphs have shallow intra-glyph gaps;
+ * the depth requirement keeps them from counting as line breaks. */
+int count_ink_runs(const std::vector<double> &prof, double thr_frac, double depth_frac)
+{
+    const int H = (int) prof.size();
+    double peak = 0.0;
+    for (double v : prof)
+        peak = std::max(peak, v);
+    if (peak <= 0.0)
+        return 1;
+    const double thr = thr_frac * peak;
+    const int min_valley = std::max(2, H / 25);
+    std::vector<std::pair<int, int>> segs; /* ink segments [first,last] */
+    int start = -1, end = -1, below = 0;
+    for (int y = 0; y < H; y++)
+    {
+        if (prof[y] > thr)
+        {
+            if (start < 0)
+                start = y;
+            end = y;
+            below = 0;
+        }
+        else if (++below >= min_valley && start >= 0)
+        {
+            segs.push_back({start, end});
+            start = -1;
+        }
+    }
+    if (start >= 0)
+        segs.push_back({start, end});
+    if (segs.empty())
+        return 1;
+    int runs = 1;
+    for (size_t i = 1; i < segs.size(); i++)
+    {
+        double vmin = peak;
+        for (int y = segs[i - 1].second; y <= segs[i].first; y++)
+            vmin = std::min(vmin, prof[y]);
+        if (vmin < depth_frac * peak)
+            runs++;
+    }
+    return std::max(1, runs);
+}
+
 /* Split a quad into horizontal line bands at ink valleys. exp_h is the expected
  * single-line height (0 = unknown, fall back to aspect ratio). Returns the box
  * unchanged when it is not a merged multi-line box. */
@@ -104,42 +151,14 @@ void split_quad_bands(const cv::Mat &img, const float q[8], float exp_h,
     std::vector<double> prof;
     quad_ink_profile(img, q, up, prof);
     const int H = up.rows, W = up.cols;
+    const int k_runs = count_ink_runs(prof, 0.45, 0.20);
     int k = 0;
     if (exp_h > 8.0f && H >= 1.6f * exp_h)
         k = std::max(2, (int) std::lround(H / exp_h));
-    else if (exp_h <= 8.0f && H >= 24)
-    {
-        /* no single-line reference in the image: count ink runs in the smoothed
-         * profile (runs above 35% of peak, separated by valleys >= max(2, H/25)
-         * rows). Dot-matrix glyphs have small intra-glyph gaps, the H/25 valley
-         * guard keeps them from counting as line breaks. */
-        double peak = 0.0;
-        for (double v : prof)
-            peak = std::max(peak, v);
-        if (peak > 0.0)
-        {
-            const double thr = 0.35 * peak;
-            const int min_valley = std::max(2, H / 25);
-            int runs = 0;
-            bool in_run = false;
-            int below = 0;
-            for (int y = 0; y < H; y++)
-            {
-                if (prof[y] > thr)
-                {
-                    if (!in_run)
-                        runs++, in_run = true;
-                    below = 0;
-                }
-                else if (++below == min_valley)
-                    in_run = false;
-            }
-            if (runs >= 2 && H >= 2 * runs * 12) /* each band needs >= 12 px (cut filter) */
-                k = std::min(4, runs);
-        }
-        if (k < 2 && H > W)
-            k = 2; // legacy fallback: a taller-than-wide box = 2 lines
-    }
+    else if (exp_h <= 8.0f && k_runs >= 2 && H >= 2 * k_runs * 12)
+        k = std::min(4, k_runs); /* no single-line reference: count deep ink valleys */
+    else if (exp_h <= 8.0f && H > W) // legacy fallback: taller-than-wide box = 2 lines
+        k = 2;
     std::array<float, 8> whole {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
     if (k < 2)
     {
@@ -387,7 +406,10 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     /* ---- optional line-split stage (merged multi-line boxes) ---- */
     if (cfg_.split_lines && boxes.size() >= 1)
     {
-        /* expected single-line height = median height of clearly-wide boxes */
+        /* expected single-line height = median height of clearly-wide boxes.
+         * Boxes below 32 px are tray clutter / noise at this scale and would
+         * poison the prior (a 27 px noise line split a 220 px 2-line marking
+         * into 8 bands), so they do not contribute. */
         std::vector<float> hs;
         for (const auto &e : boxes)
         {
@@ -396,7 +418,7 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
                                 std::hypot(q[4] - q[6], q[5] - q[7]));
             float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]),
                                 std::hypot(q[2] - q[4], q[3] - q[5]));
-            if (bw > 1.3f * bh)
+            if (bw > 1.3f * bh && bh >= 32.0f)
                 hs.push_back(bh);
         }
         float exp_h = 0.0f;
