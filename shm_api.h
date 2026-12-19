@@ -135,6 +135,30 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle);
 SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char* class_id /* nullable */);
 
 /*
+ * Export the level-0 features of one trained template - the edge points the
+ * scorer actually uses - for visualization and debugging (the equivalent of
+ * HALCON's get_shape_model_contours: draw each feature as a short tick along
+ * its orientation and you see the model the matcher sees).
+ *
+ * class_id must name a trained class; template_id is in
+ * [0, shm_num_templates(handle, class_id)). Each trained template is one
+ * (angle, scale) variant; positions x/y are in that template's own level-0
+ * image (its rotated bounding box: 0..width, 0..height), and angle is the
+ * continuous gradient orientation in degrees as stored (orientations are
+ * quantized mod 180 deg, so values identify an axis, not a direction).
+ *
+ * Query pattern: call once with xs=ys=angles=NULL to get the feature count
+ * in *out_count, allocate, then call again with buffers of at least that
+ * size. A non-NULL buffer set with max_features below the count returns
+ * SHM_ERR_INVALID_ARG (no partial write). Read-only; safe concurrently with
+ * shm_find.
+ */
+SHM_EXPORT int SHM_CALL shm_get_model_features(ShmHandle handle, const char* class_id,
+                                               int32_t template_id,
+                                               double* xs, double* ys, double* angles,
+                                               int32_t max_features, int32_t* out_count);
+
+/*
  * Find instances of all (or one) trained model(s) in a scene image.
  * Thread-safe: any number of threads may call this concurrently on the same
  * handle. Results are written into caller-provided arrays of length
@@ -618,6 +642,25 @@ SHM_EXPORT int SHM_CALL shm_set_occlusion(ShmHandle handle, int32_t percent);
  */
 SHM_EXPORT int SHM_CALL shm_set_search_roi(ShmHandle handle, int32_t x, int32_t y,
                                            int32_t w, int32_t h);
+
+/*
+ * Wall-clock budget for shm_find: ms = 0 (default) is off and leaves
+ * behaviour bit-identical; otherwise, once ms milliseconds have elapsed
+ * since the call STARTED, no further candidate is gated (verification
+ * gates / edge-pair gate) or refined (ICP), and the find returns what it
+ * already accepted (possibly fewer than max_matches, possibly zero if the
+ * budget died before the first candidate passed). The coarse scan is
+ * never interrupted, but its time COUNTS against the budget - the knob
+ * bounds total cycle time, which is what a station actually needs.
+ * Checks happen between candidates, never mid-candidate, so the real
+ * return time can overshoot by one candidate's cost. Because the budget is
+ * wall-clock, WHICH results come back can depend on machine load: use it
+ * as a cycle-time guard, not as a deterministic filter. ICP-refinement
+ * expiry leaves the remaining candidates at their pre-ICP (parabolic)
+ * pose rather than dropping them. ms in [0, 3.6e6]. Not stored in the
+ * model file (a cycle-time budget belongs to the station).
+ */
+SHM_EXPORT int SHM_CALL shm_set_timeout_ms(ShmHandle handle, double ms);
 
 #ifdef SHM_PROFILE
 /* Diagnostics only: these exist solely in builds that define SHM_PROFILE

@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #ifdef SHM_PROFILE
@@ -84,6 +85,7 @@ struct Instance
     int roi_on = 0;                 // search domain restriction: 0 off (see shm_set_search_roi)
     int roi_x = 0, roi_y = 0;       // search rectangle, scene px
     int roi_w = 0, roi_h = 0;
+    double timeout_ms = 0.0;        // wall-clock budget for the per-candidate pipeline; 0 = off (see shm_set_timeout_ms)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -1417,6 +1419,33 @@ SHM_EXPORT int SHM_CALL shm_set_search_roi(ShmHandle handle, int32_t x, int32_t 
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_timeout_ms(ShmHandle handle, double ms)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_timeout_ms: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (ms < 0.0 || ms > 3.6e6)
+        {
+            set_error("shm_set_timeout_ms: ms must be in [0, 3.6e6] (0 = off)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->timeout_ms = ms;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_timeout_ms: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -2044,6 +2073,74 @@ SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char *class_id
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_get_model_features(ShmHandle handle, const char *class_id,
+                                               int32_t template_id,
+                                               double *xs, double *ys, double *angles,
+                                               int32_t max_features, int32_t *out_count)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_get_model_features: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!class_id || !class_id[0] || !out_count || max_features < 0)
+        {
+            set_error("shm_get_model_features: class_id and out_count are required");
+            return SHM_ERR_INVALID_ARG;
+        }
+        const bool want = xs && ys && angles;
+        if (!want && (xs || ys || angles))
+        {
+            set_error("shm_get_model_features: xs/ys/angles must all be buffers or all NULL");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx);
+        if (!inst->classes.count(class_id))
+        {
+            set_error(std::string("shm_get_model_features: unknown class '") + class_id + "'");
+            return SHM_ERR_INVALID_ARG;
+        }
+        const int n = inst->det.numTemplates(class_id);
+        if (template_id < 0 || template_id >= n)
+        {
+            set_error("shm_get_model_features: template_id out of range");
+            return SHM_ERR_INVALID_ARG;
+        }
+        const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(class_id, template_id);
+        if (tp.empty())
+        {
+            set_error("shm_get_model_features: template has no levels");
+            return SHM_ERR_INTERNAL;
+        }
+        const std::vector<line2Dup::Feature> &feats = tp[0].features;
+        *out_count = static_cast<int32_t>(feats.size());
+        if (want)
+        {
+            if (max_features < static_cast<int32_t>(feats.size()))
+            {
+                set_error("shm_get_model_features: buffers smaller than feature count");
+                return SHM_ERR_INVALID_ARG;
+            }
+            for (size_t i = 0; i < feats.size(); ++i)
+            {
+                xs[i] = feats[i].x;
+                ys[i] = feats[i].y;
+                angles[i] = feats[i].theta;
+            }
+        }
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_get_model_features: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                                  const uint8_t *gray, int32_t width, int32_t height, int32_t step,
                                  const char *class_id,
@@ -2076,6 +2173,21 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             set_error("shm_find: no templates trained/loaded");
             return SHM_ERR_NOT_TRAINED;
         }
+
+        // Wall-clock budget (shm_set_timeout_ms): bounds the per-candidate
+        // pipeline (verification gates, pair gate, ICP refinement). Checked
+        // between candidates, never mid-candidate; the coarse scan is not
+        // interrupted (its cost is bounded by the search space, not by this
+        // knob). On expiry the find returns what it already accepted, so
+        // results depend on machine load - inherent to wall-clock timeouts
+        // (Cognex/HALCON document the same). 0 (default) = off = bit-identical.
+        const auto t_deadline =
+            inst->timeout_ms > 0.0
+                ? std::chrono::steady_clock::now() +
+                      std::chrono::duration<double, std::milli>(inst->timeout_ms)
+                : std::chrono::steady_clock::time_point::max();
+        const auto timed_out = [&t_deadline]
+        { return std::chrono::steady_clock::now() > t_deadline; };
 
         cv::Mat img = wrap(gray, width, height, step);
 
@@ -2269,6 +2381,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             accepted_rects.reserve(size_t(max_matches));
             for (size_t i = 0; i < results.size(); ++i)
             {
+                if (timed_out())
+                    break; // budget spent: gate-passing survivors so far are the result
                 Result &r = results[i];
                 if (max_overlap > 0.f)
                 {
@@ -2369,6 +2483,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                        // warpAffine rewrites it fully, only the allocation is shared
             for (int32_t i = 0; i < n_in; ++i)
             {
+                if (timed_out())
+                    break; // budget spent: survivors so far are the result
                 Result &r = results[size_t(keep[size_t(i)])];
                 PROF_COUNT(cnt_verify);
                 bool warp_ok = false;
@@ -2473,6 +2589,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             const int32_t n_icp = verify_first ? n_out : n;
             for (int32_t i = 0; i < n_icp; ++i)
             {
+                if (timed_out())
+                    break; // budget spent: remaining candidates keep their pre-ICP pose
                 Result &r = results[size_t(keep[size_t(i)])];
                 if (!r.tp0 || !r.ti)
                     continue;

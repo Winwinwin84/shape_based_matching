@@ -1632,6 +1632,124 @@ static void test_verify_pairs()
     shm_destroy(h2);
 }
 
+static void test_timeout()
+{
+    printf("\n[timeout] shm_set_timeout_ms cycle-time budget\n");
+    CHECK(shm_set_timeout_ms(nullptr, 10.0) == SHM_ERR_INVALID_HANDLE,
+          "timeout: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_timeout_ms(h, -1.0) == SHM_ERR_INVALID_ARG, "timeout: ms=-1 -> INVALID_ARG");
+    CHECK(shm_set_timeout_ms(h, 3.7e6) == SHM_ERR_INVALID_ARG, "timeout: ms=3.7e6 -> INVALID_ARG");
+    CHECK(shm_set_timeout_ms(h, 0.0) == SHM_OK, "timeout: ms=0 (off) accepted");
+
+    // Two-bar part + gate (same fixture idea as test_verify_pairs): the gated
+    // pipeline has real per-candidate cost, so the budget has something to cut.
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    cv::Mat scene = cv::Mat::ones(400, 400, CV_8U) * 30;
+    templ.copyTo(scene(cv::Rect(40, 40, 120, 100)));
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "t") == SHM_OK,
+          "timeout: train translation model");
+    shm_set_verify_pairs(h, 1, 4.f, 0.75f);
+
+    FindResult off = do_find(h, scene, "t", 20.f, 16, 0.5f);
+    CHECK(off.count >= 1, "timeout: gate on, budget off finds the instance");
+
+    // A budget smaller than any real find is expired before the first gated
+    // candidate (the coarse scan alone is milliseconds): must return zero.
+    shm_set_timeout_ms(h, 0.0001);
+    FindResult dead = do_find(h, scene, "t", 20.f, 16, 0.5f);
+    CHECK(dead.rc == SHM_OK && dead.count == 0, "timeout: expired budget returns zero matches");
+
+    // A budget that can never be exceeded must reproduce the unbudgeted find
+    // bit-identically (the knob itself changes nothing when not tripped).
+    shm_set_timeout_ms(h, 3.6e6);
+    FindResult roomy = do_find(h, scene, "t", 20.f, 16, 0.5f);
+    CHECK(same_result(off, roomy), "timeout: untripped budget is bit-identical to off");
+
+    shm_set_timeout_ms(h, 0.0);
+    FindResult back = do_find(h, scene, "t", 20.f, 16, 0.5f);
+    CHECK(same_result(off, back), "timeout: disabling restores baseline bit-identical");
+    shm_destroy(h);
+}
+
+static void test_model_features()
+{
+    printf("\n[model] shm_get_model_features export\n");
+    int32_t n = -1;
+    CHECK(shm_get_model_features(nullptr, "r", 0, nullptr, nullptr, nullptr, 0, &n) ==
+              SHM_ERR_INVALID_HANDLE,
+          "model: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_get_model_features(h, "nope", 0, nullptr, nullptr, nullptr, 0, &n) ==
+              SHM_ERR_INVALID_ARG,
+          "model: unknown class -> INVALID_ARG");
+    CHECK(shm_get_model_features(h, "r", 0, nullptr, nullptr, nullptr, 0, nullptr) ==
+              SHM_ERR_INVALID_ARG,
+          "model: null out_count -> INVALID_ARG");
+
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 90.f, 0.f, 0.f, 0.f, 128, "r") == SHM_OK,
+          "model: train 0-360 step 90");
+    const int ntpl = shm_num_templates(h, "r");
+    CHECK(ntpl >= 4, "model: at least four angle variants");
+
+    CHECK(shm_get_model_features(h, "r", 0, nullptr, nullptr, nullptr, 0, &n) == SHM_OK &&
+              n > 0,
+          "model: count query returns features > 0");
+    int32_t n1 = -1;
+    CHECK(shm_get_model_features(h, "r", 1, nullptr, nullptr, nullptr, 0, &n1) == SHM_OK &&
+              n1 > 0,
+          "model: second template also has features");
+
+    std::vector<double> xs(static_cast<size_t>(n), 0.0), ys(static_cast<size_t>(n), 0.0),
+        th(static_cast<size_t>(n), 0.0);
+    CHECK(shm_get_model_features(h, "r", 0, xs.data(), ys.data(), th.data(), n - 1, &n) ==
+              SHM_ERR_INVALID_ARG,
+          "model: buffer smaller than count -> INVALID_ARG");
+    int32_t nq = -1;
+    CHECK(shm_get_model_features(h, "r", 0, xs.data(), ys.data(), th.data(), n, &nq) == SHM_OK &&
+              nq == n,
+          "model: buffer query fills and reports the same count");
+    bool finite = true;
+    for (int32_t i = 0; i < n && finite; ++i)
+        finite = std::isfinite(xs[i]) && std::isfinite(ys[i]) && std::isfinite(th[i]) &&
+                 xs[i] >= 0.0 && ys[i] >= 0.0;
+    CHECK(finite, "model: all features finite and non-negative");
+    // The exported ticks must reproduce the model: drawing them is the point.
+    // Level-0 features of a 120x100 template live inside its level-0 box.
+    bool in_box = true;
+    for (int32_t i = 0; i < n && in_box; ++i)
+        in_box = xs[i] < 200.0 && ys[i] < 200.0;
+    CHECK(in_box, "model: level-0 coordinates inside the template box");
+    std::vector<double> xs2 = xs, ys2 = ys, th2 = th;
+    int32_t nq2 = -1;
+    CHECK(shm_get_model_features(h, "r", 0, xs2.data(), ys2.data(), th2.data(), n, &nq2) ==
+                  SHM_OK &&
+              xs2 == xs && ys2 == ys && th2 == th,
+          "model: repeat query bit-identical");
+    CHECK(shm_get_model_features(h, "r", ntpl, xs.data(), ys.data(), th.data(), n, &nq) ==
+              SHM_ERR_INVALID_ARG,
+          "model: template_id out of range -> INVALID_ARG");
+    CHECK(shm_get_model_features(h, "r", 0, xs.data(), nullptr, th.data(), n, &nq) ==
+              SHM_ERR_INVALID_ARG,
+          "model: mixed buffer/NULL -> INVALID_ARG");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1676,6 +1794,8 @@ int main(int argc, char **argv)
     test_verify_radial();
     test_occlusion(templ);
     test_verify_pairs();
+    test_timeout();
+    test_model_features();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
