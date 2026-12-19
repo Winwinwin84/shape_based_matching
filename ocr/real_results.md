@@ -497,8 +497,8 @@ pipeline accuracy; det fine-tunes change box shapes and break the rec/split
 contract that the shipped models were trained against. Any future fine-tune
 must be validated only by the 33-image end-to-end run.
 
-**OCV real harness + operating point** (`ocv_real_eval.py`, `ocv_real_neg.py`,
-kept in temp tools). Positive set: verify each labeled line of the 33 frames
+**OCV real harness + operating point** (`ocr/bench/ocv_real_eval.py`,
+`ocr/bench/ocv_real_neg.py`). Positive set: verify each labeled line of the 33 frames
 via `shm_ocr_verify` (correct verdict = PASS). Baseline (default flags) was
 **28/83 lines, 9/33 images**. After split v3 with `SHM_OCV_FLAG_CONFUSABLE`
 and `pass_thresh=0.80`: **46/83 lines, 12/33 images**. Negative set (each
