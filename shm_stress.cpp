@@ -1750,6 +1750,69 @@ static void test_model_features()
     shm_destroy(h);
 }
 
+static void test_polarity()
+{
+    printf("\n[polarity] shm_set_polarity edge-polarity gate\n");
+    CHECK(shm_set_polarity(nullptr, 1) == SHM_ERR_INVALID_HANDLE,
+          "polarity: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_polarity(h, 2) == SHM_ERR_INVALID_ARG, "polarity: mode=2 -> INVALID_ARG");
+    CHECK(shm_set_polarity(h, -1) == SHM_ERR_INVALID_ARG, "polarity: mode=-1 -> INVALID_ARG");
+    CHECK(shm_set_polarity(h, 0) == SHM_OK, "polarity: mode=0 (ignore) accepted");
+
+    // Two-bar template (bright bars on dark ground). The scene holds the true
+    // instance plus a polarity-inverted copy (255 - template): the detector is
+    // polarity-invariant by construction, so both match at high score; the
+    // gate must keep the true one and drop the inverted one.
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    cv::Mat scene = cv::Mat::ones(400, 400, CV_8U) * 30;
+    templ.copyTo(scene(cv::Rect(40, 40, 120, 100)));
+    cv::Mat inv;
+    cv::bitwise_not(templ, inv);
+    inv.copyTo(scene(cv::Rect(220, 220, 120, 100)));
+
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "q") == SHM_OK,
+          "polarity: train translation model");
+
+    FindResult off = do_find(h, scene, "q", 20.f, 16, 0.5f);
+    CHECK(off.count >= 2, "polarity: gate off finds true AND inverted (invariance)");
+
+    shm_set_polarity(h, 1);
+    FindResult on = do_find(h, scene, "q", 20.f, 16, 0.5f);
+    int ti = -1, ii = -1;
+    for (int i = 0; i < on.count; ++i)
+    {
+        if (std::hypot(on.x[i] - 100.0, on.y[i] - 90.0) < 6.0)
+            ti = i;
+        if (std::hypot(on.x[i] - 280.0, on.y[i] - 270.0) < 6.0)
+            ii = i;
+    }
+    CHECK(ti >= 0, "polarity: true instance passes the same-polarity gate");
+    CHECK(ii < 0, "polarity: inverted instance rejected");
+    FindResult on2 = do_find(h, scene, "q", 20.f, 16, 0.5f);
+    CHECK(same_result(on, on2), "polarity: repeat find bit-identical");
+
+    shm_set_polarity(h, 0);
+    FindResult back = do_find(h, scene, "q", 20.f, 16, 0.5f);
+    CHECK(same_result(off, back), "polarity: disabling restores baseline bit-identical");
+
+    shm_set_polarity(h, 1);
+    shm_save(h, "shm_stress_polarity.yml");
+    shm_destroy(h);
+    ShmHandle h2 = shm_create();
+    CHECK(shm_load(h2, "shm_stress_polarity.yml") == SHM_OK, "polarity: save/load succeeds");
+    FindResult lb = do_find(h2, scene, "q", 20.f, 16, 0.5f);
+    CHECK(same_result(on, lb), "polarity: loaded model reproduces gated results");
+    shm_destroy(h2);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1796,6 +1859,7 @@ int main(int argc, char **argv)
     test_verify_pairs();
     test_timeout();
     test_model_features();
+    test_polarity();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

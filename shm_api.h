@@ -662,6 +662,27 @@ SHM_EXPORT int SHM_CALL shm_set_search_roi(ShmHandle handle, int32_t x, int32_t 
  */
 SHM_EXPORT int SHM_CALL shm_set_timeout_ms(ShmHandle handle, double ms);
 
+/*
+ * Edge-polarity requirement. The detector is polarity-invariant by
+ * construction (gradient orientation is quantized mod 180 deg), so a
+ * dark-on-light template matches a light-on-dark instance at full score -
+ * by design, and today's default. mode:
+ *   0 ignore (default): polarity is not checked; bit-identical.
+ *   1 same: reject candidates whose scene gradient field at the model's
+ *     strong edge pixels is on average OPPOSITE to the template's (mean
+ *     cosine < 0). A polarity-inverted match is dropped; ambiguous
+ *     candidates (near-zero mean cosine) pass - this is a same/inverted
+ *     discriminator, not a contrast gate. Candidates with nothing to judge
+ *     (flat patch) pass vacuously. Runs as part of the verification family:
+ *     it needs the same scene->template warp as the other gates and costs
+ *     one extra gradient pair per candidate. A scene whose polarity is
+ *     PARTIALLY inverted (some edges flipped, some not - e.g. Pattern03
+ *     4.png, NCC(E,T) = -0.86 at the true pose) sits near mean cosine 0 and
+ *     is NOT reliably separable; calibrate on real scenes.
+ * Persisted in the model file.
+ */
+SHM_EXPORT int SHM_CALL shm_set_polarity(ShmHandle handle, int32_t mode);
+
 #ifdef SHM_PROFILE
 /* Diagnostics only: these exist solely in builds that define SHM_PROFILE
  * (the shm_prof harness). They accumulate wall time per pipeline phase and

@@ -86,6 +86,7 @@ struct Instance
     int roi_x = 0, roi_y = 0;       // search rectangle, scene px
     int roi_w = 0, roi_h = 0;
     double timeout_ms = 0.0;        // wall-clock budget for the per-candidate pipeline; 0 = off (see shm_set_timeout_ms)
+    int polarity = 0;               // edge-polarity requirement: 0 ignore (see shm_set_polarity)
     std::shared_mutex mtx; // exclusive: train/load/clear; shared: find
 };
 
@@ -885,6 +886,69 @@ bool radialVerify(const cv::Mat &scene, const cv::Mat &E, const cv::Mat &V,
     y += -be * gx + al * gy;
     return true;
 }
+
+/* ------------------------------------------------------------- polarity gate */
+struct PolarityRef
+{
+    cv::Mat gx, gy; // CV_32F template gradients (ROI size)
+    cv::Mat strong; // CV_8U: 1 at strong template edge pixels (|grad| > 30)
+};
+
+void polarityRefOf(const cv::Mat &T, PolarityRef &ref)
+{
+    const cv::Mat Tc = T.isContinuous() ? T : T.clone(); // see the pairRefOf note
+    sobelGF(Tc, ref.gx, ref.gy);
+    ref.strong = cv::Mat::zeros(Tc.size(), CV_8U);
+    const int cols = Tc.cols, rows = Tc.rows;
+    const float *gxd = ref.gx.ptr<float>();
+    const float *gyd = ref.gy.ptr<float>();
+    for (int r = 0; r < rows; ++r)
+    {
+        uchar *sr = ref.strong.ptr<uchar>(r);
+        const size_t row0 = size_t(r) * cols;
+        for (int c = 0; c < cols; ++c)
+        {
+            const size_t i = row0 + size_t(c);
+            if (std::sqrt(double(gxd[i]) * gxd[i] + double(gyd[i]) * gyd[i]) > 30.0)
+                sr[c] = 1;
+        }
+    }
+}
+
+/* Mean cosine between the scene-patch gradient and the template gradient over
+ * strong template edge pixels: +1 same polarity, -1 fully inverted. Flat scene
+ * regions contribute ~0 to both sums and self-exclude; out-of-frame replicated
+ * border (shm_set_occlusion) is flat, so clipped areas self-exclude too.
+ * Nothing to judge (no strong edges / flat patch) passes: vacuous, documented. */
+bool polarityCheck(const cv::Mat &E, const PolarityRef &ref, double &cos_mean)
+{
+    cv::Mat gx, gy;
+    sobelGF(E, gx, gy);
+    const int cols = E.cols, rows = E.rows;
+    const float *sxd = gx.ptr<float>();
+    const float *syd = gy.ptr<float>();
+    const float *txd = ref.gx.ptr<float>();
+    const float *tyd = ref.gy.ptr<float>();
+    double num = 0.0, den = 0.0;
+    for (int r = 0; r < rows; ++r)
+    {
+        const uchar *sr = ref.strong.ptr<uchar>(r);
+        const size_t row0 = size_t(r) * cols;
+        for (int c = 0; c < cols; ++c)
+        {
+            if (!sr[c])
+                continue;
+            const size_t i = row0 + size_t(c);
+            const double dot = double(sxd[i]) * txd[i] + double(syd[i]) * tyd[i];
+            const double ms = std::sqrt(double(sxd[i]) * sxd[i] + double(syd[i]) * syd[i]);
+            const double mt = std::sqrt(double(txd[i]) * txd[i] + double(tyd[i]) * tyd[i]);
+            num += dot;
+            den += ms * mt;
+        }
+    }
+    cos_mean = den > 1e-6 ? num / den : 1.0;
+    return cos_mean >= 0.0;
+}
 } // namespace
 
 extern "C" {
@@ -1446,6 +1510,33 @@ SHM_EXPORT int SHM_CALL shm_set_timeout_ms(ShmHandle handle, double ms)
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_polarity(ShmHandle handle, int32_t mode)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_polarity: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (mode != 0 && mode != 1)
+        {
+            set_error("shm_set_polarity: mode must be 0 (ignore) or 1 (same)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->polarity = mode;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_polarity: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT void SHM_CALL shm_destroy(ShmHandle handle)
 {
     if (!handle)
@@ -1827,6 +1918,7 @@ SHM_EXPORT int SHM_CALL shm_save(ShmHandle handle, const char *path)
         }
         fs << "shm_model" << 1
            << "pyramid_depth" << (inst->pyramid_depth == 0 ? 2 : inst->pyramid_depth)
+           << "polarity" << inst->polarity
            << "verify_ncc" << inst->verify_ncc
            << "verify_min" << inst->verify_min
            << "verify_rescore" << inst->verify_rescore
@@ -1920,6 +2012,8 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         // FULL feature budget (clipped parts then score far too low).
         inst->det.setOcclusion(inst->occlusion);
         // NCC verification configuration (older files lack these fields)
+        cv::FileNode pol = fs["polarity"];
+        inst->polarity = pol.empty() ? 0 : static_cast<int>(pol);
         cv::FileNode vn = fs["verify_ncc"];
         inst->verify_ncc = vn.empty() ? 0 : static_cast<int>(vn);
         cv::FileNode vm = fs["verify_min"];
@@ -2455,7 +2549,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         }
 
         const int32_t n = std::min<int32_t>(int32_t(keep.size()), max_matches);
-        const bool any_verify = inst->verify_ncc || inst->verify_shape || inst->verify_radial;
+        const bool any_verify = inst->verify_ncc || inst->verify_shape || inst->verify_radial ||
+                                inst->polarity == 1;
         // Pipeline modes (shm_set_pipeline). Mode 1 runs the verification gates
         // on the pre-ICP (parabolic) poses and refines only the survivors:
         // same gates, same code, but they judge a different pose, so a dataset
@@ -2477,6 +2572,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             PROF(t_v, api_verify);
             std::map<std::pair<const ClassData *, std::pair<int, int>>, ShapeRef> refs;
             std::map<std::pair<const ClassData *, std::pair<int, int>>, RadialRef> rrefs;
+            std::map<const ClassData *, PolarityRef> prefs_pol;
             std::vector<int> passed;
             passed.reserve(size_t(n_in));
             cv::Mat E; // warp target reused across candidates (same ROI size):
@@ -2508,6 +2604,20 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                         continue;
                     if (inst->verify_rescore)
                         r.score = std::max(0.0, std::min(100.0, ncc * 100.0));
+                }
+                if (inst->polarity == 1)
+                {
+                    PROF(t_pol, v_pol);
+                    auto pit = prefs_pol.find(r.cd);
+                    if (pit == prefs_pol.end())
+                    {
+                        PolarityRef ref;
+                        polarityRefOf(r.cd->tpl_img(r.cd->tpl_roi), ref);
+                        pit = prefs_pol.emplace(r.cd, ref).first;
+                    }
+                    double cos_pol = 0.0;
+                    if (!polarityCheck(E, pit->second, cos_pol))
+                        continue; // gradient field opposes the template: inverted
                 }
                 if (inst->verify_shape || inst->verify_radial)
                 {
@@ -2895,7 +3005,7 @@ SHM_EXPORT void SHM_CALL shm_profile_reset(void)
     icp_win.clear(); icp_sincos.clear();
     cnt_icp_vec.clear(); cnt_icp_scalar.clear();
     cnt_icp_iters.clear(); cnt_icp_feat.clear();
-    v_warp.clear(); v_ncc.clear(); v_shape.clear(); v_drop.clear(); v_orient.clear(); v_snap.clear(); v_pairs.clear();
+    v_warp.clear(); v_ncc.clear(); v_shape.clear(); v_drop.clear(); v_orient.clear(); v_snap.clear(); v_pairs.clear(); v_pol.clear();
 }
 
 SHM_EXPORT void SHM_CALL shm_profile_dump(void)
@@ -2923,9 +3033,10 @@ SHM_EXPORT void SHM_CALL shm_profile_dump(void)
            api_icp.get() * us / f, icp_setup.get() * us / f, icp_corr.get() * us / f,
            icp_sincos.get() * us / f);
     printf("  verify (ncc/shape/rad)%8.2f us\n", api_verify.get() * us / f);
-    printf("    warp %6.2f ncc %6.2f shape %6.2f drop %6.2f orient %6.2f snap %6.2f\n",
+    printf("    warp %6.2f ncc %6.2f shape %6.2f drop %6.2f orient %6.2f snap %6.2f pol %6.2f\n",
            v_warp.get() * us / f, v_ncc.get() * us / f, v_shape.get() * us / f,
-           v_drop.get() * us / f, v_orient.get() * us / f, v_snap.get() * us / f);
+           v_drop.get() * us / f, v_orient.get() * us / f, v_snap.get() * us / f,
+           v_pol.get() * us / f);
     printf("counts/find: coarse-hits %.1f  l0-cands %.1f  icp %.1f  verify %.1f  icp-iters %.1f  icp-feats %.1f  vec %.1f scalar %.1f\n",
            cnt_coarse_hits.get() / f, cnt_l0_cands.get() / f,
            cnt_icp.get() / f, cnt_verify.get() / f, cnt_icp_iters.get() / f,
