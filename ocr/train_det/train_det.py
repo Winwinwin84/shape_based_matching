@@ -14,7 +14,8 @@ import cv2
 import numpy as np
 import torch
 
-from dataset import TextDetDataset, load_rows, INPUT
+from dataset import TextDetDataset, load_rows, set_input
+import dataset
 from model import TextNet, bce_dice_loss
 
 PROB_THRESH = 0.5
@@ -59,7 +60,7 @@ def evaluate(sess, root, rows):
     for r in rows:
         img = cv2.imread(os.path.join(root, r["file"]), cv2.IMREAD_COLOR)
         h, w = img.shape[:2]
-        x = ((cv2.resize(img, (INPUT, INPUT)).astype(np.float32) / 255.0 - 0.5) / 0.5)
+        x = ((cv2.resize(img, (dataset.INPUT, dataset.INPUT)).astype(np.float32) / 255.0 - 0.5) / 0.5)
         x = np.transpose(x, (2, 0, 1))[None]
         prob = sess.run(None, {"input": x})[0][0, 0]
         ph, pw = prob.shape
@@ -101,9 +102,14 @@ def main():
     ap.add_argument("--init", default="", help="warm-start weights file (fine-tune)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
                     help="training device (auto = cuda if available)")
+    ap.add_argument("--input-size", type=int, default=320,
+                    help="training/eval input side (multiple of 16); C++ manifest max_side must match")
     ap.add_argument("--eval-only", action="store_true",
                     help="skip training; evaluate + re-export the report for --out")
     args = ap.parse_args()
+    if args.input_size % 16:
+        ap.error("--input-size must be a multiple of 16")
+    set_input(args.input_size)
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -123,7 +129,7 @@ def main():
         sha = hashlib.sha256(open(args.out, "rb").read()).hexdigest()
         lines = [
             "B4 text-line detector training report",
-            f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
+            f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed} input={args.input_size}",
             f"model={os.path.basename(args.out)} bytes={size} sha256={sha}",
             f"train_images={len(train_rows)} val_images={len(val_rows)} (disjoint seeds => unseen text/fonts)",
             "train_seconds=see prior run (eval-only rerun)",
@@ -191,7 +197,7 @@ def main():
     model.cpu()  # export + ORT eval stay on CPU (product runtime contract)
 
     # export with the C++ tensor contract (dynamic H/W, multiples of 16 enforced by caller)
-    dummy = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
+    dummy = torch.zeros(1, 3, args.input_size, args.input_size, dtype=torch.float32)
     torch.onnx.export(model, dummy, args.out, input_names=["input"], output_names=["probmap"],
                       opset_version=18, do_constant_folding=True, dynamo=False,
                       dynamic_axes={"input": {2: "h", 3: "w"}, "probmap": {2: "h4", 3: "w4"}})
@@ -210,7 +216,7 @@ def main():
     rec, prec, miou, detail = evaluate(sess, args.val, val_rows)
     lines = [
         "B4 text-line detector training report",
-        f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed}",
+        f"generated_by=ocr/train_det/train_det.py epochs={args.epochs} batch={args.batch} lr={args.lr} seed={args.seed} input={args.input_size}",
         f"model={os.path.basename(args.out)} bytes={size} sha256={sha}",
         f"train_images={len(train_rows)} val_images={len(val_rows)} (disjoint seeds => unseen text/fonts)",
         f"train_seconds={time.time() - t0:.0f}",

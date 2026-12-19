@@ -71,11 +71,15 @@ def open_dll(dll_path):
     dll.shm_last_error.restype = ctypes.c_char_p
     dll.shm_runtime_load_model.argtypes = [H, I, ctypes.c_char_p]
     dll.shm_ocr_read.argtypes = [H, ctypes.c_char_p, I, I, I, ctypes.POINTER(OcrResult)]
-    dll.shm_code_decode.argtypes = [
-        H, ctypes.c_char_p, I, I, I, I, I, I, I, I, I,
-        ctypes.c_char_p, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(CodeInfo), ctypes.POINTER(I),
-    ]
+    try:
+        dll.shm_code_decode.argtypes = [
+            H, ctypes.c_char_p, I, I, I, I, I, I, I, I, I,
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(CodeInfo), ctypes.POINTER(I),
+        ]
+    except AttributeError:
+        # OCR-only builds do not export the code2d entry point.
+        pass
     return dll
 
 

@@ -88,7 +88,10 @@ def main():
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--empty-frac", type=float, default=0.05,
                     help="fraction of background-only (empty-label) strips to suppress phantom chars")
+    ap.add_argument("--strings", default="",
+                    help="comma-separated replacement for the product-line string pool")
     args = ap.parse_args()
+    pool = [s for s in args.strings.split(",") if s] or PRODUCT_LINES
     rng = np.random.default_rng(args.seed)
     fonts = sc.gen_font_avail()
     out = Path(args.out)
@@ -103,7 +106,7 @@ def main():
             crop = cv2.resize(img, (96, 48), interpolation=cv2.INTER_AREA)
         else:
             if rng.random() < 0.4:
-                text = sc.pick(rng, PRODUCT_LINES)
+                text = sc.pick(rng, pool)
             else:
                 n = int(rng.integers(2, 5))
                 text = "".join(sc.pick(rng, sc.CHARSET) for _ in range(n))
