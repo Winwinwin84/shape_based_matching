@@ -55,6 +55,9 @@ struct Config
     bool rec_probs = false;      /* true = rec output is already softmax probs (PP-OCR) */
     int32_t rec_h = 48;
     int32_t rec_w_max = 320;
+    int32_t rec_pad = 0;         /* trailing black px appended before rec (0 = legacy);
+                                    the CRNN emits phantom tail chars when the strip
+                                    has < ~8 px of black context after the last glyph */
     std::string charset;         /* class i>=1 -> charset[i-1] */
 
     /* optional B13 line-embedding stage (template OCV) */
