@@ -27,7 +27,7 @@ Nothing pushed (local commits + tag only).
 
 | Leg | Baseline (synth-trained) | ft1 | **ft3 (dot-matrix, current best)** |
 |---|---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3: concat **12/33**) |
+| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3: concat **12/33**, contains **14/33**) |
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
 | OCR contains (33) | — | 5/33 | 5/33 → **14/33** w/ splitter v3 |
 | OCV verify (real) | — | — | **46/83 lines, 12/33 imgs** (CONFUSABLE+pass 0.80, 0/247 false-PASS) |

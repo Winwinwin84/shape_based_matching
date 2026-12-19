@@ -514,13 +514,19 @@ Two strip domains were built from the labels:
   and labels each band with the user line containing its center -> 82 strips
   in the exact inference domain; ft3 reads 43/82 and the errors ARE the
   end-to-end failures (`ASIT`, `8900`, `O19`, `095`, `OK9`). rec ft8 = ft3
-  warm + mix4 + 47 train strips x100, gentler recipe (3 ep, 2e-5): result
-  below.
+  warm + mix4 + 47 train strips x100, gentler recipe (3 ep, 2e-5):
+  **regressed too** (holdout 1/0/2, full 33 4/3/5) — same failure signature
+  as every prior round despite the perfect domain match and mild schedule.
 
-rec ft7/ft8 join ft4/ft5/ft6: five rec fine-tune attempts now. The pipeline
-contract fragility stands as the dominant effect at this data volume; the
-user is preparing additional real images — retrain only becomes promising
-with >= 100 labeled images.
+rec ft7/ft8 join ft4/ft5/ft6: five rec fine-tune attempts now, plus two det
+rounds — **seven consecutive end-to-end regressions**, all with improving
+proxy metrics, all with the same signature (AHOK/ASI concat collapse), while
+the pkg_mix3 control re-measures 5/12/14 on the same DLL. The pipeline
+contract fragility is the dominant effect at this data volume; the domain
+hypothesis is excluded (ft8 used exact inference-domain crops). The user is
+preparing additional real images — retraining only becomes promising at
+>= ~100 labeled images, or with a larger base recognizer. Champion stands:
+**pkg_mix3 + split v3: exact 5 / concat 12 / contains 14** (holdout 2/4/4).
 
 **OCV real harness + operating point** (`ocr/bench/ocv_real_eval.py`,
 `ocr/bench/ocv_real_neg.py`). Positive set: verify each labeled line of the 33 frames
