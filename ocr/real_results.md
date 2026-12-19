@@ -497,6 +497,31 @@ pipeline accuracy; det fine-tunes change box shapes and break the rec/split
 contract that the shipped models were trained against. Any future fine-tune
 must be validated only by the 33-image end-to-end run.
 
+**Manual line-box ground truth (user, labelme).** All 33 real images were
+labeled per physical line with exact text (`ocr/bench/LABELING_GUIDE.md`,
+importer `ocr/bench/labelme_import.py`): 33/33 images, 83 lines, zero
+validation warnings, and **zero text diffs** against the earlier hand labels —
+independent confirmation of the GT. Honest-eval protocol since the 33 are now
+trainable: 9-image stratified holdout (2 AHOK, 3 ASI, 2 AZI from the 150
+group, 2 V) excluded from training; champion baseline on the holdout is
+**exact 2 / concat 4 / contains 4** of 9.
+
+Two strip domains were built from the labels:
+- `band_crops.py`: warp + splitter-style profile tightening -> 83 tight
+  strips; ft3 reads 51/83. rec ft7 = ft3 warm + mix4 + 47 train strips x100
+  (8 ep, 5e-5): **regressed again** (holdout 1/0/2, full 33 4/3/5).
+- `pipeline_crops.py`: mirrors the FULL det->split->crop_line chain in Python
+  and labels each band with the user line containing its center -> 82 strips
+  in the exact inference domain; ft3 reads 43/82 and the errors ARE the
+  end-to-end failures (`ASIT`, `8900`, `O19`, `095`, `OK9`). rec ft8 = ft3
+  warm + mix4 + 47 train strips x100, gentler recipe (3 ep, 2e-5): result
+  below.
+
+rec ft7/ft8 join ft4/ft5/ft6: five rec fine-tune attempts now. The pipeline
+contract fragility stands as the dominant effect at this data volume; the
+user is preparing additional real images — retrain only becomes promising
+with >= 100 labeled images.
+
 **OCV real harness + operating point** (`ocr/bench/ocv_real_eval.py`,
 `ocr/bench/ocv_real_neg.py`). Positive set: verify each labeled line of the 33 frames
 via `shm_ocr_verify` (correct verdict = PASS). Baseline (default flags) was
