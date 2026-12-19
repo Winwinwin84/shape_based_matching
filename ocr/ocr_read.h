@@ -23,6 +23,7 @@
 #include <opencv2/core.hpp>
 
 #include <memory>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -78,7 +79,18 @@ public:
 
     /* bgr: 8-bit 3-channel source image (grayscale may be split3-replicated).
      * Fills lines sorted top->bottom, left->right. Clears out first. */
-    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const;
+    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const
+    {
+        return read(bgr, out, err, nullptr, nullptr);
+    }
+
+    /* Overload also returning the raw CTC logits per emitted line (row-major
+     * T x NC) and their dims, aligned with `out`. Lets the B12 verifier reuse
+     * the recognition run instead of re-running rec on the best quad.
+     * Pass nullptr for either to skip. */
+    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
+              std::vector<std::vector<float>> *logits,
+              std::vector<std::array<int, 2>> *dims) const;
 
     /* Recognition stage only: perspective-crop quad (TL,TR,BR,BL px) to the
      * rec input, run the CTC model, return raw logits [T*NC] with dims.

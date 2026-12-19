@@ -313,9 +313,15 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
     return std::shared_ptr<const Engine>(std::move(eng));
 }
 
-bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const
+bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
+                  std::vector<std::vector<float>> *logits,
+                  std::vector<std::array<int, 2>> *dims) const
 {
     out.clear();
+    if (logits)
+        logits->clear();
+    if (dims)
+        dims->clear();
     auto fail = [&](const std::string &m) -> bool {
         if (err)
             *err = m;
@@ -337,13 +343,18 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     cv::Mat resized;
     cv::resize(img, resized, cv::Size(rw, rh));
     std::vector<float> blob((size_t) 3 * rh * rw);
-    for (int y = 0; y < rh; y++)
-        for (int x = 0; x < rw; x++)
+    /* planar fill via row pointers (same float ops as before, vectorizable) */
+    for (int c = 0; c < 3; c++)
+    {
+        float *dst = blob.data() + (size_t) c * rh * rw;
+        for (int y = 0; y < rh; y++)
         {
-            const cv::Vec3b &px = resized.at<cv::Vec3b>(y, x);
-            for (int c = 0; c < 3; c++)
-                blob[(size_t) c * rh * rw + (size_t) y * rw + x] = (px[c] / 255.0f - 0.5f) / 0.5f;
+            const cv::Vec3b *src = resized.ptr<cv::Vec3b>(y);
+            float *drow = dst + (size_t) y * rw;
+            for (int x = 0; x < rw; x++)
+                drow[x] = (src[x][c] / 255.0f - 0.5f) / 0.5f;
         }
+    }
     std::vector<shm_ai::Tensor> ins {shm_ai::Tensor::floats(cfg_.det_input, {1, 3, rh, rw}, blob)};
     std::vector<shm_ai::Tensor> outs;
     if (!det_->run(ins, outs, err))
@@ -497,6 +508,10 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
         line.conf = (float) (conf_sum / emitted);
         std::memcpy(line.quad, q, sizeof(line.quad));
         out.push_back(std::move(line));
+        if (logits)
+            logits->push_back(std::move(lg));
+        if (dims)
+            dims->push_back({T, NC});
     }
     return true;
 }
@@ -527,14 +542,17 @@ bool Engine::rec_logits(const cv::Mat &bgr, const float quad[8], std::vector<flo
         rw_pad = std::min(cfg_.rec_w_max, (rw_rec + cfg_.rec_pad + 7) / 8 * 8);
 
     std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_pad, -1.0f); // black = -1 normalized
-    for (int y = 0; y < cfg_.rec_h; y++)
-        for (int x = 0; x < rw_rec; x++)
+    for (int c = 0; c < 3; c++)
+    {
+        float *dst = rblob.data() + (size_t) c * cfg_.rec_h * rw_pad;
+        for (int y = 0; y < cfg_.rec_h; y++)
         {
-            const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
-            for (int c = 0; c < 3; c++)
-                rblob[(size_t) c * cfg_.rec_h * rw_pad + (size_t) y * rw_pad + x] =
-                    (px[c] / 255.0f - 0.5f) / 0.5f;
+            const cv::Vec3b *src = crop.ptr<cv::Vec3b>(y);
+            float *drow = dst + (size_t) y * rw_pad;
+            for (int x = 0; x < rw_rec; x++)
+                drow[x] = (src[x][c] / 255.0f - 0.5f) / 0.5f;
         }
+    }
     std::vector<shm_ai::Tensor> rins {
         shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_pad}, rblob)};
     std::vector<shm_ai::Tensor> routs;

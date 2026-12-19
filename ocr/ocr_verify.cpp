@@ -50,16 +50,14 @@ void softmax_row(const float *row, int nc, std::vector<float> &out, bool already
 }
 
 /* Constrained CTC beam: force emission of exactly the pattern characters.
- * Returns true and fills text + mean per-position similarity when a full
- * path exists (k == L). text is empty (true) when no path fits in T steps. */
-bool constrained_decode(const Engine &eng, const cv::Mat &bgr, const float quad[8],
+ * Operates on precomputed rec logits (row-major T x NC) so the caller can
+ * reuse the recognition run from read(). Returns true and fills text + mean
+ * per-position similarity when a full path exists (k == L). text is empty
+ * (true) when no path fits in T steps. */
+bool constrained_decode(const Engine &eng, const std::vector<float> &lg, int T, int NC,
                         const Pattern &pat, const std::string &charset, int beam_width,
-                        std::string &text, float &mean_pos, std::string *err)
+                        std::string &text, float &mean_pos)
 {
-    std::vector<float> lg;
-    int T = 0, NC = 0;
-    if (!eng.rec_logits(bgr, quad, lg, &T, &NC, err))
-        return false;
     const int L = (int) pat.elems.size();
     text.clear();
     mean_pos = 0.0f;
@@ -162,23 +160,25 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
     set_str(out.expected, sizeof(out.expected), pat.source);
 
     std::vector<Line> lines;
-    if (!eng.read(bgr, lines, err))
+    std::vector<std::vector<float>> lg_all;
+    std::vector<std::array<int, 2>> dims_all;
+    if (!eng.read(bgr, lines, err, &lg_all, &dims_all))
         return false;
 
-    auto pick_unconstrained = [&]() -> const Line * {
-        const Line *best = nullptr;
-        for (const Line &ln : lines)
+    auto pick_unconstrained = [&]() -> int {
+        int best = -1;
+        for (size_t i = 0; i < lines.size(); i++)
         {
-            const bool m = pattern_match(pat, ln.text);
-            if (!best || (m && !pattern_match(pat, best->text)) ||
-                (m == pattern_match(pat, best->text) && ln.conf > best->conf))
-                best = &ln;
+            const bool m = pattern_match(pat, lines[i].text);
+            const bool bm = best >= 0 && pattern_match(pat, lines[(size_t) best].text);
+            if (best < 0 || (m && !bm) || (m == bm && lines[i].conf > lines[(size_t) best].conf))
+                best = (int) i;
         }
         return best;
     };
 
-    const Line *best = pick_unconstrained();
-    if (!best)
+    const int best = pick_unconstrained();
+    if (best < 0)
     {
         out.state = SHM_VERIFY_REJECT; /* nothing readable */
         out.score = 0.0f;
@@ -188,20 +188,21 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
         return true;
     }
 
-    float u_conf = best->conf;
-    std::string u_text = best->text;
+    float u_conf = lines[(size_t) best].conf;
+    std::string u_text = lines[(size_t) best].text;
     bool u_match = pattern_match(pat, u_text);
 
-    /* constrained evidence (fixed-length patterns only) */
+    /* constrained evidence (fixed-length patterns only); reuses the logits
+     * already computed by read() for this line — no second recognition run */
     float c_score = 0.0f;
     bool have_c = false;
     if (opt.constrained && pat.fixed_length() && !pat.elems.empty())
     {
         std::string c_text;
         float mean_pos = 0.0f;
-        std::string cerr;
-        if (constrained_decode(eng, bgr, best->quad, pat, eng.config().charset, opt.beam_width, c_text,
-                               mean_pos, &cerr) &&
+        if (constrained_decode(eng, lg_all[(size_t) best], dims_all[(size_t) best][0],
+                               dims_all[(size_t) best][1], pat, eng.config().charset,
+                               opt.beam_width, c_text, mean_pos) &&
             !c_text.empty())
         {
             c_score = mean_pos;
