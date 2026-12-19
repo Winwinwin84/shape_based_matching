@@ -426,3 +426,67 @@ Honest caveats: the pre3 path targets the >500 px single-pyramid-layer domain;
 codes visible only at full resolution in such frames rely on the 3-pass
 fallback (not hit by the 54 real samples), and multi-layer giant frames still
 use the legacy pipeline.
+
+## 10. OCR/OCV accuracy study — diagnostics, split fix, fine-tune trials (2026-12-19)
+
+Champion remains `pkg_mix3` (textdet_ft + chiprec_ft3) + current code:
+real OCR **exact 5 / concat 12 / contains 14** of 33 (was 5/9/10), median ~13 ms.
+Everything below is measured end-to-end with
+`ocr/bench/real_eval.py ocr` on the 33 real images; proxies are reported
+but the end-to-end run is the only arbiter.
+
+**Diagnostics (why accuracy is capped).**
+- Detector line recall on the 33 labeled real frames (IoU>=0.3): **38/83**.
+  Adjacent dot-matrix lines merge into one box (ASI: 3 GT lines -> 1 box in
+  15/15 images); `019`/`890` missed as separate lines in 12–15/15.
+- Recognizer on the 83 labeled real strips (clean crops): ft3 60/83,
+  ft4 61/83 exact; errors are phantom tail chars (`0199`, `8900`, `OK9`)
+  and 0/8/9 confusion. Morphology/CLAHE preprocessing: no transferable gain.
+- New **OCV real baseline** (`ocv_real_eval.py`, verify each labeled line,
+  correct verdict = PASS): **28/83 lines, 9/33 images** before this study.
+
+**Shipped: split stage ink-run line counting** (`cc807ba` + split v3). When a
+merged box has no trusted single-line height reference, the line count is now
+estimated from the ink profile: ink segments above 0.45 x peak, separated by
+gaps whose floor dips below 0.20 x peak (dot-matrix intra-glyph gaps stay
+above that), valleys >= max(2, H/25) rows, cap 4 bands, 12 px minimum band.
+The `exp_h` prior now ignores boxes under 32 px (tray clutter poisoned it: a
+27 px noise line made a 2-line marking split into 8 bands). Python prototype
+(`split_tune.py`): 7/7 on the target set (4 AHOK k=2, 3 ASI k=3).
+End-to-end on the champion package: **exact 5, concat 9->12, contains 10->14**
+(AHOK concat 4/5 restored, ASI concat 0->3, the 052801.79 tray-garbage image
+now reads clean AH/OK). Suite unchanged (45/47; the 2 failures are
+pre-existing model-drift gates, verified identical on a clean checkout).
+
+**Shipped as inert: `rec_pad`** (`cc807ba`/`d259fc8`). The recognizer emits
+phantom tail characters when the last glyph sits at the blob edge; adding
+>=32 px of trailing black padding fixes it on clean strips (ft4: 61->**79**/83,
+ft3 60->74, ft5 59->74). But on real pipeline crops (looser boxes, background
+noise inside the quad) pad-32 collapses AHOK/ASI reads (exact 5->4, concat
+9->4). Conclusion: the phantom tail on real crops comes from the crop content,
+not the blob edge. Feature stays default 0 = byte-identical legacy.
+
+**Rejected fine-tunes (all measured end-to-end on the pipeline):**
+| Trial | proxy metric | pipeline exact/concat/contains |
+|---|---|---|
+| baseline `pkg_mix3` + new split | — | **5 / 9 / 11** |
+| det ft2 = base + real x10 @320 | real recall 40/83, prec 40/40 (up) | 3 / 2 / 4 |
+| det ft3 = base + real x10 @448 (`--input-size`) | synth val recall 0.815->**0.940** (hard 0.51->0.83); real recall 36/83 | 4 / 4 / 5 (max_side 448, +8 ms) |
+| rec ft4 (det-crop consistency) | real strips 61/83 (up) | 4 / 3 / 5 |
+| rec ft5 = ft4 + 4k confusion-digit dot-matrix + real x20 | real strips 59/83 | 3–4 / 2–3 / 4 |
+
+Lesson recorded: GT-quad recall and clean-strip exact-read do NOT predict
+pipeline accuracy; det fine-tunes change box shapes and break the rec/split
+contract that the shipped models were trained against. Any future fine-tune
+must be validated only by the 33-image end-to-end run.
+
+**OCV real harness + operating point** (`ocv_real_eval.py`, `ocv_real_neg.py`,
+kept in temp tools). Positive set: verify each labeled line of the 33 frames
+via `shm_ocr_verify` (correct verdict = PASS). Baseline (default flags) was
+**28/83 lines, 9/33 images**. After split v3 with `SHM_OCV_FLAG_CONFUSABLE`
+and `pass_thresh=0.80`: **46/83 lines, 12/33 images**. Negative set (each
+image verified against every other product's lines, 247 wrong-pattern
+pairs): **0 false PASSes** at pass 0.85/0.80/0.75 — the lower pass gate is
+safe for this product family; recommended operating point flags=CONFUSABLE,
+pass=0.80, reject=0.60 (per-call API parameters, no code change).
+Remaining FAILs are the same det-merge/misread cases as the read leg.

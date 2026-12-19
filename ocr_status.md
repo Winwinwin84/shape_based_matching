@@ -1,10 +1,14 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-19 — DM latency pre3 fast path landed
-(`feature/dm-real-robustness` @ `7a4b659`): default 53/54 at ~2.1 ms med /
-4–5 ms p95 (was 13.2 / 56 ms), FAST 27/54 at ~0.7 ms. Rec round-3
-(dot-matrix synth) is a big real-data win. Nothing pushed (local commits +
-tag only).
+Last updated: 2026-12-19 ~15:30 — OCR split stage v3 (ink-run line counting
+with deep-valley requirement + noise-proof `exp_h` prior): real OCR
+**exact 5 / concat 12 / contains 14** of 33 (was 5/9/10), OCV real 46/83
+lines & 12/33 images at CONFUSABLE+pass 0.80 with 0/247 false-PASS.
+Det/rec fine-tune rounds (det ft2/ft3@448, rec ft4/ft5) all regressed
+end-to-end despite better proxy metrics — rejected, ft3 kept (see
+`real_results.md` §10). DM: pre3 fast path (`feature/dm-real-robustness`
+@ `7a4b659`) default 53/54 at ~2.1 ms med / 4–5 ms p95, FAST 27/54 @ 0.7 ms.
+Nothing pushed (local commits + tag only).
 
 ## Current state
 
@@ -23,10 +27,10 @@ tag only).
 
 | Leg | Baseline (synth-trained) | ft1 | **ft3 (dot-matrix, current best)** |
 |---|---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (6 concat w/ splitter) |
+| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3: concat **12/33**) |
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
-| OCR contains (33) | — | 5/33 | 5/33 → **10/33** w/ splitter |
-| OCV verify (real, image-level best) | — | — | 87% (needs contrastive embed ft) |
+| OCR contains (33) | — | 5/33 | 5/33 → **14/33** w/ splitter v3 |
+| OCV verify (real) | — | — | **46/83 lines, 12/33 imgs** (CONFUSABLE+pass 0.80, 0/247 false-PASS) |
 | DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 + pre3, `734bb8e`) |
 | DM latency (idle CPU, default) | 4.4/136 ms (2.3.0) | 13.2/56 ms (3.2.2) | **~2.1/4–5 ms** (DM-only 1.4/3.7 ms) |
 | DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | **27/54 @ 0.7 ms** (single-pass by design) |
