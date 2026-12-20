@@ -28,6 +28,7 @@ H = ctypes.c_void_p
 I = ctypes.c_int32
 TEXT_STRIDE = 512
 FLAG_FAST = 1 << 3
+FLAG_ADAPTIVE3 = 1 << 7
 DM_FILTER = 1 << 1
 DM_SHIFT = 8
 MARGINS = (5, 10, 25, 50, 100)
@@ -112,7 +113,8 @@ def main():
     ]
     h = dll.shm_create()
     files = sorted(f for f in os.listdir(root) if f.lower().endswith((".png", ".bmp", ".jpg", ".jpeg")))
-    modes = {"default": 0, "fastDM": FLAG_FAST | (DM_FILTER << DM_SHIFT)}
+    modes = {"default": 0, "fastDM": FLAG_FAST | (DM_FILTER << DM_SHIFT),
+             "adaptive3": FLAG_ADAPTIVE3}
 
     # reference pass
     refs = []

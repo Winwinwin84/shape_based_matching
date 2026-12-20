@@ -35,7 +35,7 @@ Three functional tracks share the DLL:
 
 | Branch | Worktree | Role |
 |---|---|---|
-| `feature/ocr-ocv` | `D:\OpenCode\Projects\Bitmap_Vision\ocr_ocv` | **this worktree** — all OCR/OCV work, current head `05ae58b` |
+| `feature/ocr-ocv` | `D:\OpenCode\Projects\Bitmap_Vision\ocr_ocv` | **this worktree** — all OCR/OCV work (head: `git log --oneline -1`) |
 | `feature/dm-real-robustness` | `D:\OpenCode\Projects\Bitmap_Vision\release_r1` | DM latency/robustness work (`7a4b659`), based on `release/r1-merge` |
 | `feature/code2d` | `D:\OpenCode\Projects\Bitmap_Vision\code2d` | Track A base (decode/grade/verify/pipeline) |
 | `release/r1-merge` | — | release line, tag `ocr-v1.0.0-synth` |
@@ -94,13 +94,14 @@ python ocr\bench\ocv_real_neg.py  <dll> <pkg> 0x2 0.72 0.6
   (see `ocr/DATASET.md`); file sha256s are pinned in each package manifest.
 - Temp experiment scripts/probes live outside the repo (referenced by name
   where relevant; their conclusions are all written up in the docs).
+- **`RESPONSES.md` in this folder maps every review item to what was done.**
 
 ## Authoritative in-repo docs (kept current)
 
 | Doc | Content |
 |---|---|
 | `ocr_status.md` | live status header + summary tables (both tracks) |
-| `ocr/real_results.md` | the OCR/OCV measurement log — §0–§13, every experiment with numbers |
+| `ocr/real_results.md` | the OCR/OCV measurement log — §0–§17, every experiment with numbers |
 | `ocr/ocv_100pct_plan.md` | roadmap: vendor research (Halcon/Cognex/Matrox/Keyence/Zebra/IDS), workstreams W1–W7 with gates |
 | `ocr/USAGE.md` | OCR/OCV API usage guide (C + LabVIEW) |
 | `ocr/DATASET.md`, `ocr/MODELS.md` | data recipes, model provenance |
