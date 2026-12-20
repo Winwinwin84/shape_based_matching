@@ -1,0 +1,28 @@
+# Review pack — shm.dll shape-matching project
+
+This folder is written for reviewers (and their coding agents) to get full
+context in one sitting: what the project is, what has been built and measured,
+and where the real bottlenecks and open questions are.
+
+Read in order:
+
+| file | contents |
+|---|---|
+| [01_PROJECT_OVERVIEW.md](01_PROJECT_OVERVIEW.md) | what shm.dll is, hard constraints, architecture, API surface, how to build & test, datasets, competitive position |
+| [02_WHAT_WE_BUILT.md](02_WHAT_WE_BUILT.md) | the work done so far, every feature with its measured numbers, the acceptance gates |
+| [03_BOTTLENECKS_AND_LIMITATIONS.md](03_BOTTLENECKS_AND_LIMITATIONS.md) | honest measured limitations + the specific questions we want advice on |
+| `tools/` | the rotation-capability dataset builder + runner (DS5) as runnable scripts |
+
+Suggested way to review with a coding agent:
+
+1. Give your agent `shm_api.h` (the full contract, every function documented)
+   plus these four files. `line2Dup.cpp` is the algorithm core (~2.5k lines),
+   `shm_api.cpp` the pipeline layer, `icp_refine.cpp` the pose refinement.
+2. Build targets of interest: `shm` (the DLL), `shm_test` (acceptance),
+   `shm_stress` (252-check robustness suite), `shm_prof` (phase profiler).
+3. The questions that most need outside insight are numbered **Q1–Q8** in
+   `03_BOTTLENECKS_AND_LIMITATIONS.md`.
+
+Note: the test *images* (F435, Bitmap_HSSM, Pattern02/03, DS5) are production
+data and are not in this repo; the docs state each dataset's size, metrics and
+the numbers we get, which is enough to reason about the results.
