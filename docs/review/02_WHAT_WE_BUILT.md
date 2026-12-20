@@ -20,7 +20,7 @@ poses+scores).
 |---|---|---|
 | sub-pixel centre | parabolic fit on the 3×3 similarity peak (`shm_set_subpixel`) | synthetic RMS 1.2 px → 0.4 px |
 | ICP SE(2) refine | point-to-point ICP on template features vs scene gradient field, SIMD inner loop (`shm_set_refine 2`) | angle error < 0.1° typical, position sub-px; DS5: median 0.71° / max 2.30° over full circle |
-| scale | discrete scale grid at train time (e.g. 0.05 steps); **no continuous scale refinement** (open item Q4) | Pattern02 exercised 0.7–1.5 |
+| scale | discrete scale grid at train time (e.g. 0.05 steps); **no continuous scale refinement** (open item Q5) | Pattern02 exercised 0.7–1.5 |
 
 ## 2.3 Verification gates (all opt-in, run best-first inside NMS)
 
@@ -68,6 +68,13 @@ ang err:  med 0.71°    p95 1.92  max 2.30°
 find time: med 12.4 ms per 965×1080 scene with 360 variants (4 threads)
 no angular dead zone (worst 45°-bucket median 2.13 px / 1.03°)
 ```
+
+**Caveat (reviewer P0.4):** these errors mix three sources — algorithmic
+error, train-grid/seed error, and *instance variation* (the template is
+cropped from scene 1 and tested on the other cells). A self-rotation set
+(rotating the template's own source scene, where ground truth is exact) is
+needed to isolate the algorithmic component before these numbers are read as
+engine accuracy limits.
 
 Scripts: `tools/ds5_make.py`, `tools/ds5_run.py` (paths at top).
 
