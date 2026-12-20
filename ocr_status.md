@@ -1,6 +1,19 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-20 ~14:30 — phantom-tail trim shipped in the CTC decode:
+Last updated: 2026-12-21 ~01:00 — **pushed to origin** (`feature/ocr-ocv`,
+`feature/dm-real-robustness`, `release/r1-merge`). Two external reviews
+(OCR/OCV + DM/QR) incorporated; responses in `review/RESPONSES.md`.
+New: near-miss false-PASS harness (`ocr/bench/ocv_nearmiss.py`: single-edit
+mutations of the true strings — legacy scorer **663/6889 false-PASS @ 0.72**,
+§14); P0.2 fix shipped behind manifest key `rec_verify_margin` (default 0 =
+legacy byte-identical): CTC forward-posterior competitor margin, recommended
+delta 1.0 → false-PASS **663→74 (−89%)** at −11 lines recall; residual FAs
+and recall cost are model-caused (FA=0 needs W1 retraining) — §16.
+DM Phase-0 experiments E1/E2/E3 (§15) confirmed the tight-ROI trap
+(tight ROI: 22/53 @ 25 ms vs 53/54 @ 1.5 ms full-frame); P1-C fix shipped on
+`feature/dm-real-robustness`: `SHM_CODE_FLAG_ADAPTIVE3` → tight ROI
+**156/159 @ 0.28 ms**, flag-off byte-identical (§17). Previous: phantom-tail
+trim shipped in the CTC decode:
 manifest key `rec_tail_trim` (default 0 = legacy byte-identical; champion
 `pkg_mix3` now sets 0.5) drops trailing emitted chars whose emission prob <
 threshold — proxy 43→57/82 strips (14 rescues, 0 breakages), real OCR
@@ -20,8 +33,9 @@ verify-logits-reuse + vectorized blobs shipped; det-shrink/quantization/
 batching measured & rejected (§11). User labelme GT ingested (33/33, 83 lines,
 0 diffs); rec ft7/ft8 on true pipeline-domain strips still regress end-to-end —
 retraining awaits the user's larger labeled batch (§10). DM: pre3 fast path
-(`feature/dm-real-robustness` @ `7a4b659`) default 53/54 at ~2.1 ms med /
-4–5 ms p95, FAST 27/54 @ 0.7 ms. Nothing pushed (local commits + tag only).
+(`feature/dm-real-robustness`) default 53/54 at ~2.1 ms med /
+4–5 ms p95, FAST 27/54 @ 0.7 ms; new opt-in `SHM_CODE_FLAG_ADAPTIVE3` fixes
+the tight-ROI trap (§17). All branches pushed to origin.
 
 ## Current state
 
@@ -44,7 +58,7 @@ retraining awaits the user's larger labeled batch (§10). DM: pre3 fast path
 | OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3 + tail trim: concat **14/33**, contains **18/33**) |
 | OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106); proxy 82 strips: 43→**57/82** with `rec_tail_trim=0.5` |
 | OCR contains (33) | — | 5/33 | 5/33 → **18/33** w/ splitter v3 + tail trim |
-| OCV verify (real) | — | — | **67/83 lines, 20/33 imgs** (CONFUSABLE+pass 0.72, 0/247 false-PASS) |
+| OCV verify (real) | — | — | **67/83 lines, 20/33 imgs** (CONFUSABLE+pass 0.72, 0/247 cross-neg; near-miss FA 663 legacy → **74** w/ `rec_verify_margin=1.0`, §16) |
 | DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 + pre3, `734bb8e`) |
 | DM latency (idle CPU, default) | 4.4/136 ms (2.3.0) | 13.2/56 ms (3.2.2) | **~2.1/4–5 ms** (DM-only 1.4/3.7 ms) |
 | DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | **27/54 @ 0.7 ms** (single-pass by design) |

@@ -740,6 +740,100 @@ empty-station frames are likely the most frequent frame class inline.
 
 ---
 
+## 16. P0.2: CTC posterior-margin verify scorer (2026-12-21)
+
+**Trigger.** §14 showed mean_pos is fooled by one wrong char (663/6889 near-miss
+false-PASS at 0.72). External OCR review P0.2 asked for a posterior-based
+scorer. Shipped as manifest key `rec_verify_margin` (default **0 = legacy**,
+byte-identical; suite 46/47 and pattern 15/15 unchanged with the key absent).
+
+**Mechanism** (`ocr/ocr_verify.cpp`): a constrained-decode PASS additionally
+requires
+
+    log P(expected | strip) - log P(free reading | strip) >= -delta
+
+Both terms are true CTC posteriors from a forward-algorithm DP over the
+constrained automaton (sums over ALL alignments, not just the best path, so a
+string supported by many alignments scores higher). If the image really reads
+X, any mutated Y has lower posterior than X, so near-misses cannot certify.
+The unconstrained fast path (free reading == expected) needs no gate: margin
+is 0 by construction. Cost: two extra O(T*L) DPs per verify, microseconds.
+
+Why the margin kills all three §14 failure modes: dilution (the wrong glyph's
+low probability is no longer averaged away - it is the whole margin);
+blank-skip (skipping a confident glyph costs log p(blank)/p(glyph) per
+timestep); phantom tail (blanking a low-prob tail glyph beats emitting it, so
+the TRUE string out-scores the tail-inflated free reading).
+
+**Calibration** (dev set: 83 lines / 33 images / 247 cross-product negatives /
+6889 near-miss mutations, all @ CONFUSABLE+0.72+0.60, pkg_mix3 + key):
+
+| delta | near-miss false-PASS | OCV lines | images all-PASS | cross-neg |
+|---|---|---|---|---|
+| off (legacy) | 663 | 67/83 | 20/33 | 0/247 |
+| 0.5 | 66 | 55/83 | 14/33 | 0/247 |
+| **1.0** | **74** | **56/83** | **15/33** | **0/247** |
+| 2.0 | 97 | 60/83 | 17/33 | 0/247 |
+| 3.0 | 120 | 61/83 | 17/33 | 0/247 |
+
+**Recommended operating point: delta = 1.0** (false-PASS -89%). Flag stays
+default-OFF in the shipping manifest: the recall cost (-11 lines) is real and
+the residual FAs are not scorer-fixable, so adoption should wait for W1.
+
+**The residual 74 FAs and the -11 recall lines are BOTH model errors, not
+scorer errors.** Residual FA breakdown at delta 1.0: 25 misread (the free
+reading itself equals the mutated string - e.g. the image's phantom tail is
+'8905' and the mutation is '8905'), ~34 glyph confusions where the model
+cannot separate the pair at all (9-vs-0 dot-matrix: p(9)~p(0), margin ~0 at
+ANY delta), 15 other. The 11 blocked true lines are the mirror image: the
+model confidently misreads a glyph of the TRUE marking (phantom tails with
+emission p >= 0.5 that tail-trim keeps, or confident single-glyph misreads) -
+those PASSes were produced by the same dilution mechanism that produces the
+FAs, so keeping them while rejecting near-misses is not defensible. No scorer
+separates "model misreads the truth" from "truth is different"; only the model
+can. **FA=0 at the shipped operating point requires W1 retraining** (more real
+dot-matrix data + degraded marks), not more scorer work.
+
+Reproduce: copy pkg_mix3, set `config.ocr.rec_verify_margin` in manifest.json,
+run `ocv_nearmiss.py` / `ocv_real_eval.py` / `ocv_real_neg.py` with
+`0x2 0.72 0.6`.
+
+## 17. P1-C: SHM_CODE_FLAG_ADAPTIVE3 - tight-ROI trap fixed (2026-12-21)
+
+**Change** (`release_r1` branch `feature/dm-real-robustness`): new opt-in flag
+`SHM_CODE_FLAG_ADAPTIVE3 (1u << 7)`. For frames the built-in pre3 path does
+not cover (tight ROI, huge frames), decode a 1/3 box-average layer first
+(GlobalHistogram+denoise, then LocalAverage+denoise - same recipe as pre3);
+on a miss the legacy path runs exactly as before. Ignored with FAST (single-
+pass contract preserved). Like pre3 it is first-pass-wins for multi-symbol
+frames (L5) - documented in shm_api.h. Flag off = byte-identical legacy.
+
+**Gate** (E1 re-run with adaptive3 mode, `dm_exp_e1_crop.py`):
+
+| crop variant | default (flag off) | adaptive3 |
+|---|---|---|
+| +5% (175 px) | 66/159 @ 24.6 ms | **156/159 @ 0.28 ms** |
+| +10% (191 px) | 69/159 @ 26.3 ms | **159/159 @ 0.30 ms** |
+| +25% (239 px) | 81/159 @ 32.6 ms | **156/159 @ 0.34 ms** |
+| +50% (319 px) | 105/159 @ 53.2 ms | **159/159 @ 0.43 ms** |
+| +100% (477 px) | 153/159 @ 2.5 ms | **159/159 @ 0.66 ms** |
+| code on 1920x1080 | 150/159 @ 18.7 ms | **153/159 @ 4.7 ms** |
+
+Tight ROI goes from "half the codes at 25 ms" to "all but one at 0.3 ms" -
+better than the full-frame default (53/54 @ 1.5 ms) on both axes. The 3 misses
+at +5% are quiet-zone artifacts of the harness crop (quad bbox + 5%), not
+engine misses. p95 spikes (up to 81 ms) are the few miss frames falling
+through to the legacy path - i.e. today's cost, only for frames that need it.
+Default-mode numbers and the 53/54 full-frame reference are unchanged from
+the pre-change run: flag-off behaviour verified. API test 134/134 (the
+reserved-bit case moved off 1<<7); core shm_test 0 failures.
+
+**E4-lite covered**: E1 hits require payload equality with the full-frame
+reference (not just "decoded something"), across three modes - 0 payload
+disagreements observed (reviewer L4 spot-check).
+
+---
+
 ## 13. Phantom-tail trim in the CTC decode (2026-12-20)
 
 **The defect.** The variant experiment on the 82 pipeline-domain strips

@@ -15,6 +15,11 @@
  *   REJECT  no line, or best evidence < reject_thresh (could not read)
  *   FAIL    readable but does not match the expected pattern
  *
+ * With manifest key rec_verify_margin > 0, a constrained PASS additionally
+ * requires log P(expected|strip) - log P(free reading|strip) >= -margin
+ * (CTC forward posterior): a strip that reads X can never certify a mutated
+ * expected Y. Default 0 = legacy behaviour, byte-identical.
+ *
  * Results go into the unified ShmVerifyResult (shared with shm_code_verify).
  */
 

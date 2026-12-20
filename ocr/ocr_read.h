@@ -62,6 +62,12 @@ struct Config
     float rec_tail_trim = 0.0f;  /* 0 = legacy; >0 = drop trailing emitted chars whose
                                     emission prob < this (phantom-tail suppression,
                                     keeps >= 1 char) */
+    float rec_verify_margin = 0.0f;
+                                 /* 0 = legacy verify scoring (mean-position only);
+                                    >0 = a constrained-decode PASS additionally requires the
+                                    CTC posterior margin log P(expected|strip) -
+                                    log P(free reading|strip) >= -this (nats). Kills
+                                    near-miss false-PASS (real_results.md sec 14). */
     std::string charset;         /* class i>=1 -> charset[i-1] */
 
     /* optional B13 line-embedding stage (template OCV) */

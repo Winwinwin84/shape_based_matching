@@ -265,6 +265,10 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         if (ok && v)
             cfg.rec_tail_trim = (float) v;
         v = 0;
+        ok = ok && get_num("rec_verify_margin", v);
+        if (ok && v)
+            cfg.rec_verify_margin = (float) v;
+        v = 0;
         ok = ok && get_num("box_thresh", v);
         if (ok && v)
             cfg.box_thresh = (float) v;
@@ -298,6 +302,8 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         return fail("ocr config: rec_pad out of range");
     if (cfg.rec_tail_trim < 0.0f || cfg.rec_tail_trim > 1.0f)
         return fail("ocr config: rec_tail_trim out of range");
+    if (cfg.rec_verify_margin < 0.0f || cfg.rec_verify_margin > 20.0f)
+        return fail("ocr config: rec_verify_margin out of range");
 
     std::string e;
     eng->det_ = shm_ai::Model::get_or_load(pkg.resolve_file(cfg.det_file), sp, &e);
