@@ -316,6 +316,37 @@ raw threshold separates and the verification gates carry the load; this call
 quantifies that before deployment. One-off cost ~0.1-4 s per scene. Read-only:
 thread-safe alongside `shm_find`.
 
+## shm_measure_clutter (second axis: is the scene around the match explained?)
+
+```
+shm_measure_clutter(
+  handle          Pointer
+  gray            Pointer   <- same image shm_find was called on
+  width height    I32
+  step            I32       <- 0
+  class_id        C string
+  count           I32       <- number of poses below (0 = no-op success)
+  xs ys angles scales       <- Double arrays, poses from shm_find (any subset)
+  radius_px       I32       <- 0 = default 10 (explanation radius, see manual)
+  out_clutter     Double*   <- 100 * unexplained edge px / model feature count
+  out_contrast    Double*   <- local gradient-magnitude p99 (0..1443)
+  out_edge_px     I32*      <- raw unexplained pixel count (nullable)
+  out_total       I32*      <- model feature count used (nullable)
+) -> I32 error
+```
+
+`clutter` counts strong scene edges near the part that NO model feature
+claims (orientation not within +/-1 bin of any feature within the radius):
+~0 when the part explains its surroundings, high when neighbours, structure
+or dirt surround the match. `contrast` is the local scene gradient level -
+thresholds tuned at contrast 900 can be dead at 150. Both are RELATIVE:
+calibrate on your own known-good poses, never compare absolute values across
+parts. Measured (exp 011): on HSSM, where the raw score cannot separate
+confusers from true instances, a score+clutter gate removed 55.5% of
+confusers at zero true-instance cost vs 26.7% for score alone. Cost ~7-13 ms
+per batch of 1-32 poses (one quantize pass dominates). Read-only: thread-safe
+alongside `shm_find`.
+
 ## shm_save / shm_load
 
 ```

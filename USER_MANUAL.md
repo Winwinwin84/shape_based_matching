@@ -555,6 +555,29 @@ shm_set_refine(h, 2)            # whatever your station needs
    you that with numbers before you deploy. Cost ~0.1–4 s per scene (one-off
    calibration call). See `docs/review/experiments/010_null_score_calibration.md`.
 
+5. **`shm_measure_clutter`** — the second decision axis: is the scene *around*
+   the match explained by the part? Batch query over poses (typically the ones
+   `shm_find` returned); the score is never touched:
+
+   ```
+   shm_measure_clutter(h, gray, W, H, 0, "part_a", count,
+                       x[], y[], angle[], scale[],
+                       0 /*radius: 0 = default 10*/, &clutter, &contrast, NULL, NULL)
+   ```
+
+   - `clutter` = 100 × (unexplained strong edge pixels near the part) / (model
+     feature count): pixels whose orientation no model feature within the
+     radius claims. ~0 on a clean part; high = neighbours/structure/dirt.
+   - `contrast` = local gradient-magnitude p99 — a `min_score` that works at
+     contrast 900 may be dead at 150; measure once per line and adapt.
+   - It is a **relative** measure: calibrate on your own known-good poses.
+     Measured on HSSM (where the raw score cannot separate, exp 010): gating
+     at the true-instance clutter ceiling removed **55.5%** of confuser
+     detections at zero true-instance cost, vs 26.7% for the score alone —
+     a real second axis, not a complete filter (45% survive). Do not gate on
+     absolute values across different parts. See
+     `docs/review/experiments/011_clutter_contrast_second_axis.md`.
+
 ### 12.2 Symptom table
 
 | Symptom | Likely cause | What to do |

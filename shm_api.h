@@ -298,6 +298,55 @@ SHM_EXPORT int SHM_CALL shm_measure_null_score(ShmHandle handle,
                                                double* out_mean, double* out_p99, double* out_max,
                                                int32_t* out_poses /* nullable */);
 
+/*
+ * Clutter + local contrast as a SEPARATE per-pose output (pure query; the
+ * score is never touched) - the second axis for thin-margin decisions.
+ * For each pose (typically the matches shm_find returned; any subset, any
+ * order):
+ *
+ * out_clutter[i] = 100 * C / F where F = level-0 model feature count and C
+ * is the number of strong scene edge pixels inside the model footprint
+ * dilated by radius_px whose orientation bin is NOT within one bin (+/-1)
+ * of any model feature within radius_px. ~0 = the scene around the part is
+ * explained by the part; high = unexplained edges (neighbours, structure,
+ * dirt) surround the match. It is a RELATIVE measure: calibrate it on your
+ * own known-good poses. WARNING (measured, exp 011): on structured
+ * substrates the confuser population reads ~1.8x the true-instance
+ * population (HSSM medians ~1050-1450 vs ~590-800 at r=16) but the
+ * distributions overlap - usable for ranking/tie-breaks, not as a hard gate
+ * on that data.
+ *
+ * out_contrast[i] = 99th percentile of the 3x3 Sobel gradient magnitude
+ * (integer, 0..1443) inside the same dilated footprint: the local scene
+ * contrast. A min_score that works at contrast 900 may be dead at 150;
+ * measure once per line and adapt.
+ *
+ * radius_px: the "nearby" radius of the explanation rule (feature explains
+ * scene pixels within radius_px, both for the footprint dilation and the
+ * bin match). 0 = default 10. The plan proposed 3 px, but measured: a
+ * perfectly clean synthetic part at its exact pose reads 250% at r=3 (the
+ * gradient ridge is wider than the model's feature spacing, so ridge pixels
+ * are "unexplained" - a radius artifact, not scene clutter); at r=10 the
+ * same part reads ~1-7%. r=10 keeps the confuser/true separation ratio
+ * (~1.8x on HSSM) while making the clean-part baseline ~0. Use 3 only if
+ * you want the strictest reading and will calibrate the baseline yourself.
+ * See docs/review/experiments/011.
+ *
+ * Quantizes the scene once for the whole batch (like shm_get_coverages).
+ * All outputs nullable; count == 0 is a no-op success. Deterministic.
+ */
+SHM_EXPORT int SHM_CALL shm_measure_clutter(ShmHandle handle,
+                                            const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                            const char* class_id,
+                                            int32_t count,
+                                            const double* xs, const double* ys,
+                                            const double* angles, const double* scales,
+                                            int32_t radius_px,
+                                            double* out_clutter /* nullable */,
+                                            double* out_contrast /* nullable */,
+                                            int32_t* out_edge_px /* nullable */,
+                                            int32_t* out_total /* nullable */);
+
 /* Human-readable message for the most recent error on this thread. */
 SHM_EXPORT const char* SHM_CALL shm_last_error(void);
 

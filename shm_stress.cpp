@@ -2220,6 +2220,74 @@ static void test_null_score(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+static void test_measure_clutter(const cv::Mat & /*templ*/)
+{
+    printf("\n[clutter] shm_measure_clutter\n");
+    double cl = -1;
+    CHECK(shm_measure_clutter(nullptr, nullptr, 1, 1, 0,
+                              "c", 0, nullptr, nullptr, nullptr, nullptr, 0,                               &cl, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_HANDLE,
+          "clutter: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_measure_clutter(h, nullptr, 1, 1, 0,
+                              "c", 1, nullptr, nullptr, nullptr, nullptr, 0,                               &cl, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_ARG,
+          "clutter: count>0 with null poses -> INVALID_ARG");
+
+    // Own CLEAN contour fixture (the main stress fixture is a textured crop:
+    // its in-footprint texture edges outnumber the model features, which is
+    // honest clutter, not a bug - so the absolute checks need a contour part).
+    cv::Mat clean = cv::Mat(120, 120, CV_8UC1, cv::Scalar(0));
+    // thickness 1: a 2-px line carries two opposite-polarity gradient ridges
+    // one pixel apart; the second ridge sits 4 bins off any model feature and
+    // is honestly "unexplained" clutter - not what this check should measure.
+    cv::rectangle(clean, cv::Point(20, 20), cv::Point(99, 99), cv::Scalar(255), 1);
+    cv::circle(clean, cv::Point(60, 60), 20, cv::Scalar(255), 1);
+    CHECK(shm_add_template(h, clean.data, clean.cols, clean.rows, clean.step, nullptr,
+                           0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 128, "c") == SHM_OK,
+          "clutter: train clean model");
+    CHECK(shm_measure_clutter(h, clean.data, clean.cols, clean.rows, clean.step,
+                              "c", 0, nullptr, nullptr, nullptr, nullptr, 0,                               &cl, nullptr, nullptr, nullptr) == SHM_OK,
+          "clutter: count 0 no-op success");
+
+    const double cx = 301.375, cy = 301.625, a0 = 0.0, s1 = 1.0;
+    cv::Mat sc = composite(clean, cx, cy, 640);
+    double cl_gt = -1, co_gt = -1;
+    int32_t ep = -1, tot = -1;
+    CHECK(shm_measure_clutter(h, sc.data, sc.cols, sc.rows, sc.step, "c", 1,
+                              &cx, &cy, &a0, &s1,  0, &cl_gt, &co_gt, &ep, &tot) == SHM_OK,
+          "clutter: GT pose scores");
+    printf("  GT clutter=%.1f%% contrast=%.0f edge_px=%d total=%d\n", cl_gt, co_gt, ep, tot);
+    CHECK(tot > 0 && cl_gt >= 0.0 && cl_gt <= 15.0,
+          "clutter: clean contour footprint is explained (<= 15%)");
+    CHECK(co_gt > 100.0, "clutter: part pose has real local contrast");
+
+    // Background pose far from the part: black replicated background, nothing
+    // to explain.
+    const double bx = 60.0, by = 60.0;
+    double cl_bg = -1, co_bg = -1;
+    CHECK(shm_measure_clutter(h, sc.data, sc.cols, sc.rows, sc.step, "c", 1,
+                              &bx, &by, &a0, &s1,  0, &cl_bg, &co_bg, nullptr, nullptr) == SHM_OK &&
+              cl_bg <= 1.0 && co_bg <= 1.0,
+          "clutter: background pose ~ zero clutter and contrast");
+
+    // Distractor: a strong line crossing the part footprint -> unexplained
+    // edges inside the footprint -> clutter must rise materially.
+    cv::Mat sd = sc.clone();
+    cv::line(sd, cv::Point(240, 240), cv::Point(360, 360), cv::Scalar(255), 2);
+    double cl_d = -1;
+    CHECK(shm_measure_clutter(h, sd.data, sd.cols, sd.rows, sd.step, "c", 1,
+                              &cx, &cy, &a0, &s1,  0, &cl_d, nullptr, nullptr, nullptr) == SHM_OK &&
+              cl_d > cl_gt + 20.0,
+          "clutter: distractor inside the footprint raises clutter");
+
+    // Determinism: repeat bit-identical.
+    double cl2 = -1, co2 = -1;
+    CHECK(shm_measure_clutter(h, sc.data, sc.cols, sc.rows, sc.step, "c", 1,
+                              &cx, &cy, &a0, &s1,  0, &cl2, &co2, nullptr, nullptr) == SHM_OK &&
+              cl2 == cl_gt && co2 == co_gt,
+          "clutter: repeat bit-identical");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2273,6 +2341,7 @@ int main(int argc, char **argv)
     test_subpix_estimator(templ);
     test_icp_scale(templ);
     test_null_score(templ);
+    test_measure_clutter(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

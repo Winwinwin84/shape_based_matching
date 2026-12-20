@@ -3318,6 +3318,154 @@ SHM_EXPORT int SHM_CALL shm_measure_null_score(ShmHandle handle,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_measure_clutter(ShmHandle handle,
+                                            const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                            const char *class_id,
+                                            int32_t count,
+                                            const double *xs, const double *ys,
+                                            const double *angles, const double *scales,
+                                            int32_t radius_px,
+                                            double *out_clutter, double *out_contrast,
+                                            int32_t *out_edge_px, int32_t *out_total)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_measure_clutter: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!gray || width <= 0 || height <= 0 || !class_id || !class_id[0] || count < 0 ||
+            (count > 0 && (!xs || !ys || !angles || !scales)))
+        {
+            set_error("shm_measure_clutter: null buffer or bad argument");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx); // read-only, like shm_find
+
+        cv::Mat img = wrap(gray, width, height, step);
+        cv::Mat quantized = quantize_scene(inst, img, width, height);
+
+        const int T = 4;
+        const int off = T / 2 + (T % 2 - 1); // scorer's block offset (see count_features_at_pose)
+        const int R = radius_px > 0 ? std::min(radius_px, 32) : 10; // footprint dilation + "nearby" radius
+
+        for (int32_t i = 0; i < count; ++i)
+        {
+            const TemplateInfo *ti = nullptr;
+            const std::vector<line2Dup::Template> *tp = nullptr;
+            const int rc = resolve_pose_template(inst, class_id, angles[i], scales[i],
+                                                 "shm_measure_clutter", &ti, &tp);
+            if (rc != SHM_OK)
+            {
+                set_error(std::string(shm_last_error()) + " (pose " + std::to_string(i) + ")");
+                return rc; // all-or-nothing, like shm_get_coverages
+            }
+            const line2Dup::Template &tp0 = (*tp)[0];
+            const long long bx = std::llround(xs[i] + double(tp0.tl_x) - double(ti->anchor_x)) - off;
+            const long long by = std::llround(ys[i] + double(tp0.tl_y) - double(ti->anchor_y)) - off;
+
+            // Dilated-footprint bbox.
+            long long x0 = INT64_MAX, x1 = INT64_MIN, y0 = INT64_MAX, y1 = INT64_MIN;
+            for (const line2Dup::Feature &f : tp0.features)
+            {
+                const long long sx = bx + f.x, sy = by + f.y;
+                if (sx - R < x0) x0 = sx - R;
+                if (sx + R > x1) x1 = sx + R;
+                if (sy - R < y0) y0 = sy - R;
+                if (sy + R > y1) y1 = sy + R;
+            }
+            const int cx0 = int(std::max(0LL, x0)), cx1 = int(std::min((long long)width - 1, x1));
+            const int cy0 = int(std::max(0LL, y0)), cy1 = int(std::min((long long)height - 1, y1));
+            const int bw = cx1 - cx0 + 1, bh = cy1 - cy0 + 1;
+            const int32_t nfeat = int32_t(tp0.features.size());
+
+            long long clutter = 0;
+            double contrast = 0.0;
+            if (bw > 0 && bh > 0)
+            {
+                // Per-pixel allowed orientation bits: union over model features
+                // within R of the pixel of {label-1, label, label+1} (the same
+                // +/-1 bin tolerance the scorer grants).
+                std::vector<uint8_t> allowed(size_t(bw) * size_t(bh), 0);
+                for (const line2Dup::Feature &f : tp0.features)
+                {
+                    const int bits = (1 << f.label) | (1 << ((f.label + 1) & 7)) | (1 << ((f.label + 7) & 7));
+                    const long long sx = bx + f.x, sy = by + f.y;
+                    const int r0 = int(std::max((long long)cy0, sy - R)) - cy0;
+                    const int r1 = int(std::min((long long)cy1, sy + R)) - cy0;
+                    const int c0 = int(std::max((long long)cx0, sx - R)) - cx0;
+                    const int c1 = int(std::min((long long)cx1, sx + R)) - cx0;
+                    for (int r = r0; r <= r1; ++r)
+                        for (int c = c0; c <= c1; ++c)
+                            allowed[size_t(r) * bw + c] |= uint8_t(bits);
+                }
+                // Scan: unexplained edge pixels + local gradient-magnitude p99.
+                std::vector<long long> hist(1444, 0); // |grad| <= sqrt(2)*1020 < 1443
+                long long npix = 0;
+                for (int r = cy0; r <= cy1; ++r)
+                {
+                    const uchar *qrow = quantized.ptr<uchar>(r);
+                    const bool sobel_ok = (r >= 1 && r <= height - 2);
+                    const uchar *up = sobel_ok ? img.ptr<uchar>(r - 1) : nullptr;
+                    const uchar *md = sobel_ok ? img.ptr<uchar>(r) : nullptr;
+                    const uchar *dn = sobel_ok ? img.ptr<uchar>(r + 1) : nullptr;
+                    for (int c = cx0; c <= cx1; ++c)
+                    {
+                        const uchar b = qrow[c];
+                        if (b && !(b & allowed[size_t(r - cy0) * bw + (c - cx0)]))
+                            ++clutter;
+                        if (sobel_ok && c >= 1 && c <= width - 2)
+                        {
+                            const int gx = up[c + 1] + 2 * md[c + 1] + dn[c + 1]
+                                           - up[c - 1] - 2 * md[c - 1] - dn[c - 1];
+                            const int gy = dn[c - 1] + 2 * dn[c] + dn[c + 1]
+                                           - up[c - 1] - 2 * up[c] - up[c + 1];
+                            const int mag = int(std::lround(std::sqrt(double(gx) * gx + double(gy) * gy)));
+                            ++hist[size_t(mag)];
+                            ++npix;
+                        }
+                    }
+                }
+                if (npix > 0)
+                {
+                    const long long want = (npix * 99 + 99) / 100; // ceil(0.99 * npix)
+                    long long cum = 0;
+                    while (contrast < 1443.0 && (cum += hist[size_t(contrast)]) < want)
+                        ++contrast;
+                }
+            }
+            const double cp = nfeat > 0 ? 100.0 * double(clutter) / double(nfeat) : 0.0;
+            if (out_clutter)
+                out_clutter[i] = cp;
+            if (out_contrast)
+                out_contrast[i] = contrast;
+            if (out_edge_px)
+                out_edge_px[i] = int32_t(std::min<long long>(clutter, INT32_MAX));
+            if (out_total)
+                out_total[i] = nfeat;
+        }
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_measure_clutter: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_measure_clutter: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_measure_clutter: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT const char *SHM_CALL shm_last_error(void)
 {
     return g_last_error.c_str();
