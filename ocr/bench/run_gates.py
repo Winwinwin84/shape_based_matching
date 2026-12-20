@@ -72,7 +72,12 @@ def main():
     if not a.skip_nearmiss:
         gate("near-miss legacy 663", [PY, os.path.join(HERE, "ocv_nearmiss.py"), dll, a.pkg, "0x2", "0.72", "0.6"],
              r"false-PASS \d+/\d+", "false-PASS 663/6889")
-        if a.margin_pkg:
+    if a.margin_pkg:
+        gate("margin recall 56/83", [PY, os.path.join(HERE, "ocv_real_eval.py"), dll,
+                                     a.margin_pkg, "0x2", "0.72", "0.6"],
+             r"correct-verdict lines=\d+/\d+  images all-PASS=\d+/\d+",
+             "correct-verdict lines=56/83  images all-PASS=15/33")
+        if not a.skip_nearmiss:
             gate("near-miss margin 74", [PY, os.path.join(HERE, "ocv_nearmiss.py"), dll,
                                          a.margin_pkg, "0x2", "0.72", "0.6"],
                  r"false-PASS \d+/\d+", "false-PASS 74/6889")
