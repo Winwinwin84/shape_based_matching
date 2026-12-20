@@ -51,6 +51,7 @@ def main():
     rows = [json.loads(l) for l in open(os.path.join(ROOT, "annotations.jsonl"), encoding="utf-8")]
     counts = {"PASS": 0, "FAIL": 0, "REJECT": 0}
     img_ok = 0
+    raw = []  # per-run raw evidence (reviewer rule: never report without raw dump)
     for r in rows:
         img = cv2.imread(os.path.join(ROOT, r["file"]), cv2.IMREAD_GRAYSCALE)
         if img is None:
@@ -72,6 +73,10 @@ def main():
                 counts[st] = counts.get(st, 0) + 1
                 if st != "PASS":
                     allpass = False
+            raw.append({"file": r["file"], "expected": ln["text"], "rc": rc, "state": st,
+                        "score": round(out.score, 1), "mismatches": out.mismatch_count,
+                        "first_mismatch": out.first_mismatch,
+                        "actual": ctypes.string_at(out.actual).decode(errors="replace")})
             line_res.append(f"{ln['text']}:{st}({out.score:.0f})")
         tag = "OK  " if allpass else "MISS"
         if allpass:
@@ -80,6 +85,12 @@ def main():
     n = sum(counts.values())
     print(f"OCV real: flags={flags} pass={pass_t} reject={reject_t} lines={counts} correct-verdict lines={counts['PASS']}/{n}"
           f"  images all-PASS={img_ok}/{len(rows)}")
+    out_json = os.path.join(os.environ.get("TEMP", "."), "ocv_real_eval_raw.json")
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump({"dll": sys.argv[1], "pkg": pkg, "flags": flags, "pass": pass_t,
+                   "reject": reject_t, "lines": counts, "images_allpass": img_ok,
+                   "n_images": len(rows), "raw": raw}, f, ensure_ascii=False, indent=1)
+    print(f"raw json: {out_json}")
 
 
 if __name__ == "__main__":

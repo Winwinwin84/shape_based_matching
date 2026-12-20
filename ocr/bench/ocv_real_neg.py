@@ -48,6 +48,7 @@ def main():
     all_texts = sorted({ln["text"] for r in rows for ln in r["lines"]})
     false_pass = total = 0
     worst = []
+    raw = []  # per-run raw evidence (reviewer rule: never report without raw dump)
     for r in rows:
         img = cv2.imread(os.path.join(ROOT, r["file"]), cv2.IMREAD_GRAYSCALE)
         img = np.ascontiguousarray(img)
@@ -60,12 +61,22 @@ def main():
                                     img.shape[1], img.shape[0], img.strides[0],
                                     text.encode(), flags, pass_t, reject_t, ctypes.byref(out))
             total += 1
+            st = f"ERR{rc}" if rc != 0 else STATE.get(out.state, str(out.state))
+            raw.append({"file": r["file"], "wrong_expected": text, "rc": rc, "state": st,
+                        "score": round(out.score, 1),
+                        "actual": ctypes.string_at(out.actual).decode(errors="replace")})
             if rc == 0 and out.state == 0:
                 false_pass += 1
                 worst.append((os.path.basename(r["file"])[:40], text, round(out.score)))
     print(f"OCV real NEG: flags={flags} pass={pass_t} false-PASS {false_pass}/{total}")
     for w in worst[:10]:
         print("   ", w)
+    out_json = os.path.join(os.environ.get("TEMP", "."), "ocv_real_neg_raw.json")
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump({"dll": sys.argv[1], "pkg": pkg, "flags": flags, "pass": pass_t,
+                   "reject": reject_t, "false_pass": false_pass, "total": total,
+                   "raw": raw}, f, ensure_ascii=False, indent=1)
+    print(f"raw json: {out_json}")
 
 
 if __name__ == "__main__":

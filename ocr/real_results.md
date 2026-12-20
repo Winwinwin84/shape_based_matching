@@ -1029,3 +1029,41 @@ FAST/NO_DOWNSCALE/PURE interactions, pre3 no-op, tight-ROI quad mapping) +
 quad in source coordinates). All gates re-run on the rebuilt merged DLL:
 core 0 fail, api 144/144, probe 60/60, grade 30/30, pipeline 26/26, baseline
 synthetic 144/144, ocr suite 47/47, E5 36/45 unchanged, E3 0 false decodes.
+
+
+---
+
+## 20. Scorer audit, merged-build reproduction, raw-JSON + gate runner (2026-12-21)
+
+**Margin-scorer audit (suspected CONFUSABLE/wildcard interaction): clean.**
+The margin DP runs on pattern_allowed(pat) - per-position class masks - and
+parse_pattern() expands confusable partners INTO those masks at parse time
+(pattern.cpp expand_confusable) whenever SHM_OCV_FLAG_CONFUSABLE is set. So a
+free reading of O against an expected 0 sits inside the allowed set and the
+margin is >= 0 by construction - no false blocks. Wildcard patterns are not
+fixed-length, skip the constrained path entirely (use_c), and the margin never
+applies to them. The -11 recall lines at delta 1.0 remain the documented
+model-bound effect, not a scorer defect.
+
+**Merged-DLL reproduction of the margin calibration (completes sec 18):**
+near-miss legacy 663/6889, near-miss at delta 1.0 **74/6889**, recall
+**56/83 lines, 15/33 images** - identical to the OCR-branch numbers. The
+one-DLL merge is scorer-neutral in both flag states.
+
+**Per-run raw JSON (reviewer rule: no reported number without raw evidence).**
+ocv_real_eval.py, ocv_real_neg.py and real_eval.py (ocr leg) now dump full
+per-check raw JSON next to their summaries (ocv_nearmiss.py already did):
+every line/check with state, score, mismatches, actual text, plus the run
+configuration (dll, pkg, flags, thresholds).
+
+**run_gates.py: one-command release gate matrix.** Runs pattern 15/15, ocr
+suite 47/47, real OCR 5/14/18, OCV 67/83+20/33, cross-neg 0/247, near-miss
+legacy 663 and (with --margin-pkg) near-miss margin 74, each PASS/FAIL against
+the shipped operating point; exit code for CI. Verified **7/7 green** on the
+merged r1-integration build. Thresholds are documented baselines - re-baseline
+only with a written rationale, same rule as the suite CER gate.
+
+**Harness robustness:** real_eval.py now skips non-image entries (the OCR
+folders gained json sidecars and Line/ crop subfolders) instead of printing
+imread warnings. First run_gates run exposed a gate-regex bug of my own
+(matching a per-folder line instead of the overall one) - fixed and re-green.

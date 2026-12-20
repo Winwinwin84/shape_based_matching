@@ -1,9 +1,16 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-21 ~01:00 — **pushed to origin** (`feature/ocr-ocv`,
-`feature/dm-real-robustness`, `release/r1-merge`). Two external reviews
-(OCR/OCV + DM/QR) incorporated; responses in `review/RESPONSES.md`.
-New: near-miss false-PASS harness (`ocr/bench/ocv_nearmiss.py`: single-edit
+Last updated: 2026-12-21 ~12:00 — **pushed to origin** (`feature/ocr-ocv`,
+`feature/dm-real-robustness`, `release/r1-merge` + tag `r1-integration`).
+New this round: DM **L5 multi-symbol merge** (ADAPTIVE3 partial layer hit now
+unions with the full-res passes; gap proven 0/20→20/20, single-code stations
+keep the 0.15–0.33 ms fast path, §19); **L7** thread_local buffer bound; code2d
+API tests 134→144; margin scorer audited clean for CONFUSABLE/wildcard
+interaction (§20); all harnesses dump per-run raw JSON; **`ocr/bench/run_gates.py`
+one-command gate matrix — 7/7 green on the merged DLL** (§20). Previous round:
+two external reviews (OCR/OCV + DM/QR) incorporated; responses in
+`review/RESPONSES.md`.
+Near-miss false-PASS harness (`ocr/bench/ocv_nearmiss.py`: single-edit
 mutations of the true strings — legacy scorer **663/6889 false-PASS @ 0.72**,
 §14); P0.2 fix shipped behind manifest key `rec_verify_margin` (default 0 =
 legacy byte-identical): CTC forward-posterior competitor margin, recommended
