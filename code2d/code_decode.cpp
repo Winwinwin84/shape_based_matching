@@ -15,6 +15,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -149,7 +150,15 @@ bool downscale_box3(const uint8_t *src, int32_t w, int32_t h, size_t stride,
         return false;
     const size_t need = static_cast<size_t>(ow) * static_cast<size_t>(oh);
     /* Grow-only size for a thread-local reused buffer: avoids zero-fill on
-     * every call while keeping normal vector<uint8_t> storage. */
+     * every call while keeping normal vector<uint8_t> storage. L7 bound:
+     * a thread that once scanned a huge frame must not pin that layer
+     * forever - release the memory when the cached buffer is far larger
+     * than what this call needs (transition costs one malloc, then stable). */
+    const size_t keep_max = std::max(need * 4, static_cast<size_t>(8) << 20);
+    if (out->capacity() > keep_max)
+    {
+        std::vector<uint8_t>().swap(*out);
+    }
     if (out->size() < need)
         out->resize(need);
     uint8_t *dst = out->data();
@@ -291,6 +300,11 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
             static_cast<size_t>(roi_x);
 
         ZXing::Barcodes barcodes;
+        /* P1-C merge (L5): ADAPTIVE3 layer hits kept for the final union when
+         * the layer alone did not satisfy max_symbols (see adaptive branch). */
+        ZXing::Barcodes layer_extra;
+        double layer_qsx = 1.0;
+        double layer_qsy = 1.0;
         double qscale_x = 1.0;
         double qscale_y = 1.0;
         bool pre3_handled = false;
@@ -417,10 +431,29 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
                     barcodes = ZXing::ReadBarcodes(small_view, gh_opts);
                     if (barcodes.empty())
                         barcodes = ZXing::ReadBarcodes(small_view, small_opts);
-                    if (!barcodes.empty())
+                    if (!barcodes.empty() &&
+                        static_cast<int32_t>(barcodes.size()) >= options.max_symbols)
                     {
+                        /* Layer satisfied the request: first pass wins. */
                         qscale_x = static_cast<double>(roi_w / small_w);
                         qscale_y = static_cast<double>(roi_h / small_h);
+                    }
+                    else if (!barcodes.empty())
+                    {
+                        /* L5 merge: the layer found fewer symbols than asked
+                         * for, and a second code may only decode at full
+                         * resolution (measured: layer-visible DM + layer-blind
+                         * QR -> default 20/20 both payloads, first-pass-wins
+                         * 0/20; dm_exp_l5_merge.py).  Keep the layer hits for
+                         * the final union and let the legacy passes run as if
+                         * the layer had missed; the union dedups codes found
+                         * by both passes.  Cost: multi-symbol ADAPTIVE3 frames
+                         * pay the legacy passes too - single-code stations
+                         * (max_results=1) are unaffected. */
+                        layer_qsx = static_cast<double>(roi_w / small_w);
+                        layer_qsy = static_cast<double>(roi_h / small_h);
+                        layer_extra = std::move(barcodes);
+                        barcodes.clear();
                     }
                 }
             }
@@ -439,9 +472,14 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
              * They only ever run on a first-pass miss, so successful-decode
              * latency is unchanged.  Bounded by a pixel budget so huge ROIs cannot
              * blow up the retry cost.  (Large frames with a single downscale
-             * layer took the pre3 path above instead.) */
+             * layer took the pre3 path above instead.)
+             * L5 merge exception: when the ADAPTIVE3 layer already found a
+             * symbol but fewer than max_symbols, these single-code dot-matrix
+             * sweeps are skipped - the layer is strictly stronger on that
+             * domain (E2: 53/53 real crops) and running them would give back
+             * the entire latency win (E1: ~25 ms). */
             const int64_t resort_max_px = 2000000;
-            if (barcodes.empty() && options.try_harder &&
+            if (barcodes.empty() && layer_extra.empty() && options.try_harder &&
                 static_cast<int64_t>(roi_w) * roi_h <= resort_max_px)
             {
                 const cv::Mat src(roi_h, roi_w, CV_8UC1, const_cast<uint8_t *>(roi_data),
@@ -509,76 +547,116 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
         }
 
         std::vector<DecodeResult> results;
-        results.reserve(barcodes.size());
-        for (const auto &bc : barcodes)
+        results.reserve(barcodes.size() + layer_extra.size());
+        /* One barcode -> DecodeResult, quads mapped through (qsx, qsy) plus the
+         * ROI offset into source coordinates.  The L5 merge collects the legacy
+         * passes first (their quads are native-resolution), then the layer hits;
+         * a code both passes found is kept once (same payload, quad centers
+         * within 16 px), while two distinct codes carrying the same payload
+         * stay separate.  Without a merge (layer_extra empty) this is exactly
+         * the old single-loop behavior: zxing never returns duplicate hits
+         * within one pass, so the dedup test never fires. */
+        const auto collect = [&results, roi_x, roi_y](const ZXing::Barcodes &bcs,
+                                                     double qsx, double qsy)
         {
-            if (!bc.isValid())
-                continue;
-
-            DecodeResult r;
-            r.format = map_format(bc.format());
-            if (r.format == CODE_FMT_UNKNOWN)
-                continue;
-
-            r.text = bc.text();
-            const std::vector<uint8_t> &raw = bc.bytes();
-            r.bytes.assign(raw.begin(), raw.end());
-            r.orientation = bc.orientation();
-
-            const ZXing::Position &pos = bc.position();
-            for (int i = 0; i < 4; ++i)
+            for (const auto &bc : bcs)
             {
-                r.quad[i].x = pos[i].x * qscale_x + roi_x;
-                r.quad[i].y = pos[i].y * qscale_y + roi_y;
-            }
+                if (!bc.isValid())
+                    continue;
 
-            r.ec_level = bc.ecLevel();
-            r.version = bc.version();
-            if (r.format == CODE_FMT_DATAMATRIX) {
-                /* zxing-cpp 3.x reports the DM version as "HxW"; keep the
-                 * public API contract (numeric version string, 2.3.0). */
-                int vh = 0, vw = 0;
-                if (std::sscanf(r.version.c_str(), "%dx%d", &vh, &vw) == 2)
-                    if (const auto *v = ZXing::DataMatrix::VersionForDimensions(vh, vw))
-                        r.version = std::to_string(v->versionNumber);
-            }
-            r.symbology_identifier = bc.symbologyIdentifier();
-            r.content_type = ZXing::ToString(bc.contentType());
-            r.sequence_index = bc.sequenceIndex();
-            r.sequence_size = bc.sequenceSize();
-            r.sequence_id = bc.sequenceId();
-            r.has_eci = bc.hasECI();
-            r.is_mirrored = bc.isMirrored();
-            r.is_inverted = bc.isInverted();
-            r.reader_init = bc.readerInit();
+                DecodeResult r;
+                r.format = map_format(bc.format());
+                if (r.format == CODE_FMT_UNKNOWN)
+                    continue;
 
-            /* Decoded module matrix for grading (A16).  Only 2D formats
-             * decoded via a detector result carry it; the ImageView is a
-             * packed-per-byte 0/1 grid with stride == width. */
-            if (r.format == CODE_FMT_QR || r.format == CODE_FMT_MICRO_QR ||
-                r.format == CODE_FMT_RMQR || r.format == CODE_FMT_DATAMATRIX ||
-                r.format == CODE_FMT_AZTEC)
-            {
-                const ZXing::ImageView sym = bc.symbol();
-                if (sym.width() > 0 && sym.height() > 0 && sym.width() <= 200 &&
-                    sym.height() <= 200)
+                r.text = bc.text();
+                const std::vector<uint8_t> &raw = bc.bytes();
+                r.bytes.assign(raw.begin(), raw.end());
+                r.orientation = bc.orientation();
+
+                const ZXing::Position &pos = bc.position();
+                for (int i = 0; i < 4; ++i)
                 {
-                    r.modules_x = sym.width();
-                    r.modules_y = sym.height();
-                    r.modules.assign(static_cast<size_t>(sym.width()) * sym.height(), 0);
-                    for (int y = 0; y < sym.height(); ++y)
-                        for (int x = 0; x < sym.width(); ++x)
-                            /* zxing-cpp 3.x: symbol() is a luminance image
-                             * (black module == 0), flipped vs the 2.3.0
-                             * set-bit matrix.  DecodeResult.modules keeps
-                             * 1 == dark. */
-                            r.modules[static_cast<size_t>(y) * sym.width() + x] =
-                                (*sym.data(x, y)) ? 0 : 1;
+                    r.quad[i].x = pos[i].x * qsx + roi_x;
+                    r.quad[i].y = pos[i].y * qsy + roi_y;
                 }
-            }
 
-            results.push_back(std::move(r));
-        }
+                r.ec_level = bc.ecLevel();
+                r.version = bc.version();
+                if (r.format == CODE_FMT_DATAMATRIX) {
+                    /* zxing-cpp 3.x reports the DM version as "HxW"; keep the
+                     * public API contract (numeric version string, 2.3.0). */
+                    int vh = 0, vw = 0;
+                    if (std::sscanf(r.version.c_str(), "%dx%d", &vh, &vw) == 2)
+                        if (const auto *v = ZXing::DataMatrix::VersionForDimensions(vh, vw))
+                            r.version = std::to_string(v->versionNumber);
+                }
+                r.symbology_identifier = bc.symbologyIdentifier();
+                r.content_type = ZXing::ToString(bc.contentType());
+                r.sequence_index = bc.sequenceIndex();
+                r.sequence_size = bc.sequenceSize();
+                r.sequence_id = bc.sequenceId();
+                r.has_eci = bc.hasECI();
+                r.is_mirrored = bc.isMirrored();
+                r.is_inverted = bc.isInverted();
+                r.reader_init = bc.readerInit();
+
+                /* Decoded module matrix for grading (A16).  Only 2D formats
+                 * decoded via a detector result carry it; the ImageView is a
+                 * packed-per-byte 0/1 grid with stride == width. */
+                if (r.format == CODE_FMT_QR || r.format == CODE_FMT_MICRO_QR ||
+                    r.format == CODE_FMT_RMQR || r.format == CODE_FMT_DATAMATRIX ||
+                    r.format == CODE_FMT_AZTEC)
+                {
+                    const ZXing::ImageView sym = bc.symbol();
+                    if (sym.width() > 0 && sym.height() > 0 && sym.width() <= 200 &&
+                        sym.height() <= 200)
+                    {
+                        r.modules_x = sym.width();
+                        r.modules_y = sym.height();
+                        r.modules.assign(static_cast<size_t>(sym.width()) * sym.height(), 0);
+                        for (int y = 0; y < sym.height(); ++y)
+                            for (int x = 0; x < sym.width(); ++x)
+                                /* zxing-cpp 3.x: symbol() is a luminance image
+                                 * (black module == 0), flipped vs the 2.3.0
+                                 * set-bit matrix.  DecodeResult.modules keeps
+                                 * 1 == dark. */
+                                r.modules[static_cast<size_t>(y) * sym.width() + x] =
+                                    (*sym.data(x, y)) ? 0 : 1;
+                    }
+                }
+
+                double cx = 0.0, cy = 0.0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    cx += r.quad[i].x;
+                    cy += r.quad[i].y;
+                }
+                cx *= 0.25;
+                cy *= 0.25;
+                bool dup = false;
+                for (const auto &e : results)
+                {
+                    if (e.text != r.text)
+                        continue;
+                    double ex = 0.0, ey = 0.0;
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        ex += e.quad[i].x;
+                        ey += e.quad[i].y;
+                    }
+                    if (std::fabs(cx - ex * 0.25) <= 16.0 && std::fabs(cy - ey * 0.25) <= 16.0)
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup)
+                    results.push_back(std::move(r));
+            }
+        };
+        collect(barcodes, qscale_x, qscale_y);
+        collect(layer_extra, layer_qsx, layer_qsy);
 
         out->swap(results);
         return SHM_OK;
