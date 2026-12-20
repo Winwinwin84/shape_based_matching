@@ -18,10 +18,13 @@
 #define PROF(obj, name)
 #define PROF_COUNT(name)
 #define PROF_ADD(name, v)
+#define PROF_DUMP(phase, x, y, tid, score)
 
 #else
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 
 namespace shmprof
 {
@@ -50,6 +53,27 @@ inline A cnt_icp_iters, cnt_icp_feat;
 // verify sub-stages (shm_api.cpp)
 inline A v_warp, v_ncc, v_shape, v_drop, v_orient, v_snap, v_pairs, v_pol;
 
+// Candidate dump (reviewer P0.2/P0.3): when the shm_prof harness opens a dump
+// file here (env SHM_PROF_DUMP), match() writes one 28-byte record per
+// candidate: {int32 phase, int32 x, int32 y, int32 template_id, float score,
+// int32 tl_x, int32 tl_y}. x,y are level-0 crop-top-left coords (coarse scan
+// position mapped through the pyramid, mirroring the pipeline's own *2+1);
+// tl_x/tl_y are the variant's level-0 crop offsets, so the caller-frame centre
+// is x - tl_x + anchor_x - occl_pad (anchor known, occl_pad one constant to
+// calibrate). phase 1 = coarse hits, phase 2 = level-0 candidates (after the
+// per-group cap). Written only from the sequential counting loops around the
+// parallel regions, so no locking.
+inline FILE *dump = nullptr;
+inline void dump_rec(int phase, int x, int y, int tid, float score, int tlx, int tly)
+{
+    if (!dump) return;
+    int rec[7];
+    rec[0] = phase; rec[1] = x; rec[2] = y; rec[3] = tid;
+    std::memcpy(&rec[4], &score, sizeof(float));
+    rec[5] = tlx; rec[6] = tly;
+    std::fwrite(rec, sizeof(rec), 1, dump);
+}
+
 struct T
 {
     A &slot;
@@ -66,6 +90,7 @@ struct T
 #define PROF(obj, name) shmprof::T obj(shmprof::name)
 #define PROF_COUNT(name) shmprof::name.add(1)
 #define PROF_ADD(name, v) shmprof::name.add(v)
+#define PROF_DUMP(phase, x, y, tid, score, tlx, tly) shmprof::dump_rec(phase, x, y, tid, score, tlx, tly)
 
 #endif // SHM_PROFILE
 #endif // SHM_PROF_H

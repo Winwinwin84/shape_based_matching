@@ -7,11 +7,12 @@
  * Not part of the shipped DLL; used to decide what is worth precomputing.
  *
  * Usage: shm_prof [noverify] [reps]
- *        shm_prof occl <pct> <threshold> [reps]
+ *        shm_prof occl <pct> <threshold> [reps] [scene.png]
  *          -> Pattern03 occlusion profile: big template, one scene, the
  *             production occlusion config (L6 cost investigation).
  */
 #include "shm_api.h"
+#include "shm_prof.h" // SHM_PROFILE is defined for this target (CMakeLists)
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -31,14 +32,14 @@
 
 // Pattern03 occlusion profile (L6): the production operating point that costs
 // seconds, phase-profiled. Returns process exit code.
-static int profile_occl(int pct, float threshold, int reps)
+static int profile_occl(int pct, float threshold, int reps, const char *scene = OCCL_SCENE)
 {
     cv::Mat tpl = cv::imread(OCCL_TPL, cv::IMREAD_GRAYSCALE);
-    cv::Mat img = cv::imread(OCCL_SCENE, cv::IMREAD_GRAYSCALE);
+    cv::Mat img = cv::imread(scene, cv::IMREAD_GRAYSCALE);
     if (tpl.empty() || img.empty()) { std::printf("cannot read occl inputs\n"); return 1; }
     cv::GaussianBlur(tpl, tpl, cv::Size(0, 0), 4);
-    std::printf("occl profile: scene %dx%d tpl %dx%d pct=%d thr=%.0f reps=%d\n",
-                img.cols, img.rows, tpl.cols, tpl.rows, pct, threshold, reps);
+    std::printf("occl profile: %s %dx%d tpl %dx%d pct=%d thr=%.0f reps=%d\n",
+                scene, img.cols, img.rows, tpl.cols, tpl.rows, pct, threshold, reps);
 
     ShmHandle h = shm_create();
     shm_set_config(h, 2);
@@ -61,9 +62,14 @@ static int profile_occl(int pct, float threshold, int reps)
     shm_find(h, img.data, img.cols, img.rows, (int)img.step, "S",
              threshold, 1, 0.5f, xs.data(), ys.data(), an.data(), sc.data(), sco.data(), &n);
     shm_profile_reset();
+    // P0.2/P0.3: with env SHM_PROF_DUMP=<path>, match() dumps every coarse and
+    // level-0 candidate of the measured finds to that file (20 B/record).
+    // Use reps 1 so the file holds exactly one find's candidates.
+    if (const char *dp = std::getenv("SHM_PROF_DUMP")) shmprof::dump = std::fopen(dp, "wb");
     for (int rep = 0; rep < reps; ++rep)
         shm_find(h, img.data, img.cols, img.rows, (int)img.step, "S",
                  threshold, 1, 0.5f, xs.data(), ys.data(), an.data(), sc.data(), sco.data(), &n);
+    if (shmprof::dump) { std::fclose(shmprof::dump); shmprof::dump = nullptr; }
     std::printf("detections: %d\n", n);
     shm_profile_dump();
     shm_destroy(h);
@@ -77,7 +83,8 @@ int main(int argc, char **argv)
         const int pct = argc > 2 ? std::atoi(argv[2]) : 50;
         const float thr = argc > 3 ? (float)std::atof(argv[3]) : 30.f;
         const int reps = argc > 4 ? std::atoi(argv[4]) : 3;
-        return profile_occl(pct, thr, reps);
+        const char *scene = argc > 5 ? argv[5] : OCCL_SCENE;
+        return profile_occl(pct, thr, reps, scene);
     }
     const bool noverify = (argc > 1 && std::strcmp(argv[1], "noverify") == 0);
     const int reps = argc > 2 ? std::atoi(argv[2]) : 5;

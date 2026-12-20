@@ -1881,7 +1881,14 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         });
     }
     for (size_t gi = 0; gi < groups.size(); ++gi)
-        for (size_t k = 0; k < groups[gi].cands.size(); ++k) { (void)k; PROF_COUNT(cnt_coarse_hits); }
+        for (size_t k = 0; k < groups[gi].cands.size(); ++k)
+        {
+            const Match &c = groups[gi].cands[k]; (void)c;
+            PROF_COUNT(cnt_coarse_hits);
+            PROF_DUMP(1, c.x * 2 + 1, c.y * 2 + 1, c.template_id, c.similarity,
+                      (*groups[gi].tps)[c.template_id][0].tl_x,
+                      (*groups[gi].tps)[c.template_id][0].tl_y);
+        }
 
     // Funnel narrowing (opt-in, see setMaxCandidatesPerTemplate): keep only the
     // top-K scoring candidates per template. Match::operator< orders by score
@@ -1967,7 +1974,14 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     {
         PROF(t_l0b, l0build);
         for (size_t gi = 0; gi < groups.size(); ++gi)
-            for (size_t k = 0; k < groups[gi].cands.size(); ++k) { (void)k; PROF_COUNT(cnt_l0_cands); }
+            for (size_t k = 0; k < groups[gi].cands.size(); ++k)
+            {
+                const Match &c = groups[gi].cands[k]; (void)c;
+                PROF_COUNT(cnt_l0_cands);
+                PROF_DUMP(2, c.x * 2 + 1, c.y * 2 + 1, c.template_id, c.similarity,
+                          (*groups[gi].tps)[c.template_id][0].tl_x,
+                          (*groups[gi].tps)[c.template_id][0].tl_y);
+            }
         const int border = 8 * T0;
         const int margin = 6; // quantization support radius (blur+sobel+vote) + 1
         int rx0 = INT_MAX, ry0 = INT_MAX, rx1 = INT_MIN, ry1 = INT_MIN;
