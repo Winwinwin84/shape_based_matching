@@ -44,7 +44,7 @@ class CodeInfo(ctypes.Structure):
     ]
 
 
-def decode(dll, h, img, flags):
+def decode(dll, h, img, flags, max_results=4):
     img = np.ascontiguousarray(img)
     out_n = I(0)
     txt = ctypes.create_string_buffer(4 * TEXT_STRIDE)
@@ -53,7 +53,8 @@ def decode(dll, h, img, flags):
     info = (CodeInfo * 4)()
     t0 = time.perf_counter()
     rc = dll.shm_code_decode(h, img.tobytes(), img.shape[1], img.shape[0], img.strides[0],
-                             flags, 0, 0, 0, 0, 4, txt, xs, ys, info, ctypes.byref(out_n))
+                             flags, 0, 0, 0, 0, max_results, txt, xs, ys, info,
+                             ctypes.byref(out_n))
     ms = (time.perf_counter() - t0) * 1000.0
     payloads = []
     if rc == 0:
@@ -113,8 +114,10 @@ def main():
     ]
     h = dll.shm_create()
     files = sorted(f for f in os.listdir(root) if f.lower().endswith((".png", ".bmp", ".jpg", ".jpeg")))
-    modes = {"default": 0, "fastDM": FLAG_FAST | (DM_FILTER << DM_SHIFT),
-             "adaptive3": FLAG_ADAPTIVE3}
+    # (flags, max_results).  adaptive3_mr1 = single-code station contract:
+    # the layer satisfying max_results=1 keeps the pure fast path (no merge).
+    modes = {"default": (0, 4), "fastDM": (FLAG_FAST | (DM_FILTER << DM_SHIFT), 4),
+             "adaptive3": (FLAG_ADAPTIVE3, 4), "ad3_mr1": (FLAG_ADAPTIVE3, 1)}
 
     # reference pass
     refs = []
@@ -130,8 +133,8 @@ def main():
 
     # warm-up (discarded)
     f0, im0, _, bb0 = refs[0]
-    for mode, flags in modes.items():
-        decode(dll, h, crop_margin(im0, bb0, 10), flags)
+    for mode, (flags, mr) in modes.items():
+        decode(dll, h, crop_margin(im0, bb0, 10), flags, mr)
 
     runs = 3
     res = {(v, m): {"hit": 0, "n": 0, "ms": [], "miss": []} for v, _ in variants for m in modes}
@@ -139,8 +142,8 @@ def main():
         for f, img, ref, bb in refs:
             for vname, fn in variants:
                 sub = np.ascontiguousarray(fn(img, bb))
-                for mname, flags in modes.items():
-                    rc, pl, _, ms = decode(dll, h, sub, flags)
+                for mname, (flags, mr) in modes.items():
+                    rc, pl, _, ms = decode(dll, h, sub, flags, mr)
                     d = res[(vname, mname)]
                     d["n"] += 1
                     d["ms"].append(ms)
