@@ -3214,6 +3214,110 @@ SHM_EXPORT int SHM_CALL shm_get_coverages(ShmHandle handle,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_measure_null_score(ShmHandle handle,
+                                               const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                               const char *class_id,
+                                               int32_t step_px, double angle_step_deg,
+                                               double *out_mean, double *out_p99, double *out_max,
+                                               int32_t *out_poses)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_measure_null_score: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!gray || width <= 0 || height <= 0 || !class_id || !class_id[0] ||
+            step_px < 1 || !out_mean || !out_p99 || !out_max)
+        {
+            set_error("shm_measure_null_score: null buffer or bad argument");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx); // read-only, like shm_find
+
+        auto cd = inst->classes.find(class_id);
+        if (cd == inst->classes.end() || cd->second.infos.empty())
+        {
+            set_error("shm_measure_null_score: class has no templates");
+            return SHM_ERR_NOT_TRAINED;
+        }
+        const ClassData &cls = cd->second;
+        const int step_l = std::max(4, step_px); // level-0 lattice: finer adds no information
+
+        cv::Mat img = wrap(gray, width, height, step);
+        cv::Mat quantized = quantize_scene(inst, img, width, height);
+
+        // Enumerate the search space the coarse pass would explore: every
+        // trained variant at every lattice position. Angle thinning is greedy
+        // in training order (make_angles is monotone), deterministic.
+        std::vector<double> scores;
+        double last_kept = -1e30;
+        for (size_t vi = 0; vi < cls.infos.size(); ++vi)
+        {
+            const TemplateInfo &ti = cls.infos[vi];
+            if (angle_step_deg > 0.0)
+            {
+                if (double(ti.angle) - last_kept < angle_step_deg)
+                    continue;
+                last_kept = double(ti.angle);
+            }
+            const std::vector<line2Dup::Template> &tp =
+                inst->det.getTemplates(class_id, int(vi));
+            if (tp.empty() || tp[0].features.empty())
+                continue;
+            for (int y = 0; y < height; y += step_l)
+                for (int x = 0; x < width; x += step_l)
+                {
+                    int32_t matched, partial, total, written;
+                    count_features_at_pose(tp[0], ti, double(x), double(y), quantized, 0,
+                                           matched, partial, total, nullptr, nullptr, written);
+                    scores.push_back(total > 0
+                                         ? (4.0 * matched + 3.0 * partial) * 100.0 / (4.0 * total)
+                                         : 0.0);
+                }
+        }
+        if (scores.empty())
+        {
+            set_error("shm_measure_null_score: no trained variant was scored");
+            return SHM_ERR_NOT_TRAINED;
+        }
+        double sum = 0.0, mx = 0.0;
+        for (double s : scores)
+        {
+            sum += s;
+            if (s > mx) mx = s;
+        }
+        std::sort(scores.begin(), scores.end());
+        size_t i99 = (size_t)std::ceil(0.99 * double(scores.size())) - 1; // exact p99
+        if (i99 >= scores.size())
+            i99 = scores.size() - 1;
+        *out_mean = sum / double(scores.size());
+        *out_p99 = scores[i99];
+        *out_max = mx;
+        if (out_poses)
+            *out_poses = int32_t(scores.size());
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_measure_null_score: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_measure_null_score: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_measure_null_score: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT const char *SHM_CALL shm_last_error(void)
 {
     return g_last_error.c_str();

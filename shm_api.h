@@ -268,6 +268,36 @@ SHM_EXPORT int SHM_CALL shm_get_coverages(ShmHandle handle,
                                           double* out_coverage /* nullable */, int32_t* out_matched /* nullable */,
                                           int32_t* out_partial /* nullable */, int32_t* out_total /* nullable */);
 
+/*
+ * Null (chance) score calibration tool (pure query; changes nothing).
+ * Scores the class's model at EVERY pose of a regular grid - positions on a
+ * step_px lattice x the class's trained angle variants (greedily thinned to
+ * angle_step_deg, <= 0 = all) - using the exact scorer identity
+ * score = (4*matched + 3*partial)*100/(4*total), and reports the resulting
+ * distribution's mean, 99th percentile and max. Pass a NEGATIVE scene
+ * (background without instances: a masked or empty production frame) and the
+ * numbers describe what the score reaches by chance: a detection threshold
+ * above out_max cannot be crossed by random edges, and out_p99 is the
+ * practical chance floor. A calibrated score the caller can compare across
+ * deployments is then  (raw - out_mean) / (out_p99 - out_mean).
+ *
+ * Cost: trained_variants x ceil(W/step_px) x ceil(H/step_px) pose scorings
+ * (scalar per-feature loop; step_px = 8, angle_step_deg = 10 on a 1 MP scene
+ * with 360 variants is ~1 s). step_px is clamped to >= 4 (the level-0
+ * lattice). Poses whose footprint leaves the frame are included (their
+ * out-of-frame features count as not found, exactly as in shm_find).
+ * Deterministic: fixed enumeration order, exact p99 (sorted).
+ *
+ * out_mean/out_p99/out_max required, out_poses optional. step_px < 1 or a
+ * null required output -> SHM_ERR_INVALID_ARG.
+ */
+SHM_EXPORT int SHM_CALL shm_measure_null_score(ShmHandle handle,
+                                               const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                               const char* class_id,
+                                               int32_t step_px, double angle_step_deg,
+                                               double* out_mean, double* out_p99, double* out_max,
+                                               int32_t* out_poses /* nullable */);
+
 /* Human-readable message for the most recent error on this thread. */
 SHM_EXPORT const char* SHM_CALL shm_last_error(void);
 

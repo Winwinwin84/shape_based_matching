@@ -2164,6 +2164,62 @@ static void test_icp_scale(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+static void test_null_score(const cv::Mat &templ)
+{
+    printf("\n[nullscore] shm_measure_null_score\n");
+    double mean = -1, p99 = -1, mx = -1;
+    CHECK(shm_measure_null_score(nullptr, templ.data, templ.cols, templ.rows, templ.step,
+                                 "n", 8, 0.0, &mean, &p99, &mx, nullptr) == SHM_ERR_INVALID_HANDLE,
+          "nullscore: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_measure_null_score(h, templ.data, templ.cols, templ.rows, templ.step,
+                                 "n", 0, 0.0, &mean, &p99, &mx, nullptr) == SHM_ERR_INVALID_ARG,
+          "nullscore: step_px 0 -> INVALID_ARG");
+    CHECK(shm_measure_null_score(h, templ.data, templ.cols, templ.rows, templ.step,
+                                 "n", 8, 0.0, nullptr, &p99, &mx, nullptr) == SHM_ERR_INVALID_ARG,
+          "nullscore: null out_mean -> INVALID_ARG");
+    CHECK(shm_measure_null_score(h, templ.data, templ.cols, templ.rows, templ.step,
+                                 "zz", 8, 0.0, &mean, &p99, &mx, nullptr) == SHM_ERR_NOT_TRAINED,
+          "nullscore: unknown class -> NOT_TRAINED");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 20.f, 5.f, 0.f, 0.f, 0.f, 128, "n") == SHM_OK,
+          "nullscore: train 5-variant model");
+
+    // Blank scene: no edges anywhere -> every pose scores 0 exactly. Size is a
+    // multiple of 16 so quantize_scene adds no zero padding (the padding
+    // border would be a real edge, as in shm_find).
+    cv::Mat blank = cv::Mat(320, 320, CV_8UC1, cv::Scalar(128));
+    int32_t poses = 0;
+    CHECK(shm_measure_null_score(h, blank.data, blank.cols, blank.rows, blank.step,
+                                 "n", 8, 0.0, &mean, &p99, &mx, &poses) == SHM_OK,
+          "nullscore: blank scene scores");
+    CHECK(poses > 0 && mean == 0.0 && p99 == 0.0 && mx == 0.0,
+          "nullscore: blank scene chance score is exactly 0");
+
+    // Scene with the part: chance poses find stray matches -> stats sane and
+    // strictly above the blank floor.
+    cv::Mat sc = composite(templ, 301.375, 301.625, 640);
+    int32_t poses2 = 0;
+    CHECK(shm_measure_null_score(h, sc.data, sc.cols, sc.rows, sc.step,
+                                 "n", 16, 0.0, &mean, &p99, &mx, &poses2) == SHM_OK,
+          "nullscore: composite scene scores");
+    CHECK(poses2 > 0 && mx > 0.0 && mean >= 0.0 && mean <= p99 && p99 <= mx,
+          "nullscore: composite stats ordered 0 < mean <= p99 <= max");
+    double m2, p2, x2;
+    int32_t poses3 = 0;
+    CHECK(shm_measure_null_score(h, sc.data, sc.cols, sc.rows, sc.step,
+                                 "n", 16, 0.0, &m2, &p2, &x2, &poses3) == SHM_OK &&
+              m2 == mean && p2 == p99 && x2 == mx && poses3 == poses2,
+          "nullscore: repeat bit-identical");
+    // Angle thinning must not increase the pose count.
+    int32_t poses4 = 0;
+    CHECK(shm_measure_null_score(h, sc.data, sc.cols, sc.rows, sc.step,
+                                 "n", 16, 10.0, &m2, &p2, &x2, &poses4) == SHM_OK &&
+              poses4 < poses2,
+          "nullscore: angle_step thins the variant grid");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2216,6 +2272,7 @@ int main(int argc, char **argv)
     test_icp_float_points(templ);
     test_subpix_estimator(templ);
     test_icp_scale(templ);
+    test_null_score(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

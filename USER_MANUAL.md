@@ -535,6 +535,26 @@ shm_set_refine(h, 2)            # whatever your station needs
      `score = (4·matched + 3·partial)·100 / (4·total)`. That is the scorer's own
      credit, so this is a consistency check you can always run.
 
+4. **`shm_measure_null_score`** — threshold calibration from a negative scene.
+   Pass a frame **without instances** (empty line, or your scene with the
+   instances painted out) and it scores the model at every pose of the search
+   lattice, returning the mean / p99 / max of that chance distribution:
+
+   ```
+   shm_measure_null_score(h, neg_gray, W, H, 0, "part_a",
+                          8, 10.0, &mean, &p99, &max, &poses)  // step_px, angle_step_deg
+   ```
+
+   A `min_score` above `max` can never be crossed by chance edges, and `p99`
+   is the practical floor. On clean backgrounds this leaves a wide gap to the
+   true-instance scores (measured: F435 null max 51–56 vs TP ≥ 68 — the
+   shipped threshold 60 sits inside that gap). On structured substrates the
+   chance ceiling can sit **above** the weakest true instance (measured on
+   HSSM: null max ≈ 51–55 vs TP min 30–46) — then no raw-score threshold can
+   separate, and the verification gates must carry the load; the tool tells
+   you that with numbers before you deploy. Cost ~0.1–4 s per scene (one-off
+   calibration call). See `docs/review/experiments/010_null_score_calibration.md`.
+
 ### 12.2 Symptom table
 
 | Symptom | Likely cause | What to do |

@@ -288,6 +288,34 @@ Measured on the test scene: reported 98.0469 vs recomputed 98.0469; with a patch
 background painted over the part, presence drops 100% -> 89.8% and all 13 missing
 features land inside the painted patch.
 
+## shm_measure_null_score (threshold calibration from a negative scene)
+
+```
+shm_measure_null_score(
+  handle          Pointer
+  gray            Pointer   <- a NEGATIVE frame: no instances (empty line, or
+                              instances painted out)
+  width height    I32
+  step            I32       <- 0
+  class_id        C string
+  step_px         I32       <- pose lattice step (>= 4; 8 is a good default)
+  angle_step_deg  Double    <- angle thinning (<= 0 = all trained variants)
+  out_mean        Double*   <- mean chance score
+  out_p99         Double*   <- 99th percentile chance score
+  out_max         Double*   <- max chance score (hard ceiling)
+  out_poses       I32*      <- poses scored (nullable)
+) -> I32 error
+```
+
+Scores the model at every lattice pose x trained angle and reports what the
+score reaches by chance. Set `min_score` above `out_max` and chance can never
+cross it. On clean backgrounds the gap to true instances is wide (F435: null
+max 51-56 vs TP >= 68). On structured substrates the ceiling can sit above
+the weakest true instance (HSSM: null max ~51-55 vs TP min 30-46) - then no
+raw threshold separates and the verification gates carry the load; this call
+quantifies that before deployment. One-off cost ~0.1-4 s per scene. Read-only:
+thread-safe alongside `shm_find`.
+
 ## shm_save / shm_load
 
 ```
