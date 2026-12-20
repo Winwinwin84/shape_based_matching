@@ -35,11 +35,14 @@ step 2, scales 0.7..1.5 step 0.05, occl 50%, thr 30, mm 1, config 2.
    - scene 1 (part fully visible): GT coarse score 168.6 = **global max**,
      rank **0** of 5.44 M.
    - scene 6 (72.8% occluded, the hardest): GT best coarse score 88.6 vs
-     global max 95.5, rank **53** of 1.68 M. recall@64 already HIT.
+     global max 95.5, rank **53** of 1.68 M at its per-scene calibrated
+     pad (808); 138 at the fixed pad 800 used in the full curve below - the
+     window sensitivity to the +-8 px pad is why the worst-case rank is used
+     for K sizing. recall@64 HIT at pad 808, recall@256 HIT at pad 800.
    => a **global score-ordered budget** (P1.3, `shm_set_max_candidates_global`)
-   with K >= 2x worst observed rank (K = 128..256) would keep the true pose
-   on both scenes while cutting the l0 flood ~6000x. This is the lever, not
-   P1.1. Before shipping: full recall-vs-K curve over Pattern03 1-8, HSSM and
+   with K >= 2x worst observed rank would keep the true pose while cutting
+   the l0 flood by three orders of magnitude. This is the lever, not P1.1.
+   Before shipping: full recall-vs-K curve over Pattern03 1-8, HSSM and
    DS5 samples (the dump tooling now exists - run per scene).
 
 3. **Occlusion inflates the true pose's coarse score too** (scene 1: 85.5 at
@@ -57,11 +60,33 @@ step 2, scales 0.7..1.5 step 0.05, occl 50%, thr 30, mm 1, config 2.
    prints `verify N` (cnt_icp/cnt_verify). No new code needed.
 
 Verdict: **D1 refuted** (flood ratio 1.6-1.8x, not 10x+); the global-budget
-idea (Q2/P1.3) is validated in seed form (worst rank 53) and promoted.
+idea (Q2/P1.3) is validated (worst rank 138 of 1.57 M across all 8 scenes)
+and promoted.
 Side effects: none (diagnostics compile out of shm.dll; shm_test ALL PASSED,
 shm_stress 252/252, F435 MD5 and HSSM gates re-run below).
 
-Next: full recall-vs-K curve (all Pattern03 scenes + HSSM + DS5 sample) ->
-implement `shm_set_max_candidates_global` (opt-in) with K at the knee; P1.1
+## Full recall-vs-K curve (added: all 8 Pattern03 scenes, pad=800)
+
+| scene | l0 candidates | GT best coarse | global max | GT rank |
+|---|---|---|---|---|
+| 1 | 1,574,203 | 168.6 | 168.6 | 0 |
+| 2 | 1,575,424 | 167.1 | 167.1 | 0 |
+| 3 | 1,575,424 | 172.7 | 172.7 | 0 |
+| 4 | 1,575,424 | 168.9 | 172.0 | 1 |
+| 5 | 1,207,155 | 164.3 | 164.3 | 0 |
+| 6 (72.8% occl) | 1,079,534 | 85.7 | 95.5 | **138** |
+| 7 | 1,575,424 | 185.7 | 185.7 | 0 |
+| 8 | 1,575,424 | 176.4 | 176.4 | 0 |
+
+recall@K: 16..128 -> 7/8 (only scene 6 missing); **256 -> 8/8**. Reviewer's
+K >= 2x worst observed rank rule: 2x138 = 276 -> **K = 512** with margin.
+A global score budget of 512 cuts the l0 flood ~3000x while keeping every
+true pose on this dataset (phase4 = 62% of runtime shrinks proportionally).
+Caveats before shipping: curve is one dataset at one operating point
+(thr 30/pct 50); re-run at other pct/thr and on HSSM/DS5 during P1.3
+implementation; the per-group cap semantics stay untouched.
+
+Next: extend the curve to HSSM/DS5 during P1.3 implementation, then
+implement `shm_set_max_candidates_global` (opt-in) at K = 512; P1.1
 deprioritized; P2.1 (register blocking) unaffected and still the best
 bit-identical win (phase4 is 62% of the time regardless of dedupe).
