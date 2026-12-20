@@ -40,6 +40,11 @@ Read `00_PROJECT.md` first; numbers in `10_STATUS.md`.
   documented, not a regression).
 - **Advice wanted**: should the legacy slow paths be bounded the same way pre3
   bounded the default path, or left as explicit escape hatches?
+- **Measured 2026-12-21** (`real_results.md` §15, E1/E3): masked no-code
+  frames med 19.9 ms / p95 39 ms default (blank frames up to 87 ms), 0 false
+  decodes; and a TIGHT ROI around the code decodes only 22/53 @ 25 ms (the
+  pre3 path needs `max(w,h) > 500`). Pre-downscale k=3 fixes tight ROIs:
+  53/53 @ 0.27 ms. Pitch-adaptive downscale for any frame size = priority 1.
 
 ## D4. Grading is process-control only
 

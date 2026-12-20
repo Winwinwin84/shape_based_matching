@@ -675,6 +675,71 @@ allocation. Minor observations (left as-is, none affect current packages):
 
 ---
 
+## 15. DM Phase-0 experiments E1/E2/E3: the tight-ROI trap is real (2026-12-21)
+
+**Trigger.** External DM/QR review (Claude, docs-only — no Track A source, no
+images). Its highest-value test (E1, crop-invariance, hypothesis L2) plus E2
+(downscale = dot-fuser?) and E3 (no-code frame latency) were run against a
+fresh `release_r1` build (`feature/dm-real-robustness` @ `7a4b659`, built in
+`build_dm_r1`). Scripts: `ocr/bench/dm_exp_e1_crop.py`, `dm_exp_e2_pitch.py`,
+`dm_exp_e3_nocode.py`. All three hypotheses **confirmed**.
+
+**E1 - crop invariance (L2 CONFIRMED).** Reference: 53/54 full-frame @ 1.46 ms
+median. Cropping tightly around the decoded quad (what a fixed-ROI LabVIEW
+integration naturally does) makes the call fall out of pre3 eligibility
+(`pre3_eligible` requires `max(w,h) > 500`) into the legacy path:
+
+| crop margin | median crop | default hits | default med ms |
+|---|---|---|---|
+| full frame | ~1000 px | 53/54 | **1.46** |
+| +100% | 477x486 | 51/53 | 2.68 (p95 125) |
+| +50% | 319x324 | 35/53 | 51.7 |
+| +25% | 239x242 | 27/53 | 33.9 |
+| +5% | 175x178 | **22/53** | **25.0** |
+| code on 1920x1080 canvas | 1920x1080 | 50/53 | 17.6 |
+
+A tight ROI decodes **half the codes and is ~17x slower** than the full frame.
+Mechanism: the legacy path only fuses dots when its 2x-upscale rescue crosses
+zxing's 500 px pyramid threshold; small crops never do.
+
+**E2 - downscale factor (fusion hypothesis CONFIRMED).** Pre-box-downscale the
+tight crop by k, then decode:
+
+| k | hits (margin 5%) | med ms |
+|---|---|---|
+| 1 (today) | 23/53 | 22.3 |
+| 2 | 47/53 | 0.49 |
+| **3** | **53/53** | **0.27** |
+| 4 | 52/53 | 0.25 |
+
+Module pitch across the set is 10.7-11.6 px; k=3 fuses dots to ~3.7 px
+modules - exactly the size zxing's grid model needs. The 1/3 factor is a
+property of THIS optics (pitch ~11 px), not a law.
+
+**E3 - no-code frames (L3 CONFIRMED).** Quad masked out (53 frames) and blank
+frames, default flags: masked med 19.9 ms / p95 39 ms / max 46 ms; uniform &
+noise frames med 63 ms / max 87 ms. **0 false decodes.** FAST mode is fine
+(0.4-0.5 ms). The exhaustive miss path is 10-40x the positive median - and
+empty-station frames are likely the most frequent frame class inline.
+
+**Consequences for the DM roadmap (review items validated):**
+- **P1-C (pitch-adaptive downscale for ANY frame size) is priority 1.** E2
+  shows a v1 that needs no pitch estimator: for currently-ineligible frames,
+  try the k=3 box layer first (+~0.3 ms), fall back to today's path on miss -
+  strictly better than today on dot-matrix, near-free on clean codes.
+  A pitch-driven k (E2 pitch data) is the v2 refinement; validated envelope
+  to document: module pitch ~10-12 px at k=3.
+- **P1-D (time budget + early reject) validated**: no-code p95 ~39 ms default.
+- **P1-A (BALANCED mode)**: unchanged from review - profiling already shows
+  LA+denoise = 50/54 @ 0.95 ms zxing.
+- L5 (multi-code first-hit-wins) and L7 (grow-only thread_local buffer) were
+  since READ in `code2d/code_decode.cpp` (passes gated on `barcodes.empty()`;
+  `static thread_local` buffer) - both confirmed at code level.
+- Caveat: E1/E2/E3 measured via ctypes on this machine; timings include call
+  overhead; masked frames are a proxy for real empty-station captures.
+
+---
+
 ## 13. Phantom-tail trim in the CTC decode (2026-12-20)
 
 **The defect.** The variant experiment on the 82 pipeline-domain strips
