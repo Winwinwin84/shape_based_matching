@@ -46,7 +46,8 @@ function New-Pack([string]$dest, [string]$ortDir) {
     $ver = git -C $Repo describe --always --dirty 2>$null
     "$(Get-Date -Format o)  build=$ver  ort=$(if ($Gpu) {'GPU'} else {'CPU'})" | Set-Content "$dest\VERSION"
     $destFull = (Resolve-Path $dest).Path
-    (Get-ChildItem -Recurse $dest | Get-FileHash -Algorithm SHA256 |
+    # -File: Get-FileHash fails (access denied) on directory items returned by -Recurse
+    (Get-ChildItem -Recurse -File $dest | Get-FileHash -Algorithm SHA256 |
         ForEach-Object { "{0}  {1}" -f $_.Hash, $_.Path.Substring($destFull.Length + 1) }) |
         Set-Content "$dest\SHA256SUMS.txt"
     Write-Host "pack written: $dest"
