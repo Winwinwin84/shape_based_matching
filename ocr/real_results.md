@@ -972,3 +972,60 @@ forward algorithm, (b) competitor margin vs the recognizer's best free reading
 string to also be the top free reading - which kills the del/ins embedding
 class outright. The near-miss harness becomes a CI gate (must be 0 at the
 shipped operating point).
+
+
+---
+
+## 19. L5 multi-symbol merge + L7 buffer bound (2026-12-21, release/r1-merge)
+
+**L7 (reviewer finding, grow-only thread_local buffers).** The 1/3 box layers
+reused a thread_local vector that only ever grew: a thread that once scanned a
+huge frame pinned that memory forever. Fixed in `downscale_box3`: release the
+cache when its capacity exceeds max(4x this call, 8 MB). Behavior-neutral,
+no measurable cost (one malloc on the transition).
+
+**L5 (first-pass-wins) - E5 was blind to it, new experiment proves the gap.**
+E5 used a 1280x800 canvas: that frame is pre3-eligible, so ADAPTIVE3 was a
+no-op and the test could not show the gap. The gap lives on sub-500 px frames
+(the adaptive path). `dm_exp_l5_merge.py`: frame 420x420 with (a) a real
+dot-matrix crop the 1/3 layer fuses and (b) a dense clean QR that decodes at
+full resolution but fails at 1/3 (preconditions asserted per frame).
+Measured: **default 20/20 both payloads, ADAPTIVE3 0/20** - the layer found
+the DM, first-pass-wins, and the QR was lost.
+
+**Fix: conditional merge.** If the layer finds fewer symbols than
+max_results, the full-resolution standard passes now also run and their
+results union with the layer's (dedup: same payload, quad centers within
+16 px). The single-code dot-matrix rescue sweeps stay gated on a full miss -
+the layer is strictly stronger on that domain (E2: 53/53) and running them
+would give back the entire latency win. If the layer satisfies max_results
+outright, first-pass-wins still applies. `shm_api.h` contract text rewritten
+to match.
+
+Post-fix measurements (merged build):
+
+| Case | before | after |
+|---|---|---|
+| L5 two-code frame (max_results=4) | ADAPTIVE3 0/20 both | **20/20 both** (gap 0) |
+| E1 tight crops m25, max_results=1 | 0.28 ms med | **0.15 ms med** (pure fast path kept) |
+| E1 m100, max_results=1 | 0.33 ms | **0.33 ms** |
+| E1 m25, max_results=4 | 0.28 ms (but incomplete) | 2.79 ms, complete (default: 35.8 ms) |
+| E1 canvas1920, max_results=1 | 4.7 ms | **4.0 ms** (153/159 vs default 150/159) |
+| E1 canvas1920, max_results=4 | 4.7 ms (incomplete) | 26 ms, complete (default 18.4 ms, 150/159) |
+
+Station guidance: single-code ROIs pass max_results=1 and keep the pure fast
+path; multi-symbol callers get completeness at 2-4 ms on tight crops (still
+10-20x faster than default).
+
+**New committed harnesses.** `dm_exp_l5_merge.py` (the gap + regression
+evidence); `dm_real_full.py` - the DM headline gate finally gets a committed
+harness: **53/54 @ 1.52 ms med / 4.10 p95** default, **27/54 @ 0.67 ms**
+fastDM, adaptive3 53/54 @ 1.43 ms (full frames are pre3: flag is a no-op,
+identical hit set - as designed).
+
+**API tests 134 -> 144**: 7 ADAPTIVE3 contract tests (small-frame decode,
+FAST/NO_DOWNSCALE/PURE interactions, pre3 no-op, tight-ROI quad mapping) +
+3 merge tests (two-code frame default, ADAPTIVE3 merge returns both, merged
+quad in source coordinates). All gates re-run on the rebuilt merged DLL:
+core 0 fail, api 144/144, probe 60/60, grade 30/30, pipeline 26/26, baseline
+synthetic 144/144, ocr suite 47/47, E5 36/45 unchanged, E3 0 false decodes.
