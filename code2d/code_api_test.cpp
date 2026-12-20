@@ -530,6 +530,28 @@ int main()
         Buffers pure(1);
         rc = decode_mat(h, qr, SHM_CODE_FLAG_PURE, 0, 0, 0, 0, pure);
         check(rc == SHM_OK && pure.count <= 1, "PURE flag accepted (SHM_OK)");
+
+        /* ADAPTIVE3 (P1-C): small frames are not pre3-eligible, so this is
+         * the adaptive-layer path itself. */
+        Buffers ad(1);
+        rc = decode_mat(h, qr, SHM_CODE_FLAG_ADAPTIVE3, 0, 0, 0, 0, ad);
+        check(rc == SHM_OK && ad.count == 1 && slot_text_is(ad, 0, payload.c_str()),
+              "ADAPTIVE3 decodes small-frame QR (adaptive layer or legacy fallback)");
+
+        Buffers adf(1);
+        rc = decode_mat(h, qr, SHM_CODE_FLAG_ADAPTIVE3 | SHM_CODE_FLAG_FAST, 0, 0, 0, 0, adf);
+        check(rc == SHM_OK && adf.count == 1 && slot_text_is(adf, 0, payload.c_str()),
+              "ADAPTIVE3 with FAST keeps the FAST single-pass contract");
+
+        Buffers adnd(1);
+        rc = decode_mat(h, qr, SHM_CODE_FLAG_ADAPTIVE3 | SHM_CODE_FLAG_NO_DOWNSCALE,
+                        0, 0, 0, 0, adnd);
+        check(rc == SHM_OK && adnd.count == 1 && slot_text_is(adnd, 0, payload.c_str()),
+              "ADAPTIVE3 with NO_DOWNSCALE decodes (layer respects the flag)");
+
+        Buffers adpu(1);
+        rc = decode_mat(h, qr, SHM_CODE_FLAG_ADAPTIVE3 | SHM_CODE_FLAG_PURE, 0, 0, 0, 0, adpu);
+        check(rc == SHM_OK && adpu.count <= 1, "ADAPTIVE3 with PURE accepted (SHM_OK)");
     }
 
     std::cout << "[A3] multi-symbol capacity\n";
@@ -630,6 +652,28 @@ int main()
                   "large-frame PURE quad center mapped back to source coordinates");
         }
 
+        /* ADAPTIVE3 on a pre3-eligible frame must be a no-op (pre3 owns it),
+         * and on a tight ROI (sub-500 px, not pre3-eligible) it must decode
+         * with quads mapped back to source coordinates. */
+        Buffers ad3(1);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_ADAPTIVE3, 0, 0, 0, 0, ad3);
+        check(rc == SHM_OK && ad3.count == 1 && slot_text_is(ad3, 0, payload.c_str()),
+              "ADAPTIVE3 on large frame decodes through pre3 (flag is a no-op there)");
+
+        const int32_t rx = qx0 - 15, ry = qy0 - 15;
+        const int32_t rw = qr.cols + 30, rh = qr.rows + 30;
+        Buffers adroi(1);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_ADAPTIVE3, rx, ry, rw, rh, adroi);
+        check(rc == SHM_OK && adroi.count == 1 && slot_text_is(adroi, 0, payload.c_str()),
+              "ADAPTIVE3 decodes a tight ROI below the pre3 size threshold");
+        if (adroi.count == 1)
+        {
+            double cx = 0.0, cy = 0.0;
+            center_of(adroi, 0, &cx, &cy);
+            check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
+                  "ADAPTIVE3 tight-ROI quad center mapped back to source coordinates");
+        }
+
         {
             const int pad = 37;
             cv::Mat padded(canvas.rows, canvas.cols + pad, CV_8UC1, cv::Scalar(0));
@@ -686,6 +730,44 @@ int main()
             center_of(rb, 0, &cx, &cy);
             check(std::fabs(cx - exp_cx) < 6.0 && std::fabs(cy - exp_cy) < 6.0,
                   "large-frame ROI quad translated to source coordinates");
+        }
+    }
+
+    std::cout << "[A3] ADAPTIVE3 multi-symbol merge (L5)\n";
+    {
+        /* Sub-500 px frame -> adaptive layer path.  A clean DM the 1/3 layer
+         * fuses, plus a dense QR that only decodes at native resolution.
+         * First-pass-wins returned only the DM (dm_exp_l5_merge.py: default
+         * 20/20 both payloads, ADAPTIVE3 0/20); the merge must return both. */
+        const std::string l5_qr = "L5MERGE-QR-42-SERIAL-2026-BATCH-000123";
+        const cv::Mat dm = make_matrix(kDmHello, 6, 2);
+        const cv::Mat qr = make_qr(l5_qr, 0, cv::QRCodeEncoder::CORRECT_LEVEL_L, 2);
+        cv::Mat canvas(400, 400, CV_8UC1, cv::Scalar(128));
+        dm.copyTo(canvas(cv::Rect(20, 20, dm.cols, dm.rows)));
+        const int l5_qx = 400 - qr.cols - 20, l5_qy = 400 - qr.rows - 20;
+        qr.copyTo(canvas(cv::Rect(l5_qx, l5_qy, qr.cols, qr.rows)));
+
+        Buffers d2(2);
+        int rc = decode_mat(h, canvas, 0, 0, 0, 0, 0, d2);
+        check(rc == SHM_OK && d2.count == 2 && has_payload(d2, "HELLO-123") &&
+                  has_payload(d2, l5_qr),
+              "two-code sub-500px frame decodes both with default flags");
+
+        Buffers a2(2);
+        rc = decode_mat(h, canvas, SHM_CODE_FLAG_ADAPTIVE3, 0, 0, 0, 0, a2);
+        check(rc == SHM_OK && a2.count == 2 && has_payload(a2, "HELLO-123") &&
+                  has_payload(a2, l5_qr),
+              "ADAPTIVE3 merges the layer hit with the native-resolution-only code");
+        for (int i = 0; i < a2.count; ++i)
+        {
+            if (slot_text_is(a2, i, l5_qr.c_str()))
+            {
+                double cx = 0.0, cy = 0.0;
+                center_of(a2, i, &cx, &cy);
+                check(std::fabs(cx - (l5_qx + qr.cols * 0.5)) < 8.0 &&
+                          std::fabs(cy - (l5_qy + qr.rows * 0.5)) < 8.0,
+                      "merged native-resolution code keeps source-coordinate quad");
+            }
         }
     }
 

@@ -593,10 +593,17 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *                               and ~17x faster; clean-code cost is the extra
  *                               layer only on a miss. Ignored with FAST (which
  *                               keeps its single-pass hit set).
- *                               Like the built-in 1/3 path, the first
- *                               pass that finds any symbol wins: on
- *                               mixed-difficulty MULTI-symbol frames
- *                               prefer per-code ROIs (L5).
+ *                               MULTI-symbol frames: if the layer finds at
+ *                               least max_results symbols, it wins outright
+ *                               (fast path); otherwise the standard
+ *                               full-resolution passes also run and their
+ *                               results merge with the layer's (a code both
+ *                               found counts once), so a second code that
+ *                               only decodes at native resolution is not
+ *                               lost (L5).  The single-code dot-matrix
+ *                               rescue sweeps still run only when nothing
+ *                               was found at all.  Single-code stations
+ *                               (max_results=1) keep the pure fast path.
  *   SHM_CODE_FLAG_PURE          (1<<4) input is a pure/clean symbol image
  *   SHM_CODE_FLAG_AI            (1<<5) enable the AI localisation stage: when
  *                               the classical full-frame decode reads nothing,
