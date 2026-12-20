@@ -299,7 +299,7 @@ int main()
                                        &b.count));
 
         const int32_t bad_flags[] = {
-            static_cast<int32_t>(1u << 7),
+            /* 1<<7 is SHM_CODE_FLAG_ADAPTIVE3 (valid since P1-C) - not a bad bit */
             static_cast<int32_t>(1u << 15),
             static_cast<int32_t>(1u << 16),
             static_cast<int32_t>(1u << 31),

@@ -96,6 +96,12 @@ struct DecodeOptions
     bool try_invert = true;
     bool try_downscale = true;
     bool is_pure = false;
+    /* P1-C (external DM review, E1/E2): for frames that are NOT pre3-eligible
+     * (tight ROIs around the code, huge frames) try a 1/3 box-average layer
+     * first; on a miss the legacy path runs unchanged. Only effective with
+     * try_harder (FAST keeps its single-pass contract). Fixes the tight-ROI
+     * trap: dot-matrix codes 22/53 @ 25 ms -> 53/53 @ 0.3 ms. */
+    bool adaptive3 = false;
 
     /* Optional ROI in source image pixels.  All four zero = whole image;
      * otherwise roi_width and roi_height must be > 0 and the rectangle must

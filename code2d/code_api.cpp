@@ -182,7 +182,7 @@ bool parse_decode_flags(int32_t flags, int32_t max_results, DecodeOptions *opts,
     const uint32_t allowed = SHM_CODE_FLAG_NO_ROTATE | SHM_CODE_FLAG_NO_INVERT |
                              SHM_CODE_FLAG_NO_DOWNSCALE | SHM_CODE_FLAG_FAST |
                              SHM_CODE_FLAG_PURE | SHM_CODE_FLAG_AI | SHM_CODE_FLAG_AI_ONLY |
-                             SHM_CODE_FLAG_FORMAT_MASK;
+                             SHM_CODE_FLAG_ADAPTIVE3 | SHM_CODE_FLAG_FORMAT_MASK;
     if ((uflags & ~allowed) != 0)
     {
         if (error)
@@ -201,6 +201,7 @@ bool parse_decode_flags(int32_t flags, int32_t max_results, DecodeOptions *opts,
     opts->try_invert = (uflags & SHM_CODE_FLAG_NO_INVERT) == 0;
     opts->try_downscale = (uflags & SHM_CODE_FLAG_NO_DOWNSCALE) == 0;
     opts->is_pure = (uflags & SHM_CODE_FLAG_PURE) != 0;
+    opts->adaptive3 = (uflags & SHM_CODE_FLAG_ADAPTIVE3) != 0;
     const bool want_ai = (uflags & SHM_CODE_FLAG_AI) != 0 || (uflags & SHM_CODE_FLAG_AI_ONLY) != 0;
     const bool want_ai_only = (uflags & SHM_CODE_FLAG_AI_ONLY) != 0;
     if (ai)

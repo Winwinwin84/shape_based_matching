@@ -387,8 +387,48 @@ int decode_gray(const uint8_t *gray, int32_t width, int32_t height, int32_t step
 
         if (!pre3_handled)
         {
-            ZXing::ImageView view(roi_data, roi_w, roi_h, ZXing::ImageFormat::Lum, stride);
-            barcodes = read_hard(view);
+            /* P1-C (external DM review, E1/E2 measured): pre3 eligibility is
+             * keyed on zxing's 500 px pyramid rule, i.e. on FRAME size, not
+             * code size.  A tight ROI around a dot-matrix code falls to the
+             * legacy path below, whose rescues only fuse dots when the 2x
+             * upscale crosses that threshold - small crops decode fewer codes
+             * AND far slower (E1: 22/53 @ 25 ms vs 53/54 @ 1.5 ms full-frame).
+             * Opt-in flag: try the same 1/3 box layer the pre3 path uses
+             * (E2: k=3 fuses dots at module pitch ~11 px -> 53/53 @ 0.3 ms);
+             * on a miss the legacy path runs exactly as before.  FAST keeps
+             * its single-pass contract: the flag is ignored there. */
+            if (options.adaptive3 && options.try_harder && !options.is_pure &&
+                options.try_downscale)
+            {
+                static thread_local std::vector<uint8_t> small3;
+                int32_t small_w = 0;
+                int32_t small_h = 0;
+                if (downscale_box3(roi_data, roi_w, roi_h, static_cast<size_t>(stride),
+                                   &small_w, &small_h, &small3))
+                {
+                    ZXing::ReaderOptions small_opts = zx_opts;
+                    small_opts.setTryDownscale(false)
+                        .setBinarizer(ZXing::Binarizer::LocalAverage)
+                        .setTryDenoise(true);
+                    ZXing::ImageView small_view(small3.data(), small_w, small_h,
+                                                ZXing::ImageFormat::Lum, small_w);
+                    ZXing::ReaderOptions gh_opts = small_opts;
+                    gh_opts.setBinarizer(ZXing::Binarizer::GlobalHistogram);
+                    barcodes = ZXing::ReadBarcodes(small_view, gh_opts);
+                    if (barcodes.empty())
+                        barcodes = ZXing::ReadBarcodes(small_view, small_opts);
+                    if (!barcodes.empty())
+                    {
+                        qscale_x = static_cast<double>(roi_w / small_w);
+                        qscale_y = static_cast<double>(roi_h / small_h);
+                    }
+                }
+            }
+            if (barcodes.empty())
+            {
+                ZXing::ImageView view(roi_data, roi_w, roi_h, ZXing::ImageFormat::Lum, stride);
+                barcodes = read_hard(view);
+            }
 
             /* Rescue passes for small dot-matrix laser-etched codes (real customer
              * samples decode magnified or with dots merged, not raw): when the

@@ -585,6 +585,18 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
  *   SHM_CODE_FLAG_NO_INVERT     (1<<1) disable light-on-dark attempts
  *   SHM_CODE_FLAG_NO_DOWNSCALE  (1<<2) disable downscaled scan pass
  *   SHM_CODE_FLAG_FAST          (1<<3) disable try-harder (faster, weaker)
+ *   SHM_CODE_FLAG_ADAPTIVE3     (1<<7) on frames the internal 1/3-scale fast
+ *                               path does not cover (tight ROI, huge frames),
+ *                               decode a 1/3 box-average layer first and fall
+ *                               back to the standard pipeline on a miss.
+ *                               Dot-matrix codes in tight ROIs decode far more
+ *                               and ~17x faster; clean-code cost is the extra
+ *                               layer only on a miss. Ignored with FAST (which
+ *                               keeps its single-pass hit set).
+ *                               Like the built-in 1/3 path, the first
+ *                               pass that finds any symbol wins: on
+ *                               mixed-difficulty MULTI-symbol frames
+ *                               prefer per-code ROIs (L5).
  *   SHM_CODE_FLAG_PURE          (1<<4) input is a pure/clean symbol image
  *   SHM_CODE_FLAG_AI            (1<<5) enable the AI localisation stage: when
  *                               the classical full-frame decode reads nothing,
@@ -674,6 +686,7 @@ SHM_EXPORT int SHM_CALL shm_runtime_get_model(ShmHandle handle, int32_t kind,
 #define SHM_CODE_FLAG_PURE (1u << 4)
 #define SHM_CODE_FLAG_AI (1u << 5)
 #define SHM_CODE_FLAG_AI_ONLY (1u << 6)
+#define SHM_CODE_FLAG_ADAPTIVE3 (1u << 7)
 #define SHM_CODE_FLAG_FORMAT_SHIFT 8
 #define SHM_CODE_FLAG_FORMAT_MASK (0x7Fu << SHM_CODE_FLAG_FORMAT_SHIFT)
 
