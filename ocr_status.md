@@ -1,6 +1,12 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-20 ~12:15 — OCV candidate-selection + reporting fix:
+Last updated: 2026-12-20 ~14:30 — phantom-tail trim shipped in the CTC decode:
+manifest key `rec_tail_trim` (default 0 = legacy byte-identical; champion
+`pkg_mix3` now sets 0.5) drops trailing emitted chars whose emission prob <
+threshold — proxy 43→57/82 strips (14 rescues, 0 breakages), real OCR
+**5/12/14 → 5/14/18**, OCV holds, suite with flag on recovers the glare drift
+gate (46/47). De-dotting + variant-cascade experiments rejected (§13).
+Previous: OCV candidate-selection + reporting fix:
 `shm_ocr_verify` now scores every candidate line against the expected pattern
 (best-support wins) instead of testing one highest-confidence line, so `actual`
 /`score` describe the string asked about and REJECT/FAIL/PASS stay distinct.
@@ -8,7 +14,7 @@ OCV real correct lines **46/83 → 67/83**, images all-PASS **12/33 → 20/33** 
 the **adopted operating point CONFUSABLE + pass 0.72 + reject 0.60**
 (0/247 false-PASS, 5.6 pts margin to the worst wrong-code negative, cost
 < 1 ms) — threshold swept and margin-analyzed in `real_results.md` §12.
-OCR accuracy baseline frozen: **exact 5 / concat 12 / contains 14**. Speed
+Speed
 phase done: leg is model-bound (det 8.8 ms + rec 2.5x2.7 ms);
 verify-logits-reuse + vectorized blobs shipped; det-shrink/quantization/
 batching measured & rejected (§11). User labelme GT ingested (33/33, 83 lines,
@@ -34,10 +40,10 @@ retraining awaits the user's larger labeled batch (§10). DM: pre3 fast path
 
 | Leg | Baseline (synth-trained) | ft1 | **ft3 (dot-matrix, current best)** |
 |---|---|---|---|
-| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3: concat **12/33**, contains **14/33**) |
-| OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106) |
-| OCR contains (33) | — | 5/33 | 5/33 → **14/33** w/ splitter v3 |
-| OCV verify (real) | — | — | **46/83 lines, 12/33 imgs** (CONFUSABLE+pass 0.80, 0/247 false-PASS) |
+| OCR exact (33 imgs) | 0/33 | 2/33 | **5/33** (splitter v3 + tail trim: concat **14/33**, contains **18/33**) |
+| OCR real-strip exact (83) | 1/83 | 29/83 | **60/83** (CER 0.106); proxy 82 strips: 43→**57/82** with `rec_tail_trim=0.5` |
+| OCR contains (33) | — | 5/33 | 5/33 → **18/33** w/ splitter v3 + tail trim |
+| OCV verify (real) | — | — | **67/83 lines, 20/33 imgs** (CONFUSABLE+pass 0.72, 0/247 false-PASS) |
 | DM decode (54 imgs) | 29/54 | 37/54 (rescue chain, zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 + pre3, `734bb8e`) |
 | DM latency (idle CPU, default) | 4.4/136 ms (2.3.0) | 13.2/56 ms (3.2.2) | **~2.1/4–5 ms** (DM-only 1.4/3.7 ms) |
 | DM FAST path (idle CPU) | 27/54 @ 2.7 ms | 27/54 @ 2.8 ms | **27/54 @ 0.7 ms** (single-pass by design) |

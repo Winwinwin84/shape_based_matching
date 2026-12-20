@@ -166,10 +166,10 @@ synthetic lines including defects.
 
 | # | Task | Rationale / source | Effort |
 |---|---|---|---|
-| 3.1 | **Dot reconstruction preprocessing**: morphological close/dilate (or learned de-dot) to merge dots into strokes before recognition; A/B on the frozen set | dot-matrix literature + DPM SDKs report this as the key step | 1 d |
-| 3.2 | **Multi-variant preprocessing ensemble + best-evidence selection**: run N cheap variants (threshold, invert, morphological open/close, CLAHE, 2 scales), recognize each, pick by the constrained-decode evidence we already compute | the vendor "cascade / enable more algorithms" pattern; we already have the evidence machinery | 2–3 d |
+| 3.1 | ~~**Dot reconstruction preprocessing**~~ **TESTED & REJECTED (2026-12-20)**: morphological close/dilate variants all scored ≤ raw on the 82-strip proxy (39–42 vs 43); only unsharp mask helped (+6) and it went to zero once 3.4 shipped | dot-matrix literature + DPM SDKs report this as the key step — not for this recognizer | done |
+| 3.2 | ~~**Multi-variant preprocessing ensemble + best-evidence selection**~~ **TESTED & REJECTED (2026-12-20)**: confidence-gated raw→unsharp cascade reached 56/82, but 3.4 alone gives 57/82 with zero extra inference; revisit only with a stronger second variant | the vendor "cascade / enable more algorithms" pattern | done |
 | 3.3 | **Character-segmentation engine (Halcon-style second engine)**: segment characters by ink-gap profile, per-character CNN with an explicit **rejection class**, string assembled by concatenation; ensemble with the CRNN by evidence | Halcon's core approach; strong for well-spaced industrial marks; gives per-character confidence for free | 4–5 d |
-| 3.4 | **Phantom-tail fix in the CTC decode**: length prior / blank-run modeling / end-of-string token so `ASIT`→`ASI` stops happening at the source instead of being patched by the verifier | our #2 error class | 1–2 d |
+| 3.4 | **Phantom-tail fix in the CTC decode** **SHIPPED (2026-12-20, `099a819`)**: `rec_tail_trim` manifest key drops trailing emitted chars with emission prob < 0.5 (keeps ≥1 char); proxy 43→57/82 with 0 breakages, end-to-end OCR 5/12/14→5/14/18, OCV holds (§13) | our #2 error class | done |
 | 3.5 | **App-specific fine-tune** on W2 data (re-run the §10 protocol now that data volume is adequate); keep the end-to-end 33→N-image run as sole arbiter | every vendor trains per-app; comparative study shows fine-tune data dominates architecture | 2 d per round |
 | 3.6 | **Evaluate a PP-OCRv5-class rec model** (small, ONNX-exportable, CPU) as an alternative backbone; adopt only if it wins on the frozen set | PP-OCRv5 beats VLMs at 5M params, CPU-friendly | 2 d |
 | 3.7 | **String-structure prior**: encode the customer's code grammar (field lengths, allowed chars, check digit if any) as a constrained decode/dictionary | Cognex wildcards, IDS pattern knowledge, AIA check-digit advice | 1 d (needs §7 input) |
@@ -224,8 +224,10 @@ W5 (imaging) runs in parallel once the deployment site is known
 ```
 
 Cheap wins available **now, with zero new data** (start while the data program
-runs): **3.1 dot reconstruction**, **3.2 multi-variant ensemble**, **3.4 phantom
-tail fix**, **3.7 string grammar** (if the code format is known), **5.2 ROI
+runs): ~~**3.1 dot reconstruction**, **3.2 multi-variant ensemble**, **3.4 phantom
+tail fix**~~ — all three measured 2026-12-20: **3.4 shipped** (real OCR
+5/12/14→5/14/18), **3.1/3.2 rejected** (§13). Remaining: **3.7 string grammar**
+(if the code format is known), **5.2 ROI
 fixture**. These are each 1–3 days and each attacks a class of error we can
 already see in the evidence pack.
 

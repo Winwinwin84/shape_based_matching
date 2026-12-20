@@ -666,3 +666,53 @@ allocation. Minor observations (left as-is, none affect current packages):
   valid no-blank paths for alternating chars are missed -> falls back to
   unconstrained evidence, never a wrong verdict).
 - one failing rec Run aborts the whole read (all-or-nothing by design).
+
+---
+
+## 13. Phantom-tail trim in the CTC decode (2026-12-20)
+
+**The defect.** The variant experiment on the 82 pipeline-domain strips
+(probes `dedot_probe.py` / `tail_probe.py` / `tail_safety.py`, temp) showed
+most baseline recognizer errors are **phantom tails**: `OK9`, `ASI9`, `1500`,
+`8900` — a trailing char the CRNN hallucinates when the last glyph sits at the
+crop edge. Those emissions carry low per-char softmax prob (observed
+0.16–0.47) while real chars sit >= 0.9. Morphological de-dotting was tested
+and **rejected** (all close/dilate variants <= raw); only unsharp mask helped
+(43→49/82), and it became redundant once the tail fix landed.
+
+**The fix** (`ocr_read.cpp`, manifest key `rec_tail_trim`, default 0 =
+legacy). The greedy decode now records each emitted char's emission prob;
+when `rec_tail_trim > 0` it drops trailing emitted chars with prob <
+threshold (keeping >= 1 char) and recomputes `line.conf` from the survivors.
+The default path is byte-identical (suite unchanged at 45/47 with the flag
+off). Verify is covered automatically: its fast path reads the trimmed
+`line.text`, and the constrained decode scores on raw logits. Packaged via
+`make_package.py --rec-tail-trim`.
+
+**Proxy (82 strips, zero extra inference):**
+
+| rule (raw) | exact | rescue | break |
+|---|---|---|---|
+| no trim | 43 | — | — |
+| trim prob < 0.40 | 55 | 12 | 0 |
+| **trim prob < 0.50** | **57** | **14** | **0** |
+| trim prob < 0.60 | 54 | 15 | 4 |
+
+T=0.50 is the peak with zero breakages; sharpen-on-top adds nothing after
+trimming (57 vs 57), so the confidence-gated variant cascade was **not
+shipped** — the trim alone captures the gain.
+
+**End-to-end gates (flag on = 0.5):**
+
+| gate | before | after |
+|---|---|---|
+| real OCR exact/concat/contains | 5/12/14 | **5/14/18** |
+| OCV lines / images @0.72 | 67/83, 20/33 | 67/83, 20/33 (hold) |
+| false-PASS (247 wrong-code) | 0 | 0 |
+| suite (flag off / on) | 45/47 | 45/47 / **46/47** (glare drift gate recovers: 84%→88%) |
+| medium CER (drift gate, still fails) | 0.1333 | 0.1273 |
+| pattern | 15/15 | 15/15 |
+
+**Adopted:** champion `pkg_mix3` manifest now carries `rec_tail_trim: 0.5`;
+the DLL default stays OFF (legacy packages byte-identical). Artifacts
+regenerated with the trim: per-folder OCR CSVs and the `_OCV` evidence pack.
