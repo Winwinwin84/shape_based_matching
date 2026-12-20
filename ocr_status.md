@@ -33,6 +33,7 @@ retraining awaits the user's larger labeled batch (§10). DM: pre3 fast path
 | Real OCR samples | `D:\OpenCode\Projects\BitmapAI\Image\OCR` (33 imgs, 4 products) |
 | Real DM samples | `D:\OpenCode\Projects\BitmapAI\Image\Datamatrix` (54 imgs) |
 | Results tables | `ocr/real_results.md` (authoritative, kept current) |
+| Reviewer pack | `review/` (self-contained project/status/bottlenecks per track, for outside review) |
 | Training device | RTX 4060 Laptop (torch 2.14.1+cu126); export + ORT eval on CPU |
 | Candidate package (real domain) | `pkg_mix3`: textdet_ft + **chiprec_ft3** + embed3 |
 
