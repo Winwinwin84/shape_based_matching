@@ -832,6 +832,34 @@ reserved-bit case moved off 1<<7); core shm_test 0 failures.
 reference (not just "decoded something"), across three modes - 0 payload
 disagreements observed (reviewer L4 spot-check).
 
+## 18. One DLL: release/r1-merge integration + E5 multi-code (2026-12-21)
+
+**Merge** (reviewer merge plan): `release/r1-merge` = fast-forward of
+`feature/dm-real-robustness` + clean merge of `feature/ocr-ocv` (no conflicts -
+the tracks touch disjoint files). Single `shm.dll` (worktree `merge_r1`,
+build `build_merge_r1`) passes every gate:
+
+| Gate | Merged DLL |
+|---|---|
+| shm_test (core shape match) | 0 failures |
+| shm_code_api_test | 134/134 |
+| shm_ocr_test (pkg_mix3) | 47/47 |
+| pattern engine | 15/15 |
+| exports | strict superset of both branches (32; shm_find + shm_ocr_verify + shm_code_decode/verify all present) |
+| real OCR (33) | exact 5 / concat 14 / contains 18 |
+| OCV @ CONFUSABLE+0.72+0.60 | 67/83 lines, 20/33 images |
+| cross-product negatives | 0/247 false-PASS |
+| DM (54) default | 53/54 @ 2.0 ms med / 5.5 ms p95 |
+| DM FAST | 27/54 @ 0.7 ms |
+| payload parity default-vs-FAST | 0 disagreements (E4/L4) |
+
+**E5 - multi-symbol frames** (`ocr/bench/dm_exp_e5_multi.py`): 45 synthetic
+two-up frames (15 easy+easy, 15 easy+hard, 15 hard+hard; codes pasted on a
+1280x800 canvas, max_results=4). Result: **default and adaptive3 identical -
+36/45 both-payloads, 9 one, 0 zero.** ADAPTIVE3's first-pass-wins behavior
+(L5, documented in shm_api.h) costs nothing on this set; the 9 partials are
+the hard codes' standalone difficulty, not a mode regression.
+
 ---
 
 ## 13. Phantom-tail trim in the CTC decode (2026-12-20)

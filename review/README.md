@@ -101,7 +101,7 @@ python ocr\bench\ocv_real_neg.py  <dll> <pkg> 0x2 0.72 0.6
 | Doc | Content |
 |---|---|
 | `ocr_status.md` | live status header + summary tables (both tracks) |
-| `ocr/real_results.md` | the OCR/OCV measurement log — §0–§17, every experiment with numbers |
+| `ocr/real_results.md` | the OCR/OCV measurement log — §0–§18, every experiment with numbers |
 | `ocr/ocv_100pct_plan.md` | roadmap: vendor research (Halcon/Cognex/Matrox/Keyence/Zebra/IDS), workstreams W1–W7 with gates |
 | `ocr/USAGE.md` | OCR/OCV API usage guide (C + LabVIEW) |
 | `ocr/DATASET.md`, `ocr/MODELS.md` | data recipes, model provenance |
