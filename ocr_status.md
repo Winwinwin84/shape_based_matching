@@ -1,21 +1,21 @@
 # OCR/OCV project status — real-sample validation in progress
 
-Last updated: 2026-12-20 ~11:30 — OCV candidate-selection + reporting fix:
+Last updated: 2026-12-20 ~12:15 — OCV candidate-selection + reporting fix:
 `shm_ocr_verify` now scores every candidate line against the expected pattern
 (best-support wins) instead of testing one highest-confidence line, so `actual`
 /`score` describe the string asked about and REJECT/FAIL/PASS stay distinct.
-OCV real correct lines **46/83 → 63/83**, images all-PASS **12/33 → 19/33**,
-false-PASS still **0/247**, cost < 1 ms. Threshold swept with margin analysis
-(`ocv_margin.py`): 0.68 is the first clean point, 0.70 gives 71/83 at 3.6 pts
-margin, 0.72 gives 67/83 at 5.6 pts (§12). OCR accuracy baseline frozen:
-**exact 5 / concat 12 / contains 14**. Speed phase done: leg is model-bound
-(det 8.8 ms + rec 2.5x2.7 ms); verify-logits-reuse + vectorized blobs shipped;
-det-shrink/quantization/batching measured & rejected (§11). User labelme GT
-ingested (33/33, 83 lines, 0 diffs); rec ft7/ft8 on true pipeline-domain
-strips still regress end-to-end — retraining awaits the user's larger labeled
-batch (§10). DM: pre3 fast path (`feature/dm-real-robustness` @ `7a4b659`)
-default 53/54 at ~2.1 ms med / 4–5 ms p95, FAST 27/54 @ 0.7 ms.
-Nothing pushed (local commits + tag only).
+OCV real correct lines **46/83 → 67/83**, images all-PASS **12/33 → 20/33** at
+the **adopted operating point CONFUSABLE + pass 0.72 + reject 0.60**
+(0/247 false-PASS, 5.6 pts margin to the worst wrong-code negative, cost
+< 1 ms) — threshold swept and margin-analyzed in `real_results.md` §12.
+OCR accuracy baseline frozen: **exact 5 / concat 12 / contains 14**. Speed
+phase done: leg is model-bound (det 8.8 ms + rec 2.5x2.7 ms);
+verify-logits-reuse + vectorized blobs shipped; det-shrink/quantization/
+batching measured & rejected (§11). User labelme GT ingested (33/33, 83 lines,
+0 diffs); rec ft7/ft8 on true pipeline-domain strips still regress end-to-end —
+retraining awaits the user's larger labeled batch (§10). DM: pre3 fast path
+(`feature/dm-real-robustness` @ `7a4b659`) default 53/54 at ~2.1 ms med /
+4–5 ms p95, FAST 27/54 @ 0.7 ms. Nothing pushed (local commits + tag only).
 
 ## Current state
 

@@ -4,7 +4,8 @@
                                 [flags] [pass_thresh] [reject_thresh]
 
 Defaults: image_root = D:\\OpenCode\\Projects\\BitmapAI\\Image\\OCR,
-flags=0x2 (CONFUSABLE), pass=0.80, reject=0.60 — the shipped operating point.
+flags=0x2 (CONFUSABLE), pass=0.72, reject=0.60 — the adopted operating point
+(see real_results.md §12: 67/83 lines, 20/33 images, 0/247 false-PASS).
 
 OCV here means what it means in production: for each expected reference string,
 return PASS / FAIL / REJECT (legibility gate) — not a transcription. Each
@@ -127,7 +128,7 @@ def main():
     ap.add_argument("pkg")
     ap.add_argument("root", nargs="?", default=r"D:\OpenCode\Projects\BitmapAI\Image\OCR")
     ap.add_argument("flags", nargs="?", default="0x2")
-    ap.add_argument("pass_t", nargs="?", type=float, default=0.80)
+    ap.add_argument("pass_t", nargs="?", type=float, default=0.72)
     ap.add_argument("reject_t", nargs="?", type=float, default=0.60)
     ap.add_argument("--neg-per-folder", type=int, default=2,
                     help="cross-product negative images rendered per folder")

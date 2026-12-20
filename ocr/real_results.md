@@ -618,26 +618,33 @@ per verify, measured at **< 1 ms** in a paired A/B (the beam search is noise
 next to the ~20 ms ORT run), so verify remains ~= read.
 
 **Threshold sweep** (`ocv_margin.py`, reject fixed 0.60; positives = 83 labeled
-lines, negatives = 247 cross-product wrong-code checks):
+lines, negatives = 247 cross-product wrong-code checks). Every row below is a
+real state-machine run of `ocv_real_eval.py` / `ocv_real_neg.py`, not a score
+cut; "margin" is the gap from `pass_thresh` down to the best-scoring negative:
 
 | pass_thresh | correct lines | images all-PASS | false-PASS | margin below pass |
 |---|---|---|---|---|
 | 0.60 | 78/83 | 29/33 | **14/247** | 0.3 pts |
 | 0.65 | 73/83 | 25/33 | **6/247** | 0.1 pts |
-| 0.68 | 73/83 | 23/33 | 0/247 | 1.6 pts |
-| **0.70** | **71/83** | **23/33** | **0/247** | **3.6 pts** |
-| 0.72 | 67/83 | 23/33 | 0/247 | 5.6 pts |
+| 0.68 | 73/83 | 25/33 | 0/247 | 1.6 pts |
+| 0.70 | 71/83 | 23/33 | 0/247 | 3.6 pts |
+| **0.72 — adopted** | **67/83** | **20/33** | **0/247** | **5.6 pts** |
 | 0.75 | 65/83 | 19/33 | 0/247 | 8.6 pts |
-| 0.80 (current) | 63/83 | 19/33 | 0/247 | 13.6 pts |
+| 0.80 (previous) | 63/83 | 19/33 | 0/247 | 13.6 pts |
 | 0.85 | 59/83 | 19/33 | 0/247 | 18.6 pts |
 | 0.90 (API default) | 51/83 | 15/33 | 0/247 | 23.6 pts |
 
 Separation is genuinely tight: the worst of 247 negatives scores **66.4**
 (forcing `AZI` onto a non-AZI part) while positives run down to 31. Below 0.68
 wrong codes leak through; at 0.70 the margin to the worst negative is only 3.6
-points on a 247-sample negative set, which is thin for a shipping gate. 0.72
-buys +4 lines over 0.80 with 5.6 points of margin. The API default (0.90) is
-left untouched — it is a caller-visible contract.
+points on a 247-sample negative set, which is thin for a shipping gate.
+
+**Adopted operating point: `flags=SHM_OCV_FLAG_CONFUSABLE`, `pass_thresh=0.72`,
+`reject_thresh=0.60`** — 67/83 lines and 20/33 images correct with 5.6 points
+of margin to the worst of 247 wrong-code negatives. The API default (0.90) is
+left untouched: it is a caller-visible contract, and callers must opt into
+0.72 explicitly. Re-sweep once the larger labeled batch lands, when the
+negative set is several times larger and the margin estimate is trustworthy.
 
 **New bench tools:** `real_dump.py` (per-folder OCR CSVs), `ocv_dump.py` (OCV
 evidence pack: per expected-string verdicts, annotated frames, zoomed strip
