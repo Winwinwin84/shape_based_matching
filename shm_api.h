@@ -230,6 +230,44 @@ SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
                                                 double* out_unmatched_x, double* out_unmatched_y,
                                                 int32_t* out_unmatched_count);
 
+/*
+ * Coverage for poses returned by shm_find() (opt-in; it does not change
+ * shm_find() in any way) - the fraction of the model the scene actually
+ * contains, as a per-match number an integrator can threshold ("found 62%
+ * of the part") instead of reading it out of the blended score.
+ *
+ * The scene is quantized ONCE for the whole batch, so this is much cheaper
+ * than calling shm_score_visualization per pose. Same per-feature credit as
+ * shm_score_visualization (exact / adjacent-bin / missing), so for each pose:
+ *      out_coverage[i] = 100 * (matched + partial) / total
+ * and the shm_find score identity (without occlusion tolerance) still holds:
+ *      score == (4*matched + 3*partial) * 100 / (4*total)
+ * With shm_set_occlusion() active the score divides by the reduced
+ * denominator instead of the full feature count, so score and coverage
+ * diverge by design: coverage is always the raw fraction of model contours
+ * found in the scene, including for poses whose template footprint leaves
+ * the frame (out-of-frame contours count as not found).
+ *
+ * xs/ys/angles/scales : count poses, exactly as returned by shm_find()
+ *                       (any subset, in any order).
+ * out_coverage        : 0..100 per pose (nullable).
+ * out_matched/partial/total : the raw counts per pose (all nullable);
+ *                       100*matched/total is the strict (exact-orientation)
+ *                       coverage if that is what the station wants.
+ *
+ * Fails with SHM_ERR_INVALID_ARG if any pose matches no trained template of
+ * this class (same rule as shm_score_visualization); outputs are then
+ * undefined. count == 0 is a no-op success.
+ */
+SHM_EXPORT int SHM_CALL shm_get_coverages(ShmHandle handle,
+                                          const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                          const char* class_id,
+                                          int32_t count,
+                                          const double* xs, const double* ys,
+                                          const double* angles, const double* scales,
+                                          double* out_coverage /* nullable */, int32_t* out_matched /* nullable */,
+                                          int32_t* out_partial /* nullable */, int32_t* out_total /* nullable */);
+
 /* Human-readable message for the most recent error on this thread. */
 SHM_EXPORT const char* SHM_CALL shm_last_error(void);
 

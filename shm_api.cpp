@@ -2774,6 +2774,174 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
     }
 }
 
+// Resolve the trained template a reported pose came from: nearest trained angle
+// (circular), ties broken by nearest scale. shm_find reports angle = ti.angle +
+// dangle (dangle ~ 0, small after ICP) and scale = ti.scale, so the nearest
+// template is the right one; a pose far from every template is a caller error.
+// `who` prefixes the error message with the calling API name. Shared by
+// shm_score_visualization and shm_get_coverages.
+static int resolve_pose_template(Instance *inst, const char *class_id,
+                                 double angle, double scale, const char *who,
+                                 const TemplateInfo **out_ti,
+                                 const std::vector<line2Dup::Template> **out_tp)
+{
+    auto cd = inst->classes.find(class_id);
+    if (cd == inst->classes.end())
+    {
+        set_error(std::string(who) + ": unknown class '" + class_id + "'");
+        return SHM_ERR_INVALID_ARG;
+    }
+    const ClassData &cls = cd->second;
+    if (cls.infos.empty())
+    {
+        set_error(std::string(who) + ": class has no templates");
+        return SHM_ERR_NOT_TRAINED;
+    }
+    int best = -1;
+    double best_da = 1e300, best_ds = 1e300;
+    for (size_t i = 0; i < cls.infos.size(); ++i)
+    {
+        double da = std::fabs(wrap_angle_deg(angle - cls.infos[i].angle));
+        if (da > 180.0)
+            da = 360.0 - da;
+        const double ds = std::fabs(scale - cls.infos[i].scale);
+        if (da < best_da || (da == best_da && ds < best_ds))
+        {
+            best_da = da;
+            best_ds = ds;
+            best = static_cast<int>(i);
+        }
+    }
+    if (best < 0 || best_da > 10.0 || best_ds > 0.25 * std::max(1.0, std::fabs(scale)))
+    {
+        set_error(std::string(who) + ": pose matches no trained template of this class");
+        return SHM_ERR_INVALID_ARG;
+    }
+    const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(class_id, best);
+    if (tp.empty() || tp[0].features.empty())
+    {
+        set_error(std::string(who) + ": template has no level-0 features");
+        return SHM_ERR_NOT_TRAINED;
+    }
+    *out_ti = &cls.infos[size_t(best)];
+    *out_tp = &tp;
+    return SHM_OK;
+}
+
+// Pad the scene exactly like shm_find so the quantized orientation map is
+// pixel-aligned with the one the scorer used, then quantize it (CV_8U, one
+// orientation bit per pixel, 0 = no edge). The modality carries the gradient
+// thresholds shm_find used (incl. shm_set_auto_contrast's estimates).
+static cv::Mat quantize_scene(Instance *inst, const cv::Mat &img, int width, int height)
+{
+    cv::Mat scene = img;
+    const int align = inst->pyramid_depth >= 3 ? 64 : 16;
+    const int W2 = (width + align - 1) & ~(align - 1);
+    const int H2 = (height + align - 1) & ~(align - 1);
+    if (W2 != width || H2 != height || !img.isContinuous())
+    {
+        // Fresh Mat, not `scene = cv::Mat::zeros(...)`: the MatExpr
+        // assignment reuses scene's buffer when size/type match, which
+        // for a non-continuous view of the caller's image would zero the
+        // caller's memory in place (see the identical note in shm_find).
+        cv::Mat padded = cv::Mat::zeros(H2, W2, CV_8UC1);
+        img.copyTo(padded(cv::Rect(0, 0, width, height)));
+        scene = padded;
+    }
+    cv::Ptr<line2Dup::ColorGradientPyramid> qp = inst->det.getModalities()->process(scene);
+    cv::Mat quantized;
+    qp->quantize(quantized);
+    return quantized;
+}
+
+// Per-feature credit of the level-0 template at one pose, against a scene
+// quantized by quantize_scene(). The scorer's per-feature response
+// (SIMILARITY_LUT, applied to the spread orientation map) is 4 when the
+// feature's own orientation is present, 3 when only an ADJACENT one is
+// (orientations are quantized to 8 bins, so a bin either side still earns
+// most of the credit), and 0 when no usable edge is there. So
+// score = (4*matched + 3*partial) / (4*total) * 100 exactly.
+// Verified: this reproduces shm_find's score to the last integer for every
+// pose on the acceptance scene.
+//
+// Level-0 geometry. match() scores feature f against scene pixel
+// (m.x + f.x - off, m.y + f.y - off) with off = T/2 + (T%2-1) and
+// T = T_at_level[0] = 4 (setPyramidDepth). shm_find reports
+// x = m.x + m.dx - tl_x + anchor_x, so the integer-plus-refined match
+// position is m.x + m.dx = x + tl_x - anchor_x.
+static void count_features_at_pose(const line2Dup::Template &tp0, const TemplateInfo &ti,
+                                   double x, double y, const cv::Mat &quantized,
+                                   int32_t max_unmatched,
+                                   int32_t &matched, int32_t &partial, int32_t &total,
+                                   double *out_unmatched_x, double *out_unmatched_y,
+                                   int32_t &written)
+{
+    const int T = 4;
+    const int off = T / 2 + (T % 2 - 1);
+    const long long bx = std::llround(x + double(tp0.tl_x) - double(ti.anchor_x)) - off;
+    const long long by = std::llround(y + double(tp0.tl_y) - double(ti.anchor_y)) - off;
+
+    matched = 0;
+    partial = 0;
+    total = 0;
+    written = 0;
+    for (const line2Dup::Feature &f : tp0.features)
+    {
+        ++total;
+        const long long sx = bx + f.x;
+        const long long sy = by + f.y;
+        const int bit_exact = 1 << f.label;
+        const int bit_adj = (1 << ((f.label + 1) & 7)) | (1 << ((f.label + 7) & 7));
+
+        // The scorer OR-s the quantized orientations over the T x T block that
+        // STARTS at the feature pixel (spread()) and reads one bit out of it.
+        // A feature outside the image can never match, which is also what the
+        // scorer does (it skips it, but it still counts in the denominator).
+        bool exact = false, adj = false;
+        for (long long r = sy; r < sy + T && !exact; ++r)
+        {
+            if (r < 0 || r >= quantized.rows)
+                continue;
+            const uchar *qr = quantized.ptr<uchar>(static_cast<int>(r));
+            for (long long c = sx; c < sx + T; ++c)
+            {
+                if (c < 0 || c >= quantized.cols)
+                    continue;
+                const int v = qr[c];
+                if (!v)
+                    continue;
+                if (v & bit_exact)
+                {
+                    exact = true;
+                    break;
+                }
+                if (v & bit_adj)
+                    adj = true;
+            }
+        }
+
+        if (exact)
+        {
+            ++matched;
+            continue;
+        }
+        if (adj)
+        {
+            ++partial;
+            continue; // present but rotated: costs score, but it is not missing
+        }
+
+        // No usable edge here: this model contour is missing from the scene.
+        // That is the occlusion / defect signal, so it gets a coordinate.
+        if (written < max_unmatched)
+        {
+            out_unmatched_x[written] = double(sx);
+            out_unmatched_y[written] = double(sy);
+            ++written;
+        }
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
                                                 const uint8_t *gray, int32_t width, int32_t height, int32_t step,
                                                 const char *class_id,
@@ -2808,149 +2976,20 @@ SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
         Instance *inst = sp.get();
         std::shared_lock<std::shared_mutex> lk(inst->mtx); // read-only, like shm_find
 
-        auto cd = inst->classes.find(class_id);
-        if (cd == inst->classes.end())
-        {
-            set_error(std::string("shm_score_visualization: unknown class '") + class_id + "'");
-            return SHM_ERR_INVALID_ARG;
-        }
-        const ClassData &cls = cd->second;
-        if (cls.infos.empty())
-        {
-            set_error("shm_score_visualization: class has no templates");
-            return SHM_ERR_NOT_TRAINED;
-        }
+        const TemplateInfo *ti = nullptr;
+        const std::vector<line2Dup::Template> *tp = nullptr;
+        const int rc = resolve_pose_template(inst, class_id, angle, scale,
+                                             "shm_score_visualization", &ti, &tp);
+        if (rc != SHM_OK)
+            return rc;
 
-        // Find the trained template this pose came from: nearest trained angle
-        // (circular), ties broken by nearest scale. shm_find reports
-        // angle = ti.angle + dangle with dangle ~ 0 (or small after ICP), so the
-        // nearest template is the right one; a pose far from every template is a
-        // caller error and would only produce meaningless diagnostics.
-        int best = -1;
-        double best_da = 1e300, best_ds = 1e300;
-        for (size_t i = 0; i < cls.infos.size(); ++i)
-        {
-            double da = std::fabs(wrap_angle_deg(angle - cls.infos[i].angle));
-            if (da > 180.0)
-                da = 360.0 - da;
-            const double ds = std::fabs(scale - cls.infos[i].scale);
-            if (da < best_da || (da == best_da && ds < best_ds))
-            {
-                best_da = da;
-                best_ds = ds;
-                best = static_cast<int>(i);
-            }
-        }
-        if (best < 0 || best_da > 10.0 || best_ds > 0.25 * std::max(1.0, std::fabs(scale)))
-        {
-            set_error("shm_score_visualization: pose matches no trained template of this class");
-            return SHM_ERR_INVALID_ARG;
-        }
-        const TemplateInfo &ti = cls.infos[size_t(best)];
-        const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(class_id, best);
-        if (tp.empty() || tp[0].features.empty())
-        {
-            set_error("shm_score_visualization: template has no level-0 features");
-            return SHM_ERR_NOT_TRAINED;
-        }
-        const line2Dup::Template &tp0 = tp[0];
-
-        // Pad the scene exactly like shm_find so the quantized orientation map is
-        // pixel-aligned with the one the scorer used.
         cv::Mat img = wrap(gray, width, height, step);
-        cv::Mat scene = img;
-        const int align = inst->pyramid_depth >= 3 ? 64 : 16;
-        const int W2 = (width + align - 1) & ~(align - 1);
-        const int H2 = (height + align - 1) & ~(align - 1);
-        if (W2 != width || H2 != height || !img.isContinuous())
-        {
-            // Fresh Mat, not `scene = cv::Mat::zeros(...)`: the MatExpr
-            // assignment reuses scene's buffer when size/type match, which
-            // for a non-continuous view of the caller's image would zero the
-            // caller's memory in place (see the identical note in shm_find).
-            cv::Mat padded = cv::Mat::zeros(H2, W2, CV_8UC1);
-            img.copyTo(padded(cv::Rect(0, 0, width, height)));
-            scene = padded;
-        }
+        cv::Mat quantized = quantize_scene(inst, img, width, height);
 
-        cv::Ptr<line2Dup::ColorGradientPyramid> qp = inst->det.getModalities()->process(scene);
-        cv::Mat quantized;
-        qp->quantize(quantized); // CV_8U, one orientation bit per pixel, 0 = no edge
-
-        // Level-0 geometry. match() scores feature f against scene pixel
-        // (m.x + f.x - off, m.y + f.y - off) with off = T/2 + (T%2-1) and
-        // T = T_at_level[0] = 4 (setPyramidDepth). shm_find reports
-        // x = m.x + m.dx - tl_x + anchor_x, so the integer-plus-refined match
-        // position is m.x + m.dx = x + tl_x - anchor_x.
-        //
-        // The scorer's per-feature response (SIMILARITY_LUT, applied to the spread
-        // orientation map) is 4 when the feature's own orientation is present, 3
-        // when only an ADJACENT one is (orientations are quantized to 8 bins, so a
-        // bin either side still earns most of the credit), and 0 when no usable edge
-        // is there. So score = (4*exact + 3*adjacent) / (4*total) * 100 exactly.
-        // Verified: this reproduces shm_find's score to the last integer for every
-        // pose on the acceptance scene.
-        const int T = 4;
-        const int off = T / 2 + (T % 2 - 1);
-        const long long bx = std::llround(x + double(tp0.tl_x) - double(ti.anchor_x)) - off;
-        const long long by = std::llround(y + double(tp0.tl_y) - double(ti.anchor_y)) - off;
-
-        int matched = 0, partial = 0, total = 0, written = 0;
-        for (const line2Dup::Feature &f : tp0.features)
-        {
-            ++total;
-            const long long sx = bx + f.x;
-            const long long sy = by + f.y;
-            const int bit_exact = 1 << f.label;
-            const int bit_adj = (1 << ((f.label + 1) & 7)) | (1 << ((f.label + 7) & 7));
-
-            // The scorer OR-s the quantized orientations over the T x T block that
-            // STARTS at the feature pixel (spread()) and reads one bit out of it.
-            // A feature outside the image can never match, which is also what the
-            // scorer does (it skips it, but it still counts in the denominator).
-            bool exact = false, adj = false;
-            for (long long r = sy; r < sy + T && !exact; ++r)
-            {
-                if (r < 0 || r >= quantized.rows)
-                    continue;
-                const uchar *qr = quantized.ptr<uchar>(static_cast<int>(r));
-                for (long long c = sx; c < sx + T; ++c)
-                {
-                    if (c < 0 || c >= quantized.cols)
-                        continue;
-                    const int v = qr[c];
-                    if (!v)
-                        continue;
-                    if (v & bit_exact)
-                    {
-                        exact = true;
-                        break;
-                    }
-                    if (v & bit_adj)
-                        adj = true;
-                }
-            }
-
-            if (exact)
-            {
-                ++matched;
-                continue;
-            }
-            if (adj)
-            {
-                ++partial;
-                continue; // present but rotated: costs score, but it is not missing
-            }
-
-            // No usable edge here: this model contour is missing from the scene.
-            // That is the occlusion / defect signal, so it gets a coordinate.
-            if (written < max_unmatched)
-            {
-                out_unmatched_x[written] = double(sx);
-                out_unmatched_y[written] = double(sy);
-                ++written;
-            }
-        }
+        int32_t matched, partial, total, written;
+        count_features_at_pose((*tp)[0], *ti, x, y, quantized, max_unmatched,
+                               matched, partial, total,
+                               out_unmatched_x, out_unmatched_y, written);
 
         *out_matched = matched;
         if (out_partial)
@@ -2972,6 +3011,80 @@ SHM_EXPORT int SHM_CALL shm_score_visualization(ShmHandle handle,
     catch (...)
     {
         set_error("shm_score_visualization: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_get_coverages(ShmHandle handle,
+                                          const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                          const char *class_id,
+                                          int32_t count,
+                                          const double *xs, const double *ys,
+                                          const double *angles, const double *scales,
+                                          double *out_coverage, int32_t *out_matched,
+                                          int32_t *out_partial, int32_t *out_total)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_get_coverages: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!gray || width <= 0 || height <= 0 || !class_id || !class_id[0] || count < 0 ||
+            (count > 0 && (!xs || !ys || !angles || !scales)))
+        {
+            set_error("shm_get_coverages: null buffer or bad argument");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx); // read-only, like shm_find
+
+        // Quantize once for the whole batch (this is what makes the batch call
+        // cheaper than calling shm_score_visualization per pose).
+        cv::Mat img = wrap(gray, width, height, step);
+        cv::Mat quantized = quantize_scene(inst, img, width, height);
+
+        for (int32_t i = 0; i < count; ++i)
+        {
+            const TemplateInfo *ti = nullptr;
+            const std::vector<line2Dup::Template> *tp = nullptr;
+            const int rc = resolve_pose_template(inst, class_id, angles[i], scales[i],
+                                                 "shm_get_coverages", &ti, &tp);
+            if (rc != SHM_OK)
+            {
+                set_error(std::string(shm_last_error()) + " (pose " + std::to_string(i) + ")");
+                return rc; // all-or-nothing: outputs are undefined after a failure
+            }
+            int32_t matched, partial, total, written;
+            count_features_at_pose((*tp)[0], *ti, xs[i], ys[i], quantized, 0,
+                                   matched, partial, total, nullptr, nullptr, written);
+            const double cov = total > 0 ? 100.0 * double(matched + partial) / double(total) : 0.0;
+            if (out_coverage)
+                out_coverage[i] = cov;
+            if (out_matched)
+                out_matched[i] = matched;
+            if (out_partial)
+                out_partial[i] = partial;
+            if (out_total)
+                out_total[i] = total;
+        }
+        return SHM_OK;
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_get_coverages: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_get_coverages: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_get_coverages: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }

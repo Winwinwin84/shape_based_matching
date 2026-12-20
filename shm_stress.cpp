@@ -1813,6 +1813,112 @@ static void test_polarity()
     shm_destroy(h2);
 }
 
+static void test_coverages()
+{
+    printf("\n[coverage] shm_get_coverages per-match coverage\n");
+    cv::Mat scene = cv::Mat::ones(400, 400, CV_8U) * 30;
+    CHECK(shm_get_coverages(nullptr, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            0, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_HANDLE,
+          "coverage: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+
+    // Two-bar template on a flat ground, pasted cleanly into the scene: every
+    // model contour is present, so coverage must sit at the top and reproduce
+    // the score identity exactly (no occlusion tolerance involved).
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    templ.copyTo(scene(cv::Rect(40, 40, 120, 100)));
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "c") == SHM_OK,
+          "coverage: train translation model");
+
+    CHECK(shm_get_coverages(h, nullptr, scene.cols, scene.rows, scene.step, "c",
+                            0, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_ARG,
+          "coverage: null scene -> INVALID_ARG");
+    double px = 100.0, py = 90.0, pa = 0.0, ps = 1.0;
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            1, &px, nullptr, &pa, &ps,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_ARG,
+          "coverage: pose count > 0 with null array -> INVALID_ARG");
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            0, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_OK,
+          "coverage: count 0 is a no-op success");
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "nope",
+                            1, &px, &py, &pa, &ps,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_ARG,
+          "coverage: unknown class -> INVALID_ARG");
+    double wa = 45.0;
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            1, &px, &py, &wa, &ps,
+                            nullptr, nullptr, nullptr, nullptr) == SHM_ERR_INVALID_ARG,
+          "coverage: pose angle off every template -> INVALID_ARG");
+
+    FindResult f = do_find(h, scene, "c", 50.f, 16, 0.5f);
+    CHECK(f.count >= 1, "coverage: clean paste found");
+    std::vector<double> cov(static_cast<size_t>(f.count)), bx = f.x, by = f.y,
+        ba = f.angle, bs = f.scale;
+    std::vector<int32_t> mt(static_cast<size_t>(f.count)), pt(static_cast<size_t>(f.count)),
+        tt(static_cast<size_t>(f.count));
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            f.count, bx.data(), by.data(), ba.data(), bs.data(),
+                            cov.data(), mt.data(), pt.data(), tt.data()) == SHM_OK,
+          "coverage: batch over find results succeeds");
+    bool sane = f.count > 0, identity = f.count > 0;
+    for (int i = 0; i < f.count; ++i)
+    {
+        // coverage >= score always: partial features count as found for
+        // coverage but earn only 3/4 of the score credit.
+        sane = sane && cov[i] >= f.score[i] - 0.01 && cov[i] <= 100.0 && cov[i] > 50.0;
+        // score == (4*matched + 3*partial) * 100 / (4*total) without occlusion
+        const double expect = (4.0 * mt[i] + 3.0 * pt[i]) * 100.0 / (4.0 * tt[i]);
+        identity = identity && std::fabs(f.score[i] - expect) < 0.01;
+    }
+    CHECK(sane, "coverage: clean paste in (score, 100] and above half");
+    CHECK(identity, "coverage: score identity (4m+3p)/(4t) holds per pose");
+
+    // Same counts as shm_score_visualization for the same pose (shared helper).
+    int32_t vm = 0, vp = 0, vt = 0, vu = 0;
+    CHECK(shm_score_visualization(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                                  bx[0], by[0], ba[0], bs[0], 0, &vm, &vp, &vt,
+                                  nullptr, nullptr, &vu) == SHM_OK &&
+              vm == mt[0] && vp == pt[0] && vt == tt[0],
+          "coverage: counts identical to shm_score_visualization");
+
+    // All-NULL outputs are legal; repeat calls are bit-identical.
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            f.count, bx.data(), by.data(), ba.data(), bs.data(),
+                            nullptr, nullptr, nullptr, nullptr) == SHM_OK,
+          "coverage: all outputs nullable");
+    std::vector<double> cov2 = cov;
+    CHECK(shm_get_coverages(h, scene.data, scene.cols, scene.rows, scene.step, "c",
+                            f.count, bx.data(), by.data(), ba.data(), bs.data(),
+                            cov2.data(), nullptr, nullptr, nullptr) == SHM_OK &&
+              cov2 == cov,
+          "coverage: repeat call bit-identical");
+
+    // Out-of-frame contours count as not found: paste only the left 80 columns
+    // of the template flush against the right border (40 columns off-frame)
+    // and query the pose that instance would report (anchor = template centre).
+    cv::Mat edge = cv::Mat::ones(400, 400, CV_8U) * 30;
+    templ.colRange(0, 80).copyTo(edge(cv::Rect(320, 150, 80, 100)));
+    const double ex = 320.0 + 60.0, ey = 150.0 + 50.0;
+    double ecov = -1.0;
+    int32_t em = 0, et = 0;
+    CHECK(shm_get_coverages(h, edge.data, edge.cols, edge.rows, edge.step, "c",
+                            1, &ex, &ey, &pa, &ps, &ecov, &em, nullptr, &et) == SHM_OK &&
+              ecov >= 0.0 && ecov < 90.0 && et > 0 && em < et,
+          "coverage: off-frame contours lower the coverage (occlusion signal)");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1860,6 +1966,7 @@ int main(int argc, char **argv)
     test_timeout();
     test_model_features();
     test_polarity();
+    test_coverages();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);
