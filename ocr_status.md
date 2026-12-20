@@ -43,7 +43,7 @@ the tight-ROI trap (§17). All branches pushed to origin.
 |---|---|
 | Branch (this work) | `feature/ocr-ocv` (worktree `ocr_ocv`) |
 | DM robustness branch | `feature/dm-real-robustness` @ `7a4b659` (worktree `release_r1`, off `release/r1-merge`) |
-| Release | `release/r1-merge` @ `dbcec3c`, tag **`ocr-v1.0.0-synth`** |
+| Release | `release/r1-merge` @ merge of both tracks — **one DLL** (core+code2d+ocr), all gates green (`real_results.md` §18); tag **`ocr-v1.0.0-synth`** predates it |
 | Real OCR samples | `D:\OpenCode\Projects\BitmapAI\Image\OCR` (33 imgs, 4 products) |
 | Real DM samples | `D:\OpenCode\Projects\BitmapAI\Image\Datamatrix` (54 imgs) |
 | Results tables | `ocr/real_results.md` (authoritative, kept current) |
