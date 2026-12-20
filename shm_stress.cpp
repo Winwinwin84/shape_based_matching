@@ -1919,6 +1919,85 @@ static void test_coverages()
     shm_destroy(h);
 }
 
+static void test_gbudget()
+{
+    printf("\n[gbudget] shm_set_max_candidates_global\n");
+    cv::Mat scene = cv::Mat::ones(400, 400, CV_8U) * 30;
+    cv::Mat templ = cv::Mat::ones(100, 120, CV_8U) * 30;
+    for (int y = 20; y < 26; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    for (int y = 60; y < 66; ++y)
+        for (int x = 20; x < 100; ++x)
+            templ.at<uchar>(y, x) = 220;
+    // Two pastes (one rotated) so several candidate groups exist and a global
+    // budget actually has to choose across them.
+    templ.copyTo(scene(cv::Rect(40, 40, 120, 100)));
+    cv::Mat t2;
+    cv::rotate(templ, t2, cv::ROTATE_90_COUNTERCLOCKWISE);
+    t2.copyTo(scene(cv::Rect(240, 220, t2.cols, t2.rows)));
+
+    CHECK(shm_set_max_candidates_global(nullptr, 8) == SHM_ERR_INVALID_HANDLE,
+          "gbudget: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_max_candidates_global(h, -1) == SHM_ERR_INVALID_ARG,
+          "gbudget: negative K -> INVALID_ARG");
+    CHECK(shm_set_max_candidates_global(h, 0) == SHM_OK, "gbudget: K = 0 accepted");
+    // 10 angle variants: the budget then spans multiple template groups.
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 90.f, 10.f, 0.f, 0.f, 0.f, 128, "g") == SHM_OK,
+          "gbudget: train 10-variant model");
+
+    FindResult base = do_find(h, scene, "g", 50.f, 16, 0.5f);
+    CHECK(base.count >= 2, "gbudget: baseline finds both pastes");
+
+    // K above any candidate count must be bit-identical to unlimited.
+    CHECK(shm_set_max_candidates_global(h, 1000000) == SHM_OK, "gbudget: huge K accepted");
+    FindResult huge = do_find(h, scene, "g", 50.f, 16, 0.5f);
+    bool same = huge.count == base.count;
+    for (int i = 0; same && i < base.count; ++i)
+        same = same && huge.x[i] == base.x[i] && huge.y[i] == base.y[i] &&
+               huge.score[i] == base.score[i];
+    CHECK(same, "gbudget: huge K bit-identical to unlimited");
+
+    // K = 1: only the best coarse candidate survives; on this clean scene it
+    // is a true paste, and the returned set shrinks to at most one.
+    CHECK(shm_set_max_candidates_global(h, 1) == SHM_OK, "gbudget: K = 1 accepted");
+    FindResult one = do_find(h, scene, "g", 50.f, 16, 0.5f);
+    CHECK(one.count >= 1 && one.count <= 1, "gbudget: K = 1 keeps at most one match");
+    bool top_is_true = false;
+    for (int i = 0; i < base.count; ++i)
+        if (std::abs(one.x[0] - base.x[i]) <= 1.5 && std::abs(one.y[0] - base.y[i]) <= 1.5)
+            top_is_true = true;
+    CHECK(top_is_true, "gbudget: K = 1 keeps a true pose (global coarse max)");
+
+    // Determinism: the kept set is a strict total order -> repeats identical.
+    bool det = true;
+    for (int r = 0; r < 20 && det; ++r)
+    {
+        FindResult again = do_find(h, scene, "g", 50.f, 16, 0.5f);
+        det = again.count == one.count;
+        for (int i = 0; det && i < one.count; ++i)
+            det = det && again.x[i] == one.x[i] && again.y[i] == one.y[i] &&
+                  again.score[i] == one.score[i];
+    }
+    CHECK(det, "gbudget: 20 repeats bit-identical");
+
+    // Composes with the per-template cap (cap first, then global budget).
+    shm_set_max_candidates(h, 4);
+    CHECK(shm_set_max_candidates_global(h, 2) == SHM_OK, "gbudget: K = 2 accepted");
+    FindResult capped = do_find(h, scene, "g", 50.f, 16, 0.5f);
+    CHECK(capped.count <= 2, "gbudget: global budget applies after per-template cap");
+    shm_set_max_candidates(h, 0);
+    shm_set_max_candidates_global(h, 0);
+    FindResult off = do_find(h, scene, "g", 50.f, 16, 0.5f);
+    bool back = off.count == base.count;
+    for (int i = 0; back && i < base.count; ++i)
+        back = back && off.x[i] == base.x[i] && off.score[i] == base.score[i];
+    CHECK(back, "gbudget: K = 0 restores baseline bit-identical");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -1967,6 +2046,7 @@ int main(int argc, char **argv)
     test_model_features();
     test_polarity();
     test_coverages();
+    test_gbudget();
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

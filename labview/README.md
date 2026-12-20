@@ -114,6 +114,23 @@ shm_set_auto_contrast(handle, I32 enable) -> I32
     not matching, so it has no effect on an already-trained model. Per-instance,
     not stored in the model file, so re-apply it after shm_create in a new
     session if you rely on it. Default 0 is bit-identical to earlier builds.
+
+shm_set_max_candidates_global(handle, I32 K) -> I32
+     Bounds the TOTAL number of coarse candidates that reach full-resolution
+     refinement, across all trained angle/scale variants together (default
+     0 = unlimited = bit-identical). shm_set_max_candidates caps each variant
+     separately, which does not bound the aggregate: a low min_score or
+     shm_set_occlusion can let millions of positions through the coarse gate
+     in total, and level-0 refinement then dominates the find. Measured on the
+     occlusion benchmark (2534 templates, 50% tolerance, threshold 30):
+     9548 ms -> 1021 ms per find at K = 512, same recall and same scores.
+     Choose K with margin over the worst coarse rank your scenes can produce
+     (512 covered a worst observed rank of 138; very low thresholds on
+     cluttered scenes want more). K < 0 -> SHM_ERR_INVALID_ARG. Applies after
+     the per-template caps. The kept set is a strict total order (score, then
+     template, then raster position), so results stay deterministic and
+     concurrent finds stay bit-identical to single-threaded. Last call wins;
+     not stored in the model file; per-instance; callable any time.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)

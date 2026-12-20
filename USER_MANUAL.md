@@ -387,7 +387,18 @@ tuning:
    test scene: real, but the per-image pass dominates at that scene size, so angle
    reduction is a secondary lever, not the main one. It matters more for large
    templates and high `max_matches`.
-5. **Memory**: per-thread scratch buffers are **reused between calls**, so the working
+5. **`shm_set_max_candidates_global(K)`** bounds the *total* number of coarse
+   candidates that reach full-resolution refinement, across all angle/scale
+   variants together (default 0 = unlimited). The per-template cap
+   `shm_set_max_candidates` bounds each variant separately, which does not help
+   when a low threshold or occlusion tolerance lets many positions through in
+   aggregate. Measured on the occlusion benchmark (2534 templates, 50 %
+   tolerance, threshold 30): **9548 ms → 1021 ms** per find at K = 512 with the
+   same 8/8 recall and the same scores. Choose K with margin over the worst
+   coarse rank you can produce — 512 covers a worst observed rank of 138;
+   very low thresholds on cluttered scenes want a larger K. Off by default, so
+   results are unchanged unless you ask for it.
+6. **Memory**: per-thread scratch buffers are **reused between calls**, so the working
    set stays flat instead of churning the heap per frame. Measured on the test scene
    (600×473): 39 MB for the harness with one model set, **38 → 38 MB** across a
    4-worker × 100-find soak, **39 → 39 MB** across 200 sequential finds. With ICP
@@ -653,6 +664,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_score_relax(h, factor)` | relax the coarse-level gate only, 0.3–1.0, default 1.0 |
 | `shm_set_auto_contrast(h, on)` | derive gradient thresholds from the template at training time |
 | `shm_set_max_candidates(h, K)` | keep only the K best candidates per template in the funnel; 0 = unlimited (default). Speeds up wide-angle / low-threshold searches (measured: full-rotation F435 283→83 ms at K=16) |
+| `shm_set_max_candidates_global(h, K)` | keep only the K best coarse candidates across **all** templates before full-resolution refinement; 0 = unlimited (default). Bounds the aggregate flood (occlusion / very low thresholds): measured 9548→1021 ms at K=512 on the occlusion benchmark, recall unchanged |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).

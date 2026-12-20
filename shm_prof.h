@@ -40,7 +40,7 @@ struct A
 inline A pyrdown, grad, quant, lm;          // scene preprocessing, per stage
 inline A l0_grad, l0_quant, l0_lm;          // level-0 patch build stages
 inline A coarse, coarse_sim, coarse_scan;   // phase 1 (scan timers are CPU time)
-inline A cap, inter, l0build, l0ref, sortfin;
+inline A cap, gcap, inter, l0build, l0ref, sortfin;
 inline A match_total, finds;
 inline A cnt_coarse_hits, cnt_l0_cands;
 // shm_find() phases (shm_api.cpp)

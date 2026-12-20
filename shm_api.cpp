@@ -58,6 +58,7 @@ struct Instance
     float max_deformation = 3.0f; // ICP correspondence cap, px (see shm_set_max_deformation)
     bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
+    int max_cands_global = 0;     // global candidate budget; 0 = unlimited (see shm_set_max_candidates_global)
     int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
     int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
@@ -1206,6 +1207,34 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_tem
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t k)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_max_candidates_global: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (k < 0)
+        {
+            set_error("shm_set_max_candidates_global: k must be >= 0 (0 = unlimited)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->max_cands_global = k;
+        inst->det.setMaxCandidatesGlobal(inst->max_cands_global);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_max_candidates_global: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_set_verify_ncc(ShmHandle handle, int32_t enable,
                                            float min_ncc, int32_t rescore)
 {
@@ -2004,6 +2033,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
+        inst->det.setMaxCandidatesGlobal(inst->max_cands_global);
         inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
         // Occlusion is a search-time knob (not stored in the file), but the pad
         // bookkeeping lives in the API while the score budget lives in the
@@ -2132,6 +2162,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         inst->det.setRefineMode(inst->refine_mode);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
+        inst->det.setMaxCandidatesGlobal(inst->max_cands_global);
         inst->det.setFeatureSensitivity(inst->feat_strong, inst->feat_nms);
         inst->det.setOcclusion(inst->occlusion); // see shm_load: budget lives in the detector
         inst->classes.clear();
@@ -3109,7 +3140,7 @@ SHM_EXPORT void SHM_CALL shm_profile_reset(void)
     pyrdown.clear(); grad.clear(); quant.clear(); lm.clear();
     l0_grad.clear(); l0_quant.clear(); l0_lm.clear();
     coarse.clear(); coarse_sim.clear(); coarse_scan.clear();
-    cap.clear(); inter.clear(); l0build.clear(); l0ref.clear(); sortfin.clear();
+    cap.clear(); gcap.clear(); inter.clear(); l0build.clear(); l0ref.clear(); sortfin.clear();
     match_total.clear(); finds.clear();
     cnt_coarse_hits.clear(); cnt_l0_cands.clear();
     api_match.clear(); api_nms.clear(); api_icp.clear(); api_verify.clear(); api_total.clear();
@@ -3136,6 +3167,7 @@ SHM_EXPORT void SHM_CALL shm_profile_dump(void)
     printf("    phase1 coarse       %8.2f us   [sim %7.2f scan %7.2f]\n",
            coarse.get() * us / f, coarse_sim.get() * us / f, coarse_scan.get() * us / f);
     printf("    cap K               %8.2f us\n", cap.get() * us / f);
+    printf("    global budget K     %8.2f us\n", gcap.get() * us / f);
     printf("    phase2 inter-ref    %8.2f us\n", inter.get() * us / f);
     printf("    phase3 l0 build     %8.2f us   [grad %7.2f quant %7.2f lm %7.2f]\n",
            l0build.get() * us / f, l0_grad.get() * us / f, l0_quant.get() * us / f, l0_lm.get() * us / f);

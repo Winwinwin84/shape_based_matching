@@ -289,6 +289,31 @@ public:
     void setMaxCandidatesPerTemplate(int k) { max_cands_per_template_ = k < 0 ? 0 : k; }
 
     /**
+     * \brief Global candidate budget (opt-in, default 0 = unlimited = bit-identical).
+     *
+     * After the per-template caps, keep only the K highest-scoring coarse
+     * candidates across ALL templates (all angle/scale variants together) and
+     * refine only those. The per-template cap bounds each variant's flood but
+     * not the total: under occlusion the reduced score denominator lets
+     * millions of positions through the coarse gate in aggregate (measured
+     * 1.57 M level-0 candidates at Pattern03 50%/thr 30), and level-0 refine
+     * is 62% of the find time. This is the lever that bounds that total.
+     *
+     * Determinism: the kept set is defined by a strict total order
+     * (score descending, then group index, then raster index), so it is
+     * independent of the selection algorithm and of thread scheduling; the
+     * survivors keep their per-group raster order for every later phase.
+     *
+     * Risk: a true match whose coarse score is outside the global top-K is
+     * dropped before refinement. Measured recall-vs-K on Pattern03 (all 8
+     * scenes, 50% occlusion, thr 30): the ground-truth pose's coarse rank is
+     * 0-1 in 7 scenes and 138 in the hardest (72.8% occluded), so K = 512
+     * carries a 3.7x margin over the worst observed rank. See
+     * docs/review/experiments/002_candidate_flood_profile.md.
+     */
+    void setMaxCandidatesGlobal(int k) { max_cands_global_ = k < 0 ? 0 : k; }
+
+    /**
      * \brief Occlusion tolerance (opt-in, default 0 = bit-identical behavior).
      *
      * Up to this percent of the model's features may be missing (hidden by
@@ -364,6 +389,7 @@ protected:
     int refine_mode_ = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
     float coarse_score_factor_ = 1.0f;
     int max_cands_per_template_ = 0; // 0 = unlimited (see setMaxCandidatesPerTemplate)
+    int max_cands_global_ = 0;       // 0 = unlimited (see setMaxCandidatesGlobal)
     int occlusion_ = 0; // occlusion tolerance percent (see setOcclusion)
 
     // Score denominator with occlusion tolerance: the raw sum is divided by

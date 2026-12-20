@@ -418,6 +418,34 @@ SHM_EXPORT int SHM_CALL shm_set_feature_sensitivity(ShmHandle handle,
 SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_template);
 
 /*
+ * Global candidate budget across ALL templates (opt-in runtime knob; K = 0
+ * default = unlimited = bit-identical behaviour). The per-template cap bounds
+ * each angle/scale variant's candidate flood but not the total: with
+ * shm_set_occlusion the reduced score denominator lets millions of positions
+ * through the coarse gate in aggregate (measured 1.57 M level-0 candidates on
+ * a 3060-variant model), and level-0 refinement then dominates the find
+ * (62% of runtime). This knob keeps only the K highest-scoring coarse
+ * candidates across all variants combined; refinement and the verify gates
+ * then see at most K candidates.
+ *
+ * Determinism: the kept set is defined by a strict total order (score, then
+ * template group, then raster position), so results depend on neither the
+ * selection algorithm nor thread scheduling, and concurrent shm_find calls
+ * stay bit-identical to single-threaded ones.
+ *
+ * Risk: a true match whose coarse score falls outside the global top-K is
+ * dropped before refinement. Measured recall-vs-K on the Pattern03 occlusion
+ * set (8 scenes, 50% tolerance, thr 30): the true pose's coarse rank is 0-1
+ * in 7 scenes and 138 in the hardest (72.8% occluded) -> K = 512 carries a
+ * 3.7x margin over the worst observed rank while cutting the level-0 flood
+ * ~3000x. Lower K trades recall for time; raise it for very low thresholds.
+ * K >= 0. Last call wins; per-instance, not stored in the model file;
+ * callable any time. Applies after shm_set_max_candidates (per-template caps
+ * first, then the global budget on the survivors).
+ */
+SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t k);
+
+/*
  * Opt-in normalized-correlation verification of the returned poses (opt-in;
  * default off = bit-identical behaviour). After refinement, each candidate
  * pose is re-checked by sampling the scene onto the template grid at that

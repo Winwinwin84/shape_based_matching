@@ -47,6 +47,9 @@ static int profile_occl(int pct, float threshold, int reps, const char *scene = 
     shm_set_max_candidates(h, 512);
     shm_set_auto_contrast(h, 1);
     if (shm_set_occlusion(h, pct) != SHM_OK) { std::printf("set_occlusion failed\n"); return 1; }
+    // P1.3 measurement knob: SHM_GLOBAL_K=<K> applies the global candidate budget.
+    if (const char *gk = std::getenv("SHM_GLOBAL_K"))
+        shm_set_max_candidates_global(h, std::atoi(gk));
     // No pair gate: the Pattern03 operating point runs without it. The gate
     // combined with the occlusion flood is pathological (every unsuppressed
     // candidate pays the gate warp; see SHM_STATUS occlusion findings).

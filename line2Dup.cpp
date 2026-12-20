@@ -1941,6 +1941,63 @@ std::vector<Match> Detector::match(Mat source, float threshold,
         });
     }
 
+    // ---- Global candidate budget (opt-in, see setMaxCandidatesGlobal): keep
+    // only the K highest-scoring coarse candidates across ALL templates. The
+    // per-template caps bound each variant's flood but not the total; under
+    // occlusion the reduced denominator lets millions through in aggregate
+    // and level-0 refine (62% of find time) pays for all of them.
+    // Determinism: strict total order (score desc, group, raster index) makes
+    // the kept set independent of the selection algorithm and of thread
+    // scheduling; survivors keep their per-group raster order downstream.
+    if (max_cands_global_ > 0)
+    {
+        PROF(t_gcap, gcap);
+        size_t off_acc = 0;
+        std::vector<size_t> off(groups.size() + 1, 0);
+        for (size_t gi = 0; gi < groups.size(); ++gi)
+        {
+            off_acc += groups[gi].cands.size();
+            off[gi + 1] = off_acc;
+        }
+        if (off_acc > static_cast<size_t>(max_cands_global_))
+        {
+            struct Glob { float score; int gi; int ci; };
+            std::vector<Glob> all;
+            all.reserve(off_acc);
+            for (size_t gi = 0; gi < groups.size(); ++gi)
+            {
+                const std::vector<Match> &cands = groups[gi].cands;
+                for (size_t ci = 0; ci < cands.size(); ++ci)
+                    all.push_back(Glob{cands[ci].similarity, static_cast<int>(gi),
+                                       static_cast<int>(ci)});
+            }
+            const size_t K = static_cast<size_t>(max_cands_global_);
+            const auto cmp = [](const Glob &a, const Glob &b)
+            {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.gi != b.gi) return a.gi < b.gi;
+                return a.ci < b.ci;
+            };
+            // nth_element + sort of the top-K: same result set as a full sort
+            // under the strict total order, at O(n) + O(K log K).
+            std::nth_element(all.begin(), all.begin() + K, all.end(), cmp);
+            std::sort(all.begin(), all.begin() + K, cmp);
+            std::vector<unsigned char> keep(off_acc, 0);
+            for (size_t k = 0; k < K; ++k)
+                keep[off[all[k].gi] + all[k].ci] = 1;
+            for (size_t gi = 0; gi < groups.size(); ++gi)
+            {
+                std::vector<Match> &cands = groups[gi].cands;
+                const unsigned char *kp = keep.data() + off[gi];
+                size_t w = 0;
+                for (size_t ci = 0; ci < cands.size(); ++ci)
+                    if (kp[ci])
+                        cands[w++] = std::move(cands[ci]);
+                cands.resize(w);
+            }
+        }
+    }
+
     // ---- Phase 2: intermediate pyramid refinement (global linear memories)
     // (refineIntermediate only updates and filters candidates, so a group that
     // was capped above can never exceed the cap again - no second cap needed.)
