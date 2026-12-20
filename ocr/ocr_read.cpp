@@ -60,6 +60,141 @@ bool crop_line(const cv::Mat &img, const Config &cfg, const float quad[8], cv::M
     *rw_out = rw_rec;
     return true;
 }
+
+/* Upright-warp a quad and return its smoothed ink row profile (for split). */
+void quad_ink_profile(const cv::Mat &img, const float q[8], cv::Mat &up,
+                      std::vector<double> &prof)
+{
+    float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]), std::hypot(q[4] - q[6], q[5] - q[7]));
+    float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]), std::hypot(q[2] - q[4], q[3] - q[5]));
+    int W = std::max(4, (int) std::lround(bw)), H = std::max(4, (int) std::lround(bh));
+    cv::Point2f src[4] {{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}};
+    cv::Point2f dst[4] {{0, 0}, {(float) W, 0}, {(float) W, (float) H}, {0, (float) H}};
+    cv::warpPerspective(img, up, cv::getPerspectiveTransform(src, dst), cv::Size(W, H));
+    cv::Mat g, th;
+    cv::cvtColor(up, g, cv::COLOR_BGR2GRAY);
+    cv::threshold(g, th, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    if (cv::countNonZero(th) > (int) (th.total() / 2)) // white = background -> invert
+        th = 255 - th;
+    std::vector<double> raw(H, 0.0);
+    for (int y = 0; y < H; y++)
+        raw[y] = cv::countNonZero(th.row(y));
+    prof.assign(H, 0.0);
+    for (int y = 0; y < H; y++)
+    {
+        double s = 0.0;
+        int n = 0;
+        for (int d = -1; d <= 1; d++)
+        {
+            int yy = y + d;
+            if (yy >= 0 && yy < H)
+                s += raw[yy], n++;
+        }
+        prof[y] = s / n;
+    }
+}
+
+/* Count ink runs in a smoothed row profile: ink segments above thr_frac of the
+ * peak, separated by gaps of >= max(2, H/25) rows whose floor also dips below
+ * depth_frac of the peak. Dot-matrix glyphs have shallow intra-glyph gaps;
+ * the depth requirement keeps them from counting as line breaks. */
+int count_ink_runs(const std::vector<double> &prof, double thr_frac, double depth_frac)
+{
+    const int H = (int) prof.size();
+    double peak = 0.0;
+    for (double v : prof)
+        peak = std::max(peak, v);
+    if (peak <= 0.0)
+        return 1;
+    const double thr = thr_frac * peak;
+    const int min_valley = std::max(2, H / 25);
+    std::vector<std::pair<int, int>> segs; /* ink segments [first,last] */
+    int start = -1, end = -1, below = 0;
+    for (int y = 0; y < H; y++)
+    {
+        if (prof[y] > thr)
+        {
+            if (start < 0)
+                start = y;
+            end = y;
+            below = 0;
+        }
+        else if (++below >= min_valley && start >= 0)
+        {
+            segs.push_back({start, end});
+            start = -1;
+        }
+    }
+    if (start >= 0)
+        segs.push_back({start, end});
+    if (segs.empty())
+        return 1;
+    int runs = 1;
+    for (size_t i = 1; i < segs.size(); i++)
+    {
+        double vmin = peak;
+        for (int y = segs[i - 1].second; y <= segs[i].first; y++)
+            vmin = std::min(vmin, prof[y]);
+        if (vmin < depth_frac * peak)
+            runs++;
+    }
+    return std::max(1, runs);
+}
+
+/* Split a quad into horizontal line bands at ink valleys. exp_h is the expected
+ * single-line height (0 = unknown, fall back to aspect ratio). Returns the box
+ * unchanged when it is not a merged multi-line box. */
+void split_quad_bands(const cv::Mat &img, const float q[8], float exp_h,
+                      std::vector<std::array<float, 8>> &out)
+{
+    cv::Mat up;
+    std::vector<double> prof;
+    quad_ink_profile(img, q, up, prof);
+    const int H = up.rows, W = up.cols;
+    const int k_runs = count_ink_runs(prof, 0.45, 0.20);
+    int k = 0;
+    if (exp_h > 8.0f && H >= 1.6f * exp_h)
+        k = std::max(2, (int) std::lround(H / exp_h));
+    else if (exp_h <= 8.0f && k_runs >= 2 && H >= 2 * k_runs * 12)
+        k = std::min(4, k_runs); /* no single-line reference: count deep ink valleys */
+    else if (exp_h <= 8.0f && H > W) // legacy fallback: taller-than-wide box = 2 lines
+        k = 2;
+    std::array<float, 8> whole {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
+    if (k < 2)
+    {
+        out.push_back(whole);
+        return;
+    }
+    std::vector<int> cuts {0};
+    for (int j = 1; j < k; j++)
+    {
+        int c0 = j * H / k;
+        int lo = std::max(1, c0 - H / (2 * k)), hi = std::min(H - 1, c0 + H / (2 * k));
+        int best = lo;
+        for (int y = lo; y < hi; y++)
+            if (prof[y] < prof[best])
+                best = y;
+        cuts.push_back(best);
+    }
+    cuts.push_back(H);
+    auto lerp = [](float ax, float ay, float bx, float by, float f) {
+        return std::array<float, 2> {ax + f * (bx - ax), ay + f * (by - ay)};
+    };
+    for (size_t i = 0; i + 1 < cuts.size(); i++)
+    {
+        int a = cuts[i], b = cuts[i + 1];
+        if (b - a < 12)
+            continue;
+        float f0 = (float) a / H, f1 = (float) b / H;
+        auto TL = lerp(q[0], q[1], q[6], q[7], f0);
+        auto TR = lerp(q[2], q[3], q[4], q[5], f0);
+        auto BR = lerp(q[2], q[3], q[4], q[5], f1);
+        auto BL = lerp(q[0], q[1], q[6], q[7], f1);
+        out.push_back({TL[0], TL[1], TR[0], TR[1], BR[0], BR[1], BL[0], BL[1]});
+    }
+    if (out.empty())
+        out.push_back(whole);
+}
 } // namespace
 
 std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
@@ -122,6 +257,18 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         if (ok && v)
             cfg.rec_w_max = (int32_t) v;
         v = 0;
+        ok = ok && get_num("rec_pad", v);
+        if (ok && v)
+            cfg.rec_pad = (int32_t) v;
+        v = 0;
+        ok = ok && get_num("rec_tail_trim", v);
+        if (ok && v)
+            cfg.rec_tail_trim = (float) v;
+        v = 0;
+        ok = ok && get_num("rec_verify_margin", v);
+        if (ok && v)
+            cfg.rec_verify_margin = (float) v;
+        v = 0;
         ok = ok && get_num("box_thresh", v);
         if (ok && v)
             cfg.box_thresh = (float) v;
@@ -136,6 +283,13 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
             else if (j && j->is_number())
                 cfg.rec_probs = j->number != 0;
         }
+        {
+            const shm_ai::Json *j = oc->find("split_lines");
+            if (j && j->is_bool())
+                cfg.split_lines = j->boolean;
+            else if (j && j->is_number())
+                cfg.split_lines = j->number != 0;
+        }
         if (!ok)
             return fail("ocr config: bad type for a key");
     }
@@ -144,6 +298,12 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         return fail("ocr config: charset missing or empty");
     if (cfg.max_side < 64 || cfg.rec_h < 16 || cfg.rec_w_max < cfg.rec_h)
         return fail("ocr config: out-of-range sizes");
+    if (cfg.rec_pad < 0 || cfg.rec_pad > 128)
+        return fail("ocr config: rec_pad out of range");
+    if (cfg.rec_tail_trim < 0.0f || cfg.rec_tail_trim > 1.0f)
+        return fail("ocr config: rec_tail_trim out of range");
+    if (cfg.rec_verify_margin < 0.0f || cfg.rec_verify_margin > 20.0f)
+        return fail("ocr config: rec_verify_margin out of range");
 
     std::string e;
     eng->det_ = shm_ai::Model::get_or_load(pkg.resolve_file(cfg.det_file), sp, &e);
@@ -165,9 +325,15 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
     return std::shared_ptr<const Engine>(std::move(eng));
 }
 
-bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const
+bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
+                  std::vector<std::vector<float>> *logits,
+                  std::vector<std::array<int, 2>> *dims) const
 {
     out.clear();
+    if (logits)
+        logits->clear();
+    if (dims)
+        dims->clear();
     auto fail = [&](const std::string &m) -> bool {
         if (err)
             *err = m;
@@ -189,13 +355,18 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     cv::Mat resized;
     cv::resize(img, resized, cv::Size(rw, rh));
     std::vector<float> blob((size_t) 3 * rh * rw);
-    for (int y = 0; y < rh; y++)
-        for (int x = 0; x < rw; x++)
+    /* planar fill via row pointers (same float ops as before, vectorizable) */
+    for (int c = 0; c < 3; c++)
+    {
+        float *dst = blob.data() + (size_t) c * rh * rw;
+        for (int y = 0; y < rh; y++)
         {
-            const cv::Vec3b &px = resized.at<cv::Vec3b>(y, x);
-            for (int c = 0; c < 3; c++)
-                blob[(size_t) c * rh * rw + (size_t) y * rw + x] = (px[c] / 255.0f - 0.5f) / 0.5f;
+            const cv::Vec3b *src = resized.ptr<cv::Vec3b>(y);
+            float *drow = dst + (size_t) y * rw;
+            for (int x = 0; x < rw; x++)
+                drow[x] = (src[x][c] / 255.0f - 0.5f) / 0.5f;
         }
+    }
     std::vector<shm_ai::Tensor> ins {shm_ai::Tensor::floats(cfg_.det_input, {1, 3, rh, rw}, blob)};
     std::vector<shm_ai::Tensor> outs;
     if (!det_->run(ins, outs, err))
@@ -255,6 +426,41 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
     std::sort(boxes.begin(), boxes.end(),
               [](const auto &a, const auto &b) { return a.first < b.first; });
 
+    /* ---- optional line-split stage (merged multi-line boxes) ---- */
+    if (cfg_.split_lines && boxes.size() >= 1)
+    {
+        /* expected single-line height = median height of clearly-wide boxes.
+         * Boxes below 32 px are tray clutter / noise at this scale and would
+         * poison the prior (a 27 px noise line split a 220 px 2-line marking
+         * into 8 bands), so they do not contribute. */
+        std::vector<float> hs;
+        for (const auto &e : boxes)
+        {
+            const float *q = e.second.data();
+            float bw = std::max(std::hypot(q[2] - q[0], q[3] - q[1]),
+                                std::hypot(q[4] - q[6], q[5] - q[7]));
+            float bh = std::max(std::hypot(q[6] - q[0], q[7] - q[1]),
+                                std::hypot(q[2] - q[4], q[3] - q[5]));
+            if (bw > 1.3f * bh && bh >= 32.0f)
+                hs.push_back(bh);
+        }
+        float exp_h = 0.0f;
+        if (!hs.empty())
+        {
+            std::sort(hs.begin(), hs.end());
+            exp_h = hs[hs.size() / 2];
+        }
+        std::vector<std::pair<float, std::array<float, 8>>> split_boxes;
+        for (const auto &e : boxes)
+        {
+            std::vector<std::array<float, 8>> subs;
+            split_quad_bands(img, e.second.data(), exp_h, subs);
+            for (auto &s : subs)
+                split_boxes.emplace_back(e.first, s);
+        }
+        boxes.swap(split_boxes);
+    }
+
     /* ---- recognition stage ---- */
     for (auto &entry : boxes)
     {
@@ -280,6 +486,8 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
         Line line;
         double conf_sum = 0.0;
         int emitted = 0, prev = -1;
+        std::vector<double> probs; /* per-emitted-char prob (for rec_tail_trim) */
+        std::vector<char> chars;   /* emitted char, 0 when not in charset */
         for (int t = 0; t < T; t++)
         {
             const float *row = lg.data() + (size_t) t * NC;
@@ -290,8 +498,9 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
                     bestv = row[c], best = c;
             if (best != prev && best != 0)
             {
+                double prob;
                 if (cfg_.rec_probs)
-                    conf_sum += row[best];
+                    prob = row[best];
                 else
                 {
                     double mx = -1e30;
@@ -300,20 +509,46 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) 
                     double sum = 0.0;
                     for (int c = 0; c < NC; c++)
                         sum += std::exp(row[c] - mx);
-                    conf_sum += std::exp(row[best] - mx) / sum;
+                    prob = std::exp(row[best] - mx) / sum;
                 }
+                conf_sum += prob;
                 emitted++;
+                probs.push_back(prob);
                 size_t ci = (size_t) best - 1;
-                if (ci < cfg_.charset.size())
-                    line.text.push_back(cfg_.charset[ci]);
+                const char ch = ci < cfg_.charset.size() ? cfg_.charset[ci] : 0;
+                chars.push_back(ch);
+                if (ch)
+                    line.text.push_back(ch);
             }
             prev = best;
         }
         if (emitted == 0)
             continue;
+        /* optional phantom-tail trim (manifest rec_tail_trim): the CRNN hallucinates
+         * a trailing char when the last glyph sits at the crop edge; those emissions
+         * carry low probability, so drop trailing chars below the threshold, always
+         * keeping >= 1 char. */
+        if (cfg_.rec_tail_trim > 0.0f)
+        {
+            while (probs.size() > 1 && probs.back() < (double) cfg_.rec_tail_trim)
+            {
+                if (chars.back())
+                    line.text.pop_back();
+                probs.pop_back();
+                chars.pop_back();
+            }
+            conf_sum = 0.0;
+            for (double p : probs)
+                conf_sum += p;
+            emitted = (int) probs.size();
+        }
         line.conf = (float) (conf_sum / emitted);
         std::memcpy(line.quad, q, sizeof(line.quad));
         out.push_back(std::move(line));
+        if (logits)
+            logits->push_back(std::move(lg));
+        if (dims)
+            dims->push_back({T, NC});
     }
     return true;
 }
@@ -336,17 +571,27 @@ bool Engine::rec_logits(const cv::Mat &bgr, const float quad[8], std::vector<flo
     if (!crop_line(img, cfg_, quad, crop, &rw_rec, err))
         return false;
 
-    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_rec);
-    for (int y = 0; y < cfg_.rec_h; y++)
-        for (int x = 0; x < rw_rec; x++)
+    /* optional trailing black padding (manifest rec_pad): the CRNN emits phantom
+     * tail characters when the last glyph sits at the blob edge; training strips
+     * always carry black bucket-padding, so replicate >= rec_pad px of it. */
+    int rw_pad = rw_rec;
+    if (cfg_.rec_pad > 0)
+        rw_pad = std::min(cfg_.rec_w_max, (rw_rec + cfg_.rec_pad + 7) / 8 * 8);
+
+    std::vector<float> rblob((size_t) 3 * cfg_.rec_h * rw_pad, -1.0f); // black = -1 normalized
+    for (int c = 0; c < 3; c++)
+    {
+        float *dst = rblob.data() + (size_t) c * cfg_.rec_h * rw_pad;
+        for (int y = 0; y < cfg_.rec_h; y++)
         {
-            const cv::Vec3b &px = crop.at<cv::Vec3b>(y, x);
-            for (int c = 0; c < 3; c++)
-                rblob[(size_t) c * cfg_.rec_h * rw_rec + (size_t) y * rw_rec + x] =
-                    (px[c] / 255.0f - 0.5f) / 0.5f;
+            const cv::Vec3b *src = crop.ptr<cv::Vec3b>(y);
+            float *drow = dst + (size_t) y * rw_pad;
+            for (int x = 0; x < rw_rec; x++)
+                drow[x] = (src[x][c] / 255.0f - 0.5f) / 0.5f;
         }
+    }
     std::vector<shm_ai::Tensor> rins {
-        shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_rec}, rblob)};
+        shm_ai::Tensor::floats(cfg_.rec_input, {1, 3, cfg_.rec_h, rw_pad}, rblob)};
     std::vector<shm_ai::Tensor> routs;
     if (!rec_->run(rins, routs, err))
         return false;

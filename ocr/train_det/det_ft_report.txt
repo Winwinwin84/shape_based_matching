@@ -1,0 +1,7 @@
+B4 text-line detector training report
+generated_by=ocr/train_det/train_det.py epochs=15 batch=8 lr=0.0002 seed=11
+model=textdet_ft.onnx bytes=695077 sha256=f11e459e7acf6381b1e01fdf06d753bf181354012892af6939ab2a31af52ce72
+train_images=1995 val_images=300 (disjoint seeds => unseen text/fonts)
+train_seconds=2606
+box recall@IoU0.5 = 0.8147  precision = 0.9494  mean IoU = 0.6838
+per-difficulty (recall, precision): easy: 1.000/1.000, hard: 0.513/0.861, medium: 0.900/0.939

@@ -39,6 +39,14 @@ def main():
     ap.add_argument("--rec-input", default="input")
     ap.add_argument("--rec-output", default="logits")
     ap.add_argument("--rec-h", type=int, default=48)
+    ap.add_argument("--rec-pad", type=int, default=0,
+                    help="trailing black px the recognizer gets after the last glyph "
+                         "(0 = legacy crop-to-box; 32 recommended for chiprec models)")
+    ap.add_argument("--rec-tail-trim", type=float, default=0.0,
+                    help="drop trailing emitted chars whose emission prob < this "
+                         "(0 = legacy; 0.5 recommended for dot-matrix CRNN)")
+    ap.add_argument("--split-lines", action="store_true",
+                    help="enable the merged-multi-line split stage at runtime")
     ap.add_argument("--charset", default=None,
                     help="override charset; @file reads one character per line")
     ap.add_argument("--rec-probs", action="store_true",
@@ -85,6 +93,9 @@ def main():
                 "rec_probs": args.rec_probs,
                 "rec_h": args.rec_h,
                 "rec_w_max": 320,
+                "rec_pad": args.rec_pad,
+                "rec_tail_trim": args.rec_tail_trim,
+                "split_lines": args.split_lines,
                 "charset": charset,
                 "embed_file": "ocv_embed.onnx" if args.embed else "",
             }

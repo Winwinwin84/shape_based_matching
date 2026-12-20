@@ -18,6 +18,12 @@ INPUT = 320
 STRIDE = 4
 
 
+def set_input(n):
+    """Override the training/eval input side (must be a multiple of 16)."""
+    global INPUT
+    INPUT = n
+
+
 def load_rows(ann_path):
     rows = []
     with open(ann_path, encoding="utf-8") as f:

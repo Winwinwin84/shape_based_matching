@@ -23,6 +23,7 @@
 #include <opencv2/core.hpp>
 
 #include <memory>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,7 @@ struct Config
     int32_t min_box_px = 6;      /* ignore boxes with a side below this (px) */
     float box_thresh = 0.60f;    /* mean-prob filter on the box interior (PP-OCR style) */
     float unclip = 1.6f;         /* rect growth d = unclip * area / perimeter */
+    bool split_lines = false;    /* split merged multi-line boxes at ink valleys */
 
     /* rec stage */
     std::string rec_file = "chiprec.onnx";
@@ -54,6 +56,18 @@ struct Config
     bool rec_probs = false;      /* true = rec output is already softmax probs (PP-OCR) */
     int32_t rec_h = 48;
     int32_t rec_w_max = 320;
+    int32_t rec_pad = 0;         /* trailing black px appended before rec (0 = legacy);
+                                    the CRNN emits phantom tail chars when the strip
+                                    has < ~8 px of black context after the last glyph */
+    float rec_tail_trim = 0.0f;  /* 0 = legacy; >0 = drop trailing emitted chars whose
+                                    emission prob < this (phantom-tail suppression,
+                                    keeps >= 1 char) */
+    float rec_verify_margin = 0.0f;
+                                 /* 0 = legacy verify scoring (mean-position only);
+                                    >0 = a constrained-decode PASS additionally requires the
+                                    CTC posterior margin log P(expected|strip) -
+                                    log P(free reading|strip) >= -this (nats). Kills
+                                    near-miss false-PASS (real_results.md sec 14). */
     std::string charset;         /* class i>=1 -> charset[i-1] */
 
     /* optional B13 line-embedding stage (template OCV) */
@@ -74,7 +88,18 @@ public:
 
     /* bgr: 8-bit 3-channel source image (grayscale may be split3-replicated).
      * Fills lines sorted top->bottom, left->right. Clears out first. */
-    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const;
+    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err) const
+    {
+        return read(bgr, out, err, nullptr, nullptr);
+    }
+
+    /* Overload also returning the raw CTC logits per emitted line (row-major
+     * T x NC) and their dims, aligned with `out`. Lets the B12 verifier reuse
+     * the recognition run instead of re-running rec on the best quad.
+     * Pass nullptr for either to skip. */
+    bool read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
+              std::vector<std::vector<float>> *logits,
+              std::vector<std::array<int, 2>> *dims) const;
 
     /* Recognition stage only: perspective-crop quad (TL,TR,BR,BL px) to the
      * rec input, run the CTC model, return raw logits [T*NC] with dims.

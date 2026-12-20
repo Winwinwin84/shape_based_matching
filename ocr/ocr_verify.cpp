@@ -50,16 +50,14 @@ void softmax_row(const float *row, int nc, std::vector<float> &out, bool already
 }
 
 /* Constrained CTC beam: force emission of exactly the pattern characters.
- * Returns true and fills text + mean per-position similarity when a full
- * path exists (k == L). text is empty (true) when no path fits in T steps. */
-bool constrained_decode(const Engine &eng, const cv::Mat &bgr, const float quad[8],
+ * Operates on precomputed rec logits (row-major T x NC) so the caller can
+ * reuse the recognition run from read(). Returns true and fills text + mean
+ * per-position similarity when a full path exists (k == L). text is empty
+ * (true) when no path fits in T steps. */
+bool constrained_decode(const Engine &eng, const std::vector<float> &lg, int T, int NC,
                         const Pattern &pat, const std::string &charset, int beam_width,
-                        std::string &text, float &mean_pos, std::string *err)
+                        std::string &text, float &mean_pos)
 {
-    std::vector<float> lg;
-    int T = 0, NC = 0;
-    if (!eng.rec_logits(bgr, quad, lg, &T, &NC, err))
-        return false;
     const int L = (int) pat.elems.size();
     text.clear();
     mean_pos = 0.0f;
@@ -147,6 +145,123 @@ bool constrained_decode(const Engine &eng, const cv::Mat &bgr, const float quad[
     return true;
 }
 
+/* ---- P0.2: CTC posterior margin (manifest key rec_verify_margin) ----
+ *
+ * mean_pos above is the mean emission prob along the BEST forced path: one
+ * confidently-wrong glyph is diluted by correct neighbours, and the forced
+ * path can blank-skip a disagreeing glyph, so a near-miss expected string
+ * (one edit from what the image really says) can score >0.9. Measured:
+ * 663/6889 false PASS at 0.72 (real_results.md sec 14).
+ *
+ * The principled quantity is the CTC posterior log P(labels | emissions),
+ * summed over ALL alignments by the forward algorithm. The competitor is the
+ * strip's own free (greedy) reading: if the image really reads X, any mutated
+ * Y has log P(Y) < log P(X), so requiring
+ *     log P(expected) - log P(greedy) >= -delta
+ * rejects every near-miss while leaving true positives untouched: expected ==
+ * greedy gives margin 0, and on a noisy strip whose truth is expected,
+ * blanking a low-prob glyph beats emitting it, so P(expected) >= P(noise).
+ */
+double lae(double a, double b) /* log-add-exp with -1e300 = -inf sentinel */
+{
+    if (a < -1e299)
+        return b;
+    if (b < -1e299)
+        return a;
+    const double m = std::max(a, b);
+    return m + std::log(std::exp(a - m) + std::exp(b - m));
+}
+
+double lse_sub(double tot, double x) /* log(exp(tot)-exp(x)), x <= tot */
+{
+    if (x < -1e299)
+        return tot;
+    const double d = x - tot; /* <= 0 */
+    if (d > -1e-12)
+        return -1e300;
+    return tot + std::log(-std::expm1(d));
+}
+
+/* log P(label sequence | emissions) under CTC, summed over all alignments.
+ * Position k of the sequence accepts the classes allowed[k] (class ids >= 1);
+ * DP states are (k, last) with last = class emitted at the previous timestep
+ * (0 = blank). Returns -1e300 when no alignment exists. */
+double ctc_forward_logprob(const Engine &eng, const std::vector<float> &lg, int T, int NC,
+                           const std::vector<std::vector<int>> &allowed)
+{
+    const int L = (int)allowed.size();
+    std::vector<float> probs;
+    std::vector<double> alpha((size_t)(L + 1) * NC, -1e300), nxt((size_t)(L + 1) * NC);
+    alpha[0] = 0.0; /* state (k=0, last=blank) */
+    for (int t = 0; t < T; t++)
+    {
+        softmax_row(lg.data() + (size_t)t * NC, NC, probs, eng.config().rec_probs);
+        std::fill(nxt.begin(), nxt.end(), -1e300);
+        const double lp0 = std::log((double)probs[0] + 1e-12);
+        for (int k = 0; k <= L; k++)
+        {
+            const double *a = alpha.data() + (size_t)k * NC;
+            double tot = -1e300;
+            for (int c = 0; c < NC; c++)
+                tot = lae(tot, a[c]);
+            if (tot < -1e299)
+                continue;
+            nxt[(size_t)k * NC] = lae(nxt[(size_t)k * NC], tot + lp0); /* blank */
+            if (k == L)
+                continue;
+            for (int c : allowed[(size_t)k])
+            {
+                const double v = lse_sub(tot, a[c]); /* sum over last != c */
+                if (v < -1e299)
+                    continue;
+                double &dst = nxt[(size_t)(k + 1) * NC + c];
+                dst = lae(dst, v + std::log((double)probs[c] + 1e-12));
+            }
+        }
+        alpha.swap(nxt);
+    }
+    double tot = -1e300;
+    for (int c = 0; c < NC; c++)
+        tot = lae(tot, alpha[(size_t)L * NC + c]);
+    return tot;
+}
+
+/* raw CTC greedy reading of the logits (class ids, no tail trim): the
+ * competitor the expected string must not be less likely than. */
+std::vector<int> greedy_classes(const Engine &eng, const std::vector<float> &lg, int T, int NC)
+{
+    std::vector<float> probs;
+    std::vector<int> out;
+    int prev = 0;
+    for (int t = 0; t < T; t++)
+    {
+        softmax_row(lg.data() + (size_t)t * NC, NC, probs, eng.config().rec_probs);
+        int best = 0;
+        float bp = probs[0];
+        for (int c = 1; c < NC; c++)
+            if (probs[c] > bp)
+                bp = probs[c], best = c;
+        if (best != 0 && best != prev)
+            out.push_back(best);
+        prev = best;
+    }
+    return out;
+}
+
+/* per-position allowed classes (charset index + 1) for a fixed-length pattern */
+std::vector<std::vector<int>> pattern_allowed(const Pattern &pat, int NC)
+{
+    std::vector<std::vector<int>> allowed;
+    for (const PatternElem &el : pat.elems)
+    {
+        allowed.emplace_back();
+        for (size_t ci = 0; ci < pat.charset.size(); ci++)
+            if (el.mask.test(ci) && (int)ci + 1 < NC)
+                allowed.back().push_back((int)ci + 1);
+    }
+    return allowed;
+}
+
 void set_str(char *dst, size_t cap, const std::string &s)
 {
     size_t n = s.size() < cap - 1 ? s.size() : cap - 1;
@@ -162,23 +277,81 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
     set_str(out.expected, sizeof(out.expected), pat.source);
 
     std::vector<Line> lines;
-    if (!eng.read(bgr, lines, err))
+    std::vector<std::vector<float>> lg_all;
+    std::vector<std::array<int, 2>> dims_all;
+    if (!eng.read(bgr, lines, err, &lg_all, &dims_all))
         return false;
 
-    auto pick_unconstrained = [&]() -> const Line * {
-        const Line *best = nullptr;
-        for (const Line &ln : lines)
-        {
-            const bool m = pattern_match(pat, ln.text);
-            if (!best || (m && !pattern_match(pat, best->text)) ||
-                (m == pattern_match(pat, best->text) && ln.conf > best->conf))
-                best = &ln;
-        }
-        return best;
-    };
+    /* Evidence is always measured AGAINST THE EXPECTED PATTERN, on the line that
+     * supports it best. The previous code selected one line by raw confidence
+     * before comparing, so on a multi-line marking a FAIL reported an unrelated
+     * line's text and score, and the constrained decode could run on the wrong
+     * strip. Per line, support = max(own confidence when its text already
+     * satisfies the pattern, constrained similarity of the pattern to its
+     * logits); a line that neither matches nor can be forced to the pattern
+     * contributes nothing. */
+    const bool use_c = opt.constrained && pat.fixed_length() && !pat.elems.empty();
+    const float margin_delta = eng.config().rec_verify_margin; /* 0 = legacy */
+    int best = -1;
+    float best_ev = -1.0f, best_c = 0.0f;
+    bool best_um = false, best_hc = false;
+    double best_mg = 0.0;
 
-    const Line *best = pick_unconstrained();
-    if (!best)
+    /* fast path: a line that already satisfies the pattern confidently decides
+     * the verdict, so no constrained decode is needed at all */
+    for (size_t i = 0; i < lines.size(); i++)
+        if (pattern_match(pat, lines[i].text) && lines[i].conf >= opt.pass_thresh)
+        {
+            best = (int) i;
+            best_ev = lines[i].conf;
+            best_um = true;
+            break;
+        }
+
+    for (int i = best >= 0 ? best + 1 : 0; i < (int) lines.size(); i++)
+    {
+        const bool um = pattern_match(pat, lines[(size_t) i].text);
+        float cs = 0.0f;
+        bool hc = false;
+        double mg = 0.0;
+        if (use_c)
+        {
+            std::string ct;
+            float mp = 0.0f;
+            if (constrained_decode(eng, lg_all[(size_t) i], dims_all[(size_t) i][0],
+                                   dims_all[(size_t) i][1], pat, eng.config().charset,
+                                   opt.beam_width, ct, mp) &&
+                !ct.empty())
+            {
+                cs = mp;
+                hc = true;
+                if (margin_delta > 0.0f)
+                {
+                    const int T = dims_all[(size_t) i][0];
+                    const int NC = dims_all[(size_t) i][1];
+                    const double lp_exp = ctc_forward_logprob(
+                        eng, lg_all[(size_t) i], T, NC, pattern_allowed(pat, NC));
+                    std::vector<std::vector<int>> g_allowed;
+                    for (int c : greedy_classes(eng, lg_all[(size_t) i], T, NC))
+                        g_allowed.push_back(std::vector<int>(1, c));
+                    const double lp_g = ctc_forward_logprob(eng, lg_all[(size_t) i], T, NC, g_allowed);
+                    mg = lp_exp - lp_g;
+                }
+            }
+        }
+        const float ev = std::max(um ? lines[(size_t) i].conf : 0.0f, cs);
+        if (ev > best_ev)
+        {
+            best_ev = ev;
+            best = i;
+            best_c = cs;
+            best_um = um;
+            best_hc = hc;
+            best_mg = mg;
+        }
+    }
+
+    if (best < 0)
     {
         out.state = SHM_VERIFY_REJECT; /* nothing readable */
         out.score = 0.0f;
@@ -188,38 +361,39 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
         return true;
     }
 
-    float u_conf = best->conf;
-    std::string u_text = best->text;
-    bool u_match = pattern_match(pat, u_text);
-
-    /* constrained evidence (fixed-length patterns only) */
-    float c_score = 0.0f;
-    bool have_c = false;
-    if (opt.constrained && pat.fixed_length() && !pat.elems.empty())
-    {
-        std::string c_text;
-        float mean_pos = 0.0f;
-        std::string cerr;
-        if (constrained_decode(eng, bgr, best->quad, pat, eng.config().charset, opt.beam_width, c_text,
-                               mean_pos, &cerr) &&
-            !c_text.empty())
-        {
-            c_score = mean_pos;
-            have_c = true;
-        }
-    }
-
-    const float evidence = std::max(u_conf, c_score);
+    const std::string u_text = lines[(size_t) best].text;
+    const float evidence = best_ev;
     set_str(out.actual, sizeof(out.actual), u_text);
     out.length = (int32_t) (pat.fixed_length() ? pat.elems.size() : u_text.size());
     out.score = evidence * 100.0f;
 
-    if (evidence < opt.reject_thresh)
-        out.state = SHM_VERIFY_REJECT; /* could not read with confidence */
-    else if (u_match || (have_c && c_score >= opt.pass_thresh))
-        out.state = evidence >= opt.pass_thresh ? SHM_VERIFY_PASS : SHM_VERIFY_REJECT;
+    /* Three distinct outcomes, kept apart on purpose:
+     *   REJECT - nothing legible enough to judge, OR the characters read as the
+     *            expected code but confidence is below pass_thresh (poor print)
+     *   FAIL   - something is legible and it is a DIFFERENT code
+     *   PASS   - legible AND supported as the expected code
+     * read_conf is the best raw recognition confidence of any line: it decides
+     * legibility only, never matching. */
+    float read_conf = 0.0f;
+    for (const Line &ln : lines)
+        read_conf = std::max(read_conf, ln.conf);
+    /* rec_verify_margin: the constrained evidence only certifies the expected
+     * text if it is at least as CTC-plausible as the strip's own free reading;
+     * a near-miss expected string loses to what the image actually says and
+     * lands in FAIL (legible, different code). The um path needs no gate: its
+     * free reading IS the expected text (margin 0 by construction). */
+    const bool margin_ok = margin_delta <= 0.0f || best_mg >= -(double)margin_delta;
+    const bool supported = (best_um && evidence >= opt.pass_thresh) ||
+                           (best_hc && best_c >= opt.pass_thresh && margin_ok);
+
+    if (read_conf < opt.reject_thresh)
+        out.state = SHM_VERIFY_REJECT; /* nothing legible enough to judge */
+    else if (supported)
+        out.state = SHM_VERIFY_PASS;
+    else if (best_um)
+        out.state = SHM_VERIFY_REJECT; /* right characters, too faint to certify */
     else
-        out.state = SHM_VERIFY_FAIL; /* clearly read, does not match */
+        out.state = SHM_VERIFY_FAIL; /* legible, different code */
 
     if (pat.fixed_length())
     {
@@ -232,8 +406,8 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
     }
     else
     {
-        out.mismatch_count = u_match ? 0 : 1;
-        out.first_mismatch = u_match ? -1 : 0;
+        out.mismatch_count = best_um ? 0 : 1;
+        out.first_mismatch = best_um ? -1 : 0;
     }
     return true;
 }
