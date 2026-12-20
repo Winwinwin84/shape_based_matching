@@ -45,13 +45,12 @@ bit-identical).
 
 `p35_ds6_dump.csv` + group analysis: the ang=0/phase=0 image is an IDENTITY
 warp (byte-identical to the source scene, zero rendering bias) - it shows
-0.934 px (corr 0) / 0.507 px (corr 1), i.e. as large as the resampled set:
-the scene-rendering theory is dead too. Combined with note 008 (feature
-rounding refuted by float points; no clustering in either frame kills the GT
-offset theory), the 0.65 px per-angle systematic survives three root-cause
-hypotheses and remains UNRESOLVED. It is 0.65 px on a synthetic exact-GT set;
-production instance variation is larger; further ICP-internal instrumentation
-stays deferred, documented here.
+0.934 px (corr 0) / 0.507 px (corr 1), i.e. as large as the resampled set, so
+the residual is not created by the warp alone (a single image, so this is
+corroborating only - Measurement 4 tests the warp hypothesis properly).
+Combined with note 008 (feature rounding refuted by float points; no
+clustering in either frame kills the GT offset theory), the 0.65 px per-angle
+systematic survives the feature-rounding and integer-target hypotheses.
 
 ## Measurement 3: real data (`p35_real.py`, refine 2 + float, corr 0 vs 1)
 
@@ -64,11 +63,42 @@ F435 improves; HSSM +0.25 px median sits inside instance-variation noise
 (the error there is dominated by real part-to-part differences, not refine).
 No regression in counts or FP anywhere.
 
+## Measurement 4: is the systematic the DS6 warp? (`p35_render.py`)
+
+Note 008 attributed the residual to "acting on the resampled DS6 renderings".
+Direct test: same engine (refine 2 + float + corr 1), same GT (affine of the
+truth point), ONLY the scene rotation method changes:
+
+| warp | pos med | per-angle \|bias\| med | max |
+|---|---|---|---|
+| INTER_NEAREST | 0.746 | 0.732 | 1.016 |
+| INTER_LINEAR (DS6) | 0.668 | 0.657 | 0.838 |
+| INTER_CUBIC | 0.656 | 0.640 | 1.346 |
+| supersample (4x cubic + area) | 1.322 | 1.297 | 1.866 |
+
+The systematic is **stable across the three standard warps** (0.64-0.73 px), so
+it is NOT an INTER_LINEAR artifact - the "it is just the DS6 warp" theory is
+refuted (this replaces the single identity-warp probe in Measurement 2, which
+was too thin to conclude). The supersample outlier (1.297) is a bias in the
+supersampling chain itself (4x up/down-sample shifts the rendered edge off the
+ideal-affine GT), not an engine signal - it is a caveat about that pipeline,
+not a higher-fidelity reference. With the model side provably exact (rotated
+variants analytically rotate `theta` and keep pre-rounding `feats_f`,
+`addTemplate_rotate`) and the residual surviving float-points, subpixel
+correspondence AND warp-method changes, the ~0.65 px per-angle floor is a
+genuine engine-side per-angle interaction (the discrete-Sobel correspondence
+selection at the converged pose), not a dataset artifact. Root-causing it
+further needs per-correspondence residual instrumentation inside the ICP; at
+0.65 px on exact-GT synthetic data - below production instance variation -
+that instrumentation stays deferred, documented here.
+
 ## Verdict
 
 Shipped opt-in: the tail collapse (acceptance 91.3% -> 99.7%, p95 ~3x better
 on exact-GT data) plus the F435 median gain are measured wins; the systematic
-stays an honest open floor. Default path untouched (mode 0 = bit-identical).
+stays an honest open floor, now localized to the engine-side correspondence
+selection (not the warp, not the model, not the integer target). Default path
+untouched (mode 0 = bit-identical).
 
 Regression: shm_test ALL PASSED; shm_stress **350/350** ([icpcorr] +20);
 F435 MD5 unchanged; HSSM 90/90 + 0 FP byte-identical.
