@@ -757,7 +757,9 @@ constrained automaton (sums over ALL alignments, not just the best path, so a
 string supported by many alignments scores higher). If the image really reads
 X, any mutated Y has lower posterior than X, so near-misses cannot certify.
 The unconstrained fast path (free reading == expected) needs no gate: margin
-is 0 by construction. Cost: two extra O(T*L) DPs per verify, microseconds.
+is 0 by construction. Cost: two extra softmax sweeps + O(T*L) DPs per
+constrained line - measured on the suite verify gate: median 21.4 -> 23.5 ms
+(+2.1 ms, ~10% of verify, dominated by det+rec anyway), p95 unchanged.
 
 Why the margin kills all three §14 failure modes: dilution (the wrong glyph's
 low probability is no longer averaged away - it is the whole margin);

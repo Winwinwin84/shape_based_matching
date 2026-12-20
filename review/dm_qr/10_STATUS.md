@@ -1,8 +1,10 @@
 # DM/QR — what we did and where we stand
 
-Branch: `feature/dm-real-robustness` @ `7a4b659` (worktree `release_r1`),
-based on `release/r1-merge`. Full write-up: `ocr/real_results.md` §9,
-`ocr/DM_LATENCY_PLAN.md`. Nothing pushed.
+Branch: `feature/dm-real-robustness` @ `307d034` (worktree `release_r1`),
+based on `release/r1-merge` — **pushed**, and integrated into
+`release/r1-merge` (tag `r1-integration`, one DLL with the OCR track;
+all gates green, `real_results.md` §18). Full write-up: `ocr/real_results.md`
+§9, §15, §17–18, `ocr/DM_LATENCY_PLAN.md`.
 
 ## Headline state
 
@@ -11,9 +13,12 @@ based on `release/r1-merge`. Full write-up: `ocr/real_results.md` §9,
 | real DM decode (54 imgs, default flags) | 29/54 (zxing 2.3.0) | **53/54** (zxing-cpp 3.2.2 + pre3) |
 | default median / p95 latency | 13.2 / 56 ms | **~2.1 / 4–5 ms** (DM-only 1.4 / 3.7 ms) |
 | FAST path | 27/54 @ 2.7 ms | **27/54 @ 0.7 ms** (single-pass by design) |
+| **tight ROI around the code** | 22/53 @ 25 ms (fell out of pre3) | **52/53 @ 0.28 ms** with `SHM_CODE_FLAG_ADAPTIVE3` (§17) |
 | worst-case (undecodable image) | 540–700 ms | **~27 ms** (bounded fallback; all-format worst 38–42 ms) |
-| payload disagreements vs previous engine | — | **0** |
-| suites | green | probe 60/60, API 135/135, pipeline 26/26, grade 30/30 |
+| no-code frames (masked/blank) | unbounded legacy sweep | 20–87 ms default, **0 false decodes** (E3, §15) |
+| payload disagreements vs previous engine | — | **0** (also 0 default-vs-FAST-vs-adaptive3, E1/E4) |
+| multi-symbol two-up frames (E5) | — | 36/45 both payloads; adaptive3 == default (§18) |
+| suites | green | probe 60/60, API 134/134, pipeline 26/26, grade 30/30 |
 
 ## What we did
 
@@ -42,6 +47,18 @@ based on `release/r1-merge`. Full write-up: `ocr/real_results.md` §9,
    (`detector_real.onnx`, 37 ECC-valid self-labeled quads) passes synth eval
    152/152 with 0 FP — but with classical decode at 53/54 the pipeline is
    currently a robustness/coverage option, not a decode-rate necessity.
+6. **External-review experiments E1/E2/E3/E5 + ADAPTIVE3 fix** (§15, §17–18):
+   E1 confirmed the **tight-ROI trap** — `pre3_eligible` keys on zxing's 500 px
+   pyramid rule (frame size, not code size), so a tight ROI around the code
+   fell to the legacy path: 22/53 @ 25 ms vs 53/54 @ 1.5 ms full-frame.
+   E2 showed a k=3 box layer fuses dot-matrix dots at the observed module
+   pitch (~11 px) → 53/53 @ 0.27 ms on tight crops. Fix shipped as opt-in
+   `SHM_CODE_FLAG_ADAPTIVE3` (1<<7): k=3 layer first for non-pre3 frames,
+   legacy untouched on a miss, ignored with FAST; tight ROI now 52/53 @
+   0.28 ms. E3: no-code frames 20–87 ms default (0 false decodes) — the
+   empty-station case is the unbounded one today. E5: multi-symbol recall
+   identical to default (first-pass-wins caveat documented, costs nothing
+   measured).
 
 ## Reproduction
 
