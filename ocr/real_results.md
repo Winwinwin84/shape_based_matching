@@ -716,3 +716,64 @@ shipped** — the trim alone captures the gain.
 **Adopted:** champion `pkg_mix3` manifest now carries `rec_tail_trim: 0.5`;
 the DLL default stays OFF (legacy packages byte-identical). Artifacts
 regenerated with the trim: per-folder OCR CSVs and the `_OCV` evidence pack.
+
+---
+
+## 14. Near-miss negatives: the false-PASS claim does NOT hold for wrong-lot codes (2026-12-20)
+
+**Trigger.** An external review of the pushed branch (Claude, repo-text only)
+predicted from `ocr_verify.cpp` that the mean-of-positions evidence score can
+be fooled by a single wrong character: a 6-char code with five chars at 0.97
+and one at 0.05 scores 0.82 > pass 0.72. The 247 cross-product negatives never
+tested this (every character differs there, so the mean is naturally low). The
+review's falsification test (P0.1) was run the same day; **the prediction is
+confirmed.**
+
+**Harness** (`ocr/bench/ocv_nearmiss.py`): for each of the 83 labeled lines,
+verify single-edit mutations of the true string against the SAME image (correct
+verdict = NOT PASS): digit->digit and letter->letter substitutions at each
+position, the observed dot-matrix confusions 0/8/9, 1/7, 5/6, adjacent
+transpositions, deletions, digit insertions. Confusable-policy-equivalent
+mutations are excluded when 0x2 is on. Raw per-case rows:
+`%TEMP%\ocv_nearmiss_raw.json`.
+
+**Result at the adopted operating point (CONFUSABLE + 0.72 + 0.60):**
+
+| family | false-PASS | total | worst score |
+|---|---|---|---|
+| sub_num (digit->digit, the wrong-lot case) | 28 | 1188 | **99.2** |
+| sub_alpha | 15 | 2375 | 93.1 |
+| trans | 0 | 140 | 67.2 |
+| del | 160 | 218 | 100.0 |
+| ins | 460 | 2968 | 99.4 |
+| **total** | **663** | **6889** | |
+
+Mechanism split: 485/663 are **dilution** (the engine's own reading equals the
+TRUE string - it had the right answer in hand and still PASSed the wrong
+expected string); 25 are recognizer misreads; 153 mixed (phantom-tail logits).
+Median false-PASS score ~80, worst 99.2 -> **no pass_thresh can fix this**
+(>0.99 would zero coverage).
+
+**Root causes (all in the evidence design, not the model):**
+1. mean-of-positions dilutes one weak position (the review's Finding 1);
+2. CTC blank-skipping lets the forced path SKIP the disagreeing glyph:
+   `890` vs expected `800` scores 98.3 because dot-matrix 9-glyph edge frames
+   carry real probability for 0, so both 0s find supporting frames and the 9
+   is blanked;
+3. subsequence embedding: a shorter expected string embeds in a longer strip
+   with score 100 (`A` vs `AH`) - no penalty for unexplained ink;
+4. phantom-tail logits still feed the constrained decode (`8905` strip PASSed
+   `895` at 99.2).
+
+**Consequence.** The headline "0/247 false-PASS, 5.6 pts margin" is valid ONLY
+for cross-product negatives and must not be presented as wrong-lot safety.
+Until the scorer is fixed, the honest statement is: assistive OCV; near-miss
+false-PASS ~1.2% on same-length substitutions, higher on length-changing edits.
+
+**Fix direction (review P0.2, endorsed):** replace `mean_pos` behind a
+default-OFF manifest key with (a) CTC posterior P(expected|strip) via the
+forward algorithm, (b) competitor margin vs the recognizer's best free reading
+(1-edit neighbors), and (c) free-reading consistency: PASS requires the expected
+string to also be the top free reading - which kills the del/ins embedding
+class outright. The near-miss harness becomes a CI gate (must be 0 at the
+shipped operating point).
