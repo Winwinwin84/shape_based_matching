@@ -174,6 +174,38 @@ Each item: hypothesis -> change -> expected effect -> risk -> acceptance. "BI" =
 Homography/affine (L11) and deformable (L12): high effort, rare cases (documented). Do not start until P1-P3 are closed.
 
 ---
+## Roadmap execution status (2026-12-21)
+
+Every default-path change kept F435 MD5 `3697BD259FD93424E5908782F1C9F0F8` and
+HSSM 90/90 + 0 FP byte-identical; each ships an experiment note in
+`docs/review/experiments/`. Full detail in `SHM_STATUS.md` §22.
+
+- **P0** done (instrumentation, DS5/DS6 exact-GT sets, recall/gate loggers).
+- **P1** done: 1.1 coarse NMS **demoted** (no win), 1.3 global candidate budget
+  shipped (`shm_set_max_candidates_global`). Flood frontier closed (P1.3+P2.2:
+  Pattern03 9548→~400 ms).
+- **P2** done: 2.1 register-blocking **NEGATIVE** (reverted, note 004), 2.2 Match
+  POD shipped. Speed frontier closed.
+- **P3** done: 3.1 float ICP points (`shm_set_icp_float_points`), 3.2 similarity
+  ICP (`shm_set_icp_scale`), 3.3 centroid estimator (`shm_set_subpixel_estimator`,
+  opt-in), 3.4 **RETIRED as phantom** (crop bbox cancels in pose math, note 008).
+- **P3.5** (candidates from note 008): 3.5a subpixel correspondence **shipped**
+  (`shm_set_icp_corr`, note 012 — refutes the systematic-bias hypothesis but
+  collapses the rejection tail 263→287/288); 3.5b rejection policy **closed**
+  by 3.5a. The 0.65 px per-angle systematic survives three root-cause
+  hypotheses and remains an honest open floor (below production instance
+  variation).
+- **P4** done: 4.3 null-score calibration (`shm_measure_null_score`, note 010 —
+  separation is dataset-dependent), 4.4 clutter/contrast second axis
+  (`shm_measure_clutter`, note 011 — confirmed on HSSM where the score fails).
+  4.1 per-scene percentile thresholds **deferred** (thresholds live in shared
+  modality state; per-call override conflicts with concurrent `shm_find`);
+  4.2 stability weighting **deferred** (needs multi-sample data).
+- **P5** remains deferred per this plan (affine/deformable: high effort, rare).
+
+`shm_stress` grew 252 → **350** checks; all four gates green at every commit.
+
+---
 ## 5. Integration hazards to check (LabVIEW/IMAQ) [inference - verify]
 - IMAQ images can have **row pitch > width** (border/alignment). Docs say "pass 0 for step on IMAQ mono8". Confirm with the
   IMAQ pixel-pointer + line-width (pitch) output and pass the real `step`; add a stress test with step > width.
