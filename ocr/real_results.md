@@ -141,6 +141,12 @@ synthetic augmentation matched to the customer laser style.
 
 ## 6b. code2d real-domain detector (self-labeled)
 
+> **SUPERSEDED conclusion (2026-12-20).** "Beyond zxing-cpp's grid sampler;
+> recovering them needs a dedicated [learned sampler]" was a mis-diagnosis of
+> an engine-VERSION limit: the zxing-cpp 3.2.2 upgrade (§8) decodes those
+> crops with `tryDenoise`, 53/54 total, no learned component. The detector
+> localizes; it was never the missing decode capability. Kept for traceability.
+
 Self-labeled 37 ECC-valid decode quads from the customer DM folder
 (`selflabel_real.py`), oversampled ×10 into the synthetic set (691 rows).
 Trained `detector_real.onnx` (sha 17ab2dd0…, 3603 s): held-out synthetic eval

@@ -1,5 +1,14 @@
 # Forward strategy — higher accuracy, lower latency
 
+> **SUPERSEDED for the DM track (2026-12-20).** This plan predates the
+> zxing-cpp 3.2.2 upgrade. §0's "zxing-cpp cannot grid-sample dot-matrix
+> DataMatrix" and the WS-C / P3 **learned module-grid sampler** are **dead**:
+> 3.2.2 + `tryDenoise` reads 53/54 with no learned component
+> (`real_results.md` §8–§9). The 37→53 jump came from the engine upgrade, not
+> from the learned/rescue machinery built to work around the old version. Do
+> not plan a learned DM sampler from this doc. OCR/OCV strategy below is
+> superseded by `ocv_100pct_plan.md`.
+
 Status: PLAN (no numbers here are claimed until measured on idle CPU).
 Last updated: 2026-12-17 ~19:35. Owner: this agent. Nothing pushed.
 

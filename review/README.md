@@ -31,11 +31,11 @@ Three functional tracks share the DLL:
 | 2D codes (Track A) | `shm_code_*` (`code2d/`) | zxing-cpp decode, AI-enhanced decode, ISO-style grading |
 | OCR / OCV (Track B) | `shm_ocr_*` (`ocr/`) | text-line detection + CRNN recognition + pattern/embedding verification of dot-matrix part markings |
 
-## Branch / worktree map (nothing is pushed; local branches only)
+## Branch / worktree map (`feature/ocr-ocv` is pushed to origin; the rest are local-only)
 
 | Branch | Worktree | Role |
 |---|---|---|
-| `feature/ocr-ocv` | `D:\OpenCode\Projects\Bitmap_Vision\ocr_ocv` | **this worktree** — all OCR/OCV work, current head `f114eb6` |
+| `feature/ocr-ocv` | `D:\OpenCode\Projects\Bitmap_Vision\ocr_ocv` | **this worktree** — all OCR/OCV work, current head `05ae58b` |
 | `feature/dm-real-robustness` | `D:\OpenCode\Projects\Bitmap_Vision\release_r1` | DM latency/robustness work (`7a4b659`), based on `release/r1-merge` |
 | `feature/code2d` | `D:\OpenCode\Projects\Bitmap_Vision\code2d` | Track A base (decode/grade/verify/pipeline) |
 | `release/r1-merge` | — | release line, tag `ocr-v1.0.0-synth` |

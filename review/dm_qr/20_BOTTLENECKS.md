@@ -6,21 +6,30 @@ Read `00_PROJECT.md` first; numbers in `10_STATUS.md`.
 
 - 53/54 decode. The one miss (`113715.87_Fail_Im1.2DID_Cap2_B.png`) also fails
   on a phone scanner — the dot grid is too sparse/damaged for zxing at any
-  setting. Reaching 54/54 almost certainly needs the learned detector +
-  rectification path (A-II), not more classical tuning.
+  setting. Note (external review correction): the A-II detector only
+  *localizes*; zxing still has to decode the crop, and §6b showed it could
+  not (on 2.3.0) — so "the AI path will carry the tail" is NOT established.
+  The honest framing is "100% of *decodable*", where decodable = "decoded by
+  at least one independent reference reader"; this sample fails that test and
+  should be closed as unreadable-by-definition (confirm with a second offline
+  reader, e.g. libdmtx as a diagnostic, never linked in).
 - **Advice wanted**: is 53/54 the right place to stop on classical, or is the
-  customer expecting a 100%-of-decodable guarantee where the AI path must
-  carry the tail? What is the actual field decode-rate requirement?
+  customer expecting a 100%-of-decodable guarantee? What is the actual field
+  decode-rate requirement?
 
-## D2. FAST path is 27/54 by design — the gap is denoise
+## D2. FAST is 27/54 by definition — the repo's own profiling already beats it
 
-- FAST is a single 1/3-scale `LocalAverage` pass, no denoise, no rescue →
+- FAST is a single 1/3-scale `LocalAverage` pass, **no denoise**, no rescue →
   exactly the 27/54 set that decodes without `tryDenoise`. The other 26 need
   denoise (the dot grid breaks zxing's edge model without it).
-- **Advice wanted**: is there a cheap way to recover more of the 26 in a
-  sub-1 ms budget (e.g. a fixed pre-denoise the dots survive), or is 27/54
-  the honest FAST ceiling? Right now FAST is "best-effort speed point", not a
-  guaranteed path.
+- **Answered by `DM_LATENCY_PLAN.md` profiling**: `pre3 + LocalAverage +
+  tryDenoise, tryHarder=false` = **50/54 @ 0.95 ms zxing median** (+0.25 ms
+  downscale ≈ 1.2 ms total). So 27/54 is a *definition* kept for back-compat,
+  not a floor. The right move is a new opt-in mode (working name `BALANCED` =
+  pre3 + LA + denoise, single pass, no rescue) — **do not change `FAST`**
+  (callers rely on its hit set). External review item P1-A.
+- **Advice wanted**: confirm the customer wants a ~50/54 @ ~1.2 ms middle mode
+  (vs 27/54 @ 0.7 ms FAST and 53/54 @ ~2 ms default) before building it.
 
 ## D3. Latency tail on the fallback and legacy paths
 
