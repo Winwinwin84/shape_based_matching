@@ -114,6 +114,8 @@ def run_ocr(dll, pkg, root):
     tot = {"n": 0, "exact": 0, "concat": 0, "contains": 0}
     lats = []
     for folder in sorted(os.listdir(root)):
+        if folder.startswith("_"):
+            continue  # tool output folders (e.g. _OCV evidence pack) are not products
         d = os.path.join(root, folder)
         if not os.path.isdir(d):
             continue
