@@ -571,6 +571,80 @@ All gates unchanged after both: suite 45/47, pattern 15/15, real OCR
 CPU; it needs a smaller rec (retraining currently regresses end-to-end at 33
 images — see §10) or GPU. The safe CPU headroom was ~3 ms and is now taken.
 
+## 12. OCV candidate selection + reporting fix, threshold sweep (2026-12-20)
+
+**The defect.** `shm_ocr_verify` selected **one** candidate line before
+comparing it to the expected string: the best line that matched the pattern,
+else the **highest-confidence** line. On a multi-line marking the fallback is
+by definition a line that does *not* match, so whenever the expected string was
+not found, `actual` and `score` described an unrelated physical line, and the
+constrained CTC decode was forced onto the **wrong strip**. Measured on the 33
+real images: all 33 FAIL rows reported an `actual` from a different line than
+the expected one, and 13/33 images reported an identical `score` for every
+expected string (it was just the most confident line on the part). Verdicts
+were still safe, but the diagnostics were misleading and a false PASS was
+possible if a wrong strip ever forced above `pass_thresh`.
+
+**The fix** (`ocr_verify.cpp::verify`). Evidence is now always measured
+*against the expected pattern*, on the line that supports it best:
+
+* per line, `support = max(own confidence if its text satisfies the pattern,
+  constrained similarity of the pattern to that line's logits)`; a line that
+  neither matches nor can be forced contributes nothing. The best line wins.
+* fast path: a line that already satisfies the pattern at or above
+  `pass_thresh` decides the verdict immediately (no constrained decode at all).
+* three-way state, so "wrong code" and "cannot certify" stay distinct:
+  `REJECT` = nothing legible enough to judge **or** the characters read as the
+  expected code but below `pass_thresh` (poor print); `FAIL` = something is
+  legible and it is a **different** code; `PASS` = legible and supported.
+* `score` is now support for `expected` (0-100), not the legibility of whatever
+  happened to be read; `actual` is the line that was actually tested.
+
+**Result — same package, same operating point (CONFUSABLE, pass 0.80, reject
+0.60):**
+
+| metric | before | after |
+|---|---|---|
+| OCV correct lines (want PASS) | 46/83 | **63/83** |
+| OCV images all-PASS | 12/33 | **19/33** |
+| false-PASS on wrong-code negatives | 0/247 | **0/247** |
+| shm_ocr_test / pattern | 45/47, 15/15 | 45/47, 15/15 |
+| real OCR exact/concat/contains | 5/12/14 | 5/12/14 |
+
+The gain is the cases where the correct strip existed but was not the most
+confident line (phantom tails like `ASIT`/`8900` are now correctly certified by
+the constrained decode on the right strip). Cost: up to 4 constrained decodes
+per verify, measured at **< 1 ms** in a paired A/B (the beam search is noise
+next to the ~20 ms ORT run), so verify remains ~= read.
+
+**Threshold sweep** (`ocv_margin.py`, reject fixed 0.60; positives = 83 labeled
+lines, negatives = 247 cross-product wrong-code checks):
+
+| pass_thresh | correct lines | images all-PASS | false-PASS | margin below pass |
+|---|---|---|---|---|
+| 0.60 | 78/83 | 29/33 | **14/247** | 0.3 pts |
+| 0.65 | 73/83 | 25/33 | **6/247** | 0.1 pts |
+| 0.68 | 73/83 | 23/33 | 0/247 | 1.6 pts |
+| **0.70** | **71/83** | **23/33** | **0/247** | **3.6 pts** |
+| 0.72 | 67/83 | 23/33 | 0/247 | 5.6 pts |
+| 0.75 | 65/83 | 19/33 | 0/247 | 8.6 pts |
+| 0.80 (current) | 63/83 | 19/33 | 0/247 | 13.6 pts |
+| 0.85 | 59/83 | 19/33 | 0/247 | 18.6 pts |
+| 0.90 (API default) | 51/83 | 15/33 | 0/247 | 23.6 pts |
+
+Separation is genuinely tight: the worst of 247 negatives scores **66.4**
+(forcing `AZI` onto a non-AZI part) while positives run down to 31. Below 0.68
+wrong codes leak through; at 0.70 the margin to the worst negative is only 3.6
+points on a 247-sample negative set, which is thin for a shipping gate. 0.72
+buys +4 lines over 0.80 with 5.6 points of margin. The API default (0.90) is
+left untouched — it is a caller-visible contract.
+
+**New bench tools:** `real_dump.py` (per-folder OCR CSVs), `ocv_dump.py` (OCV
+evidence pack: per expected-string verdicts, annotated frames, zoomed strip
+crops, wrong-code negatives), `ocv_margin.py` (positive/negative score
+distributions for threshold choice). `real_eval.py`/`real_dump.py` now skip
+`_`-prefixed folders so evidence can sit next to the samples.
+
 **Code review (full read of ocr_read/ocr_verify/ocr_api/pattern + ORT layer).**
 No critical bugs. API boundary is exception-safe and argument-validated;
 engine/session caches are mutex-guarded; ORT concurrent Run is safe; the

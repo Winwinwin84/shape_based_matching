@@ -168,7 +168,6 @@ def main():
         return img, rc, res
 
     summary, neg_rows = [], []
-    score_sets = []  # per image: True if every expected string got an identical score
     tot = {"lines": 0, "PASS": 0, "FAIL": 0, "REJECT": 0, "imgs": 0, "imgs_allpass": 0}
 
     for folder in sorted(by_folder):
@@ -204,7 +203,6 @@ def main():
                     fails.append((os.path.basename(path), i, quads[i], ln["text"], act, st, res,
                                   cls, img))
             ok = all(s == "PASS" for s in states)
-            score_sets.append(len({f"{c[3].score:.3f}" for c in crops}) == 1)
             allpass_n += int(ok)
             n += 1
             title = (f"{folder} / {os.path.basename(path)}   expected per line: "
@@ -353,17 +351,19 @@ is present and correct, so any non-PASS is a false reject).
 **Only `legibility` and `no_match` are print-quality signals.** The `rec_*`
 classes are model errors on good markings.
 
-## Known reporting limitation (important)
+## How `actual` and `score` should be read
 
-`shm_ocr_verify` picks ONE candidate line before comparing: the best line that
-matches the pattern, else the highest-confidence line. So on a multi-line
-marking, when the expected string is not found, `actual` and `score` describe
-**that other line**, not the string you asked about. Concretely in this run:
-all {tot['lines'] - tot['PASS']} non-PASS rows report an `actual` taken from a
-different physical line, and {sum(score_sets)} of {len(score_sets)} images
-report an identical `score` for every expected string.
-Verdicts are still correct (0 false-PASS on {total} wrong-code checks), but do
-not read `actual`/`score` as "the match quality for `expected`".
+`shm_ocr_verify` scores **every** candidate line against the expected pattern
+and keeps the one that supports it best, so:
+
+* `actual` is the text of the line that was actually tested — the best match
+  for `expected`, not simply the most confident line on the part.
+* `score` is **support for `expected`** (0-100), not the legibility of whatever
+  was read. A FAIL with `score=0` means "this part shows no support at all for
+  that code", which is the normal signature of a wrong code.
+* Legibility is carried by the state, not the score: right characters read too
+  faintly to certify give **REJECT**, a confidently different code gives
+  **FAIL**.
 
 ## Negative (wrong-code) checks
 

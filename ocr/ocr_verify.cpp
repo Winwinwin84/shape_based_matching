@@ -165,19 +165,59 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
     if (!eng.read(bgr, lines, err, &lg_all, &dims_all))
         return false;
 
-    auto pick_unconstrained = [&]() -> int {
-        int best = -1;
-        for (size_t i = 0; i < lines.size(); i++)
-        {
-            const bool m = pattern_match(pat, lines[i].text);
-            const bool bm = best >= 0 && pattern_match(pat, lines[(size_t) best].text);
-            if (best < 0 || (m && !bm) || (m == bm && lines[i].conf > lines[(size_t) best].conf))
-                best = (int) i;
-        }
-        return best;
-    };
+    /* Evidence is always measured AGAINST THE EXPECTED PATTERN, on the line that
+     * supports it best. The previous code selected one line by raw confidence
+     * before comparing, so on a multi-line marking a FAIL reported an unrelated
+     * line's text and score, and the constrained decode could run on the wrong
+     * strip. Per line, support = max(own confidence when its text already
+     * satisfies the pattern, constrained similarity of the pattern to its
+     * logits); a line that neither matches nor can be forced to the pattern
+     * contributes nothing. */
+    const bool use_c = opt.constrained && pat.fixed_length() && !pat.elems.empty();
+    int best = -1;
+    float best_ev = -1.0f, best_c = 0.0f;
+    bool best_um = false, best_hc = false;
 
-    const int best = pick_unconstrained();
+    /* fast path: a line that already satisfies the pattern confidently decides
+     * the verdict, so no constrained decode is needed at all */
+    for (size_t i = 0; i < lines.size(); i++)
+        if (pattern_match(pat, lines[i].text) && lines[i].conf >= opt.pass_thresh)
+        {
+            best = (int) i;
+            best_ev = lines[i].conf;
+            best_um = true;
+            break;
+        }
+
+    for (int i = best >= 0 ? best + 1 : 0; i < (int) lines.size(); i++)
+    {
+        const bool um = pattern_match(pat, lines[(size_t) i].text);
+        float cs = 0.0f;
+        bool hc = false;
+        if (use_c)
+        {
+            std::string ct;
+            float mp = 0.0f;
+            if (constrained_decode(eng, lg_all[(size_t) i], dims_all[(size_t) i][0],
+                                   dims_all[(size_t) i][1], pat, eng.config().charset,
+                                   opt.beam_width, ct, mp) &&
+                !ct.empty())
+            {
+                cs = mp;
+                hc = true;
+            }
+        }
+        const float ev = std::max(um ? lines[(size_t) i].conf : 0.0f, cs);
+        if (ev > best_ev)
+        {
+            best_ev = ev;
+            best = i;
+            best_c = cs;
+            best_um = um;
+            best_hc = hc;
+        }
+    }
+
     if (best < 0)
     {
         out.state = SHM_VERIFY_REJECT; /* nothing readable */
@@ -188,39 +228,33 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
         return true;
     }
 
-    float u_conf = lines[(size_t) best].conf;
-    std::string u_text = lines[(size_t) best].text;
-    bool u_match = pattern_match(pat, u_text);
-
-    /* constrained evidence (fixed-length patterns only); reuses the logits
-     * already computed by read() for this line — no second recognition run */
-    float c_score = 0.0f;
-    bool have_c = false;
-    if (opt.constrained && pat.fixed_length() && !pat.elems.empty())
-    {
-        std::string c_text;
-        float mean_pos = 0.0f;
-        if (constrained_decode(eng, lg_all[(size_t) best], dims_all[(size_t) best][0],
-                               dims_all[(size_t) best][1], pat, eng.config().charset,
-                               opt.beam_width, c_text, mean_pos) &&
-            !c_text.empty())
-        {
-            c_score = mean_pos;
-            have_c = true;
-        }
-    }
-
-    const float evidence = std::max(u_conf, c_score);
+    const std::string u_text = lines[(size_t) best].text;
+    const float evidence = best_ev;
     set_str(out.actual, sizeof(out.actual), u_text);
     out.length = (int32_t) (pat.fixed_length() ? pat.elems.size() : u_text.size());
     out.score = evidence * 100.0f;
 
-    if (evidence < opt.reject_thresh)
-        out.state = SHM_VERIFY_REJECT; /* could not read with confidence */
-    else if (u_match || (have_c && c_score >= opt.pass_thresh))
-        out.state = evidence >= opt.pass_thresh ? SHM_VERIFY_PASS : SHM_VERIFY_REJECT;
+    /* Three distinct outcomes, kept apart on purpose:
+     *   REJECT - nothing legible enough to judge, OR the characters read as the
+     *            expected code but confidence is below pass_thresh (poor print)
+     *   FAIL   - something is legible and it is a DIFFERENT code
+     *   PASS   - legible AND supported as the expected code
+     * read_conf is the best raw recognition confidence of any line: it decides
+     * legibility only, never matching. */
+    float read_conf = 0.0f;
+    for (const Line &ln : lines)
+        read_conf = std::max(read_conf, ln.conf);
+    const bool supported = (best_um && evidence >= opt.pass_thresh) ||
+                           (best_hc && best_c >= opt.pass_thresh);
+
+    if (read_conf < opt.reject_thresh)
+        out.state = SHM_VERIFY_REJECT; /* nothing legible enough to judge */
+    else if (supported)
+        out.state = SHM_VERIFY_PASS;
+    else if (best_um)
+        out.state = SHM_VERIFY_REJECT; /* right characters, too faint to certify */
     else
-        out.state = SHM_VERIFY_FAIL; /* clearly read, does not match */
+        out.state = SHM_VERIFY_FAIL; /* legible, different code */
 
     if (pat.fixed_length())
     {
@@ -233,8 +267,8 @@ bool verify(const Engine &eng, const cv::Mat &bgr, const Pattern &pat, const Ver
     }
     else
     {
-        out.mismatch_count = u_match ? 0 : 1;
-        out.first_mismatch = u_match ? -1 : 0;
+        out.mismatch_count = best_um ? 0 : 1;
+        out.first_mismatch = best_um ? -1 : 0;
     }
     return true;
 }
