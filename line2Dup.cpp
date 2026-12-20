@@ -1847,20 +1847,20 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     {
         const std::vector<TemplatePyramid> *tps;
         int template_id;
-        std::string class_id;
+        const std::string *class_id; // stable class_templates key (see Match::class_id)
         std::vector<Match> cands;
     };
     std::vector<Group> groups;
     for (size_t ci = 0; ci < ids.size(); ++ci)
     {
         const std::string &cid = ids[ci];
-        const std::vector<TemplatePyramid> &tps = class_templates.find(cid)->second;
-        for (size_t tid = 0; tid < tps.size(); ++tid)
+        auto it = class_templates.find(cid);
+        for (size_t tid = 0; tid < it->second.size(); ++tid)
         {
             Group g;
-            g.tps = &tps;
+            g.tps = &it->second;
             g.template_id = static_cast<int>(tid);
-            g.class_id = cid;
+            g.class_id = &it->first; // map key: stable, unique per class
             groups.push_back(std::move(g));
         }
     }
@@ -1896,8 +1896,8 @@ std::vector<Match> Detector::match(Mat source, float threshold,
     // deterministic raster scan of coarseSearchTemplate, so the kept set is
     // deterministic. 0 (default) leaves every candidate in place.
     // Sort light-weight indices with the same comparator instead of moving
-    // Match objects (which carry a std::string and 60+ bytes each), and run the
-    // independent per-group caps through the parallel pool. All candidates in a
+    // Match objects, and run the independent per-group caps through the
+    // parallel pool. All candidates in a
     // group share one template_id, so the tie-break never fires and the sort
     // keys reduce to the similarity floats; sorting the same initial index
     // sequence with the same comparator outcomes yields the same permutation as
@@ -2311,7 +2311,7 @@ struct MatchPredicate
 // Coarse full-image search for one template at the lowest pyramid level.
 void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest_size, int lowest_T,
                                     float threshold, const TemplatePyramid &tp,
-                                    const std::string &class_id, int template_id,
+                                    const std::string *class_id, int template_id,
                                     std::vector<Match> &candidates) const
 {
     Mat similarities;
@@ -2335,7 +2335,7 @@ void Detector::coarseSearchTemplate(const LinearMemories &lowest_lm, Size lowest
 
     // Find initial matches. Count first and reserve exactly: the coarse map is
     // tiny compared to the number of hits it can produce, and growing the
-    // candidate vector geometrically would move (string-carrying) Match objects
+    // candidate vector geometrically would move Match objects
     // repeatedly for every template.
     PROF(t_scan, coarse_scan);
     // Gate as an integer compare: score(raw) = (raw*100.f)/(4*denom) is

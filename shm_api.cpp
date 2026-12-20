@@ -2452,12 +2452,12 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
         for (size_t mi = 0; mi < matches.size(); ++mi)
         {
             const line2Dup::Match &m = matches[mi];
-            auto cd = inst->classes.find(m.class_id);
+            auto cd = m.class_id ? inst->classes.find(*m.class_id) : inst->classes.end();
             if (cd == inst->classes.end() || m.template_id < 0 ||
                 size_t(m.template_id) >= cd->second.infos.size())
                 continue; // defensive: template without recorded info
             const TemplateInfo &ti = cd->second.infos[size_t(m.template_id)];
-            const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(m.class_id, m.template_id);
+            const std::vector<line2Dup::Template> &tp = inst->det.getTemplates(*m.class_id, m.template_id);
 
             Result r;
             r.x = double(m.x) + double(m.dx) - tp[0].tl_x + ti.anchor_x;

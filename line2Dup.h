@@ -120,7 +120,7 @@ struct Match
     {
     }
 
-    Match(int x, int y, float similarity, const std::string &class_id, int template_id);
+    Match(int x, int y, float similarity, const std::string *class_id, int template_id);
 
     /// Sort matches with high similarity to the front
     bool operator<(const Match &rhs) const
@@ -132,6 +132,9 @@ struct Match
             return template_id < rhs.template_id;
     }
 
+    // Pointer equality is string equality here: every Match of a class points at
+    // the same class_templates map key (see the class_id member), and map keys
+    // are unique, so two matches of the same class always compare equal.
     bool operator==(const Match &rhs) const
     {
         return x == rhs.x && y == rhs.y && similarity == rhs.similarity && class_id == rhs.class_id;
@@ -148,7 +151,14 @@ struct Match
     // refine mode 2 accepted. Not part of operator== (dedup runs before ICP).
     float dangle = 0.f;
     float similarity;
-    std::string class_id;
+    // Pointer to the class-name KEY inside Detector::class_templates (a
+    // std::map: keys are stable for the model's lifetime). Deliberately not a
+    // std::string: hot candidate vectors hold millions of Match objects and
+    // each string copy/dtor was pure memory traffic; the pointer keeps Match
+    // trivially copyable (40 B). Valid for any Match produced by match(); the
+    // pointee outlives the find() call that produced it (the class stays in
+    // the detector while shm_find consumes the results).
+    const std::string *class_id = nullptr;
     int template_id;
     // Internal bookkeeping for multi-patch level-0 refinement: the candidate's index
     // in its group's list before refinement, so survivors can be merged back in the
@@ -156,7 +166,7 @@ struct Match
     int origin_idx = -1;
 };
 
-inline Match::Match(int _x, int _y, float _similarity, const std::string &_class_id, int _template_id)
+inline Match::Match(int _x, int _y, float _similarity, const std::string *_class_id, int _template_id)
         : x(_x), y(_y), similarity(_similarity), class_id(_class_id), template_id(_template_id)
 {
 }
@@ -411,7 +421,7 @@ protected:
 
     void coarseSearchTemplate(const LinearMemories &lowest_lm, cv::Size lowest_size, int lowest_T,
                               float threshold, const TemplatePyramid &tp,
-                              const std::string &class_id, int template_id,
+                              const std::string *class_id, int template_id,
                               std::vector<Match> &candidates) const;
 
     void refineIntermediate(const LinearMemoryPyramid &lm_pyramid,

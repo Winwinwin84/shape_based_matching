@@ -1,10 +1,12 @@
-"""P2.1 acceptance timing: median + p95 of shm_find, before vs after.
+"""P2.x acceptance timing: median + p95 of shm_find, before vs after.
 
-Usage: p21_time.py <shm.dll> <f435|occl>
-  f435 - default-path operating point (acceptance config: depth 2, refine 2,
-         cap 16, thr 70, mm 16, angles -5..+5/1): every scene x 5 reps.
-  occl - Pattern03 flood operating point (2534 variants, 50% occlusion,
-         thr 30, mm 1, global budget OFF): scene 1 x 21 reps.
+Usage: p21_time.py <shm.dll> <f435|occl|occl512>
+  f435   - default-path operating point (acceptance config: depth 2, refine 2,
+           cap 16, thr 70, mm 16, angles -5..+5/1): every scene x 5 reps.
+  occl   - Pattern03 flood operating point (2534 variants, 50% occlusion,
+           thr 30, mm 1, global budget OFF): scene 1 x 21 reps.
+  occl512- same, with shm_set_max_candidates_global(512) (production point:
+           coarse scan dominates): scene 1 x 21 reps.
 """
 import ctypes, sys, glob, os, time
 import numpy as np, cv2
@@ -62,8 +64,10 @@ else:
     h = shm.shm_create()
     shm.shm_set_config(h, 2); shm.shm_set_refine(h, 2); shm.shm_set_max_candidates(h, 512)
     shm.shm_set_auto_contrast(h, 1); shm.shm_set_occlusion(h, 50)
+    if MODE == 'occl512':
+        shm.shm_set_max_candidates_global(h, 512)
     assert shm.shm_add_template(h, arr(tpl), tpl.shape[1], tpl.shape[0], tpl.strides[0], None,
                                 0.0, 360.0, 2.0, 0.7, 1.5, 0.05, 128, b'S') == 0
     img = cv2.imread(r'D:\OpenCode\Projects\BitmapAI\Image\Pattern03\1.png', 0)
     times = [timed(h, img, 30.0, 1, b'S') for _ in range(21)]
-    report('occl K=0 scene1', times)
+    report(f'{MODE} scene1', times)
