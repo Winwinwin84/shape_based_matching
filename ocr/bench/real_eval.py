@@ -18,6 +18,7 @@ No ground-truth payload exists for these samples, so we report decode RATE,
 inverted-symbol usage, payload list and latency.
 """
 import ctypes
+import json
 import os
 import re
 import statistics
@@ -113,6 +114,7 @@ def run_ocr(dll, pkg, root):
 
     tot = {"n": 0, "exact": 0, "concat": 0, "contains": 0}
     lats = []
+    raw = []  # per-run raw evidence (reviewer rule: never report without raw dump)
     for folder in sorted(os.listdir(root)):
         if folder.startswith("_"):
             continue  # tool output folders (e.g. _OCV evidence pack) are not products
@@ -123,7 +125,10 @@ def run_ocr(dll, pkg, root):
         n = ex = cc = ct = 0
         fl = []
         for f in sorted(os.listdir(d)):
-            img = cv2.imread(os.path.join(d, f), cv2.IMREAD_GRAYSCALE)
+            fp = os.path.join(d, f)
+            if not os.path.isfile(fp) or not f.lower().endswith((".png", ".jpg", ".jpeg", ".bmp")):
+                continue  # sidecar json / Line subfolders / desktop.ini are not images
+            img = cv2.imread(fp, cv2.IMREAD_GRAYSCALE)
             if img is None:
                 print(f"  UNREADABLE {folder}/{f}")
                 continue
@@ -131,7 +136,8 @@ def run_ocr(dll, pkg, root):
             t0 = time.perf_counter()
             rc = dll.shm_ocr_read(h, img.tobytes(), img.shape[1], img.shape[0], img.strides[0],
                                   ctypes.byref(out))
-            lats.append((time.perf_counter() - t0) * 1000.0)
+            ms = (time.perf_counter() - t0) * 1000.0
+            lats.append(ms)
             if rc != 0:
                 print(f"  rc={rc} {folder}/{f}: {err(dll)}")
                 continue
@@ -145,6 +151,8 @@ def run_ocr(dll, pkg, root):
             ct += k
             n += 1
             fl.append((f, lines, e, c, k))
+            raw.append({"folder": folder, "file": f, "gt": gt, "lines": lines,
+                        "exact": e, "concat": c, "contains": k, "ms": round(ms, 1)})
         print(f"\n[{folder}] n={n} exact={ex} concat={cc} contains={ct}")
         for f, lines, e, c, k in fl:
             mark = "OK " if (e or c or k) else "MISS"
@@ -155,6 +163,12 @@ def run_ocr(dll, pkg, root):
         tot["contains"] += ct
     print(f"\nOCR overall: {tot['n']} imgs exact={tot['exact']} concat={tot['concat']} "
           f"contains={tot['contains']}  latency {lat(lats)}")
+    out_json = os.path.join(os.environ.get("TEMP", "."), "real_eval_ocr_raw.json")
+    with open(out_json, "w", encoding="utf-8") as fj:
+        json.dump({"dll": sys.argv[2] if len(sys.argv) > 2 else "", "pkg": pkg, "root": root,
+                   "overall": tot, "latency": lat(lats), "raw": raw}, fj,
+                  ensure_ascii=False, indent=1)
+    print(f"raw json: {out_json}")
 
 
 FLAG_FAST = 1 << 3

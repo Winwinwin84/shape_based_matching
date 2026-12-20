@@ -84,6 +84,9 @@ experiment and number: `ocr/real_results.md` (§ references below). Roadmap:
 
 ## Known-good reproduction
 
+One command (all thresholds encoded, exit code for CI, raw JSON per run):
+`python ocr\bench\run_gates.py <shm.dll> <pkg_mix3> --margin-pkg <pkg_marg_1.0>`
+
 ```
 suite (pkg_mix3):        47/47   pattern: 15/15
 real_eval ocr:           exact=5 concat=14 contains=18
