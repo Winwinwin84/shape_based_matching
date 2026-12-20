@@ -1,6 +1,13 @@
 # Roadmap to a defensible near-100% OCV/OCR — research findings and task plan
 
 Status: proposal, awaiting go/no-go on data + scope decisions (§7).
+**Update 2026-12-21:** baseline improved since writing — OCR **5/14/18**
+(tail trim, §13); near-miss false-PASS harness exists and the posterior-margin
+scorer shipped behind `rec_verify_margin` (§14/§16 — this is most of W4's
+"decision layer" work: PASS is now posterior-defensible, residual is
+model-bound). W1/W2 remain the critical path and are blocked on §7 decisions:
+without new real data the scorer cannot honestly go below ~74/6889 near-miss
+false-PASS, and further rec fine-tunes on the existing set regress (§10).
 Owner: Track B (OCR/OCV). Baseline at time of writing: OCV **67/83 lines, 20/33
 images** correct at CONFUSABLE + pass 0.72 + reject 0.60, **0/247** false-PASS;
 OCR read **5/12/14** exact/concat/contains on 33 images.

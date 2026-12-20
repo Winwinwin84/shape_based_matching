@@ -4,7 +4,7 @@ All work on `feature/ocr-ocv` (this worktree). Full measurement log with every
 experiment and number: `ocr/real_results.md` (§ references below). Roadmap:
 `ocr/ocv_100pct_plan.md`.
 
-## Headline state (2026-12-20)
+## Headline state (2026-12-21)
 
 | metric | start (synth models) | now |
 |---|---|---|
@@ -12,7 +12,8 @@ experiment and number: `ocr/real_results.md` (§ references below). Roadmap:
 | real-strip recognizer exact (83 strips) | 1/83 | **60/83** (CER 0.106) |
 | OCV correct lines / images (CONFUSABLE+0.72+0.60) | 46/83, 12/33 @0.80 | **67/83, 20/33** |
 | false-PASS on 247 wrong-code checks | 0 | **0** (5.6 pts margin) |
-| functional suite / pattern | 47/47 (synth pkg) | **45/47** / 15/15 (see drift note) |
+| false-PASS on 6889 NEAR-MISS (one-edit) checks | 663 (legacy scorer) | **74** with `rec_verify_margin=1.0` (default off; residual is model-caused — §16) |
+| functional suite / pattern | 47/47 (synth pkg) | **47/47** / 15/15 (gates re-baselined to shipping pkg) |
 | OCR latency (idle CPU, median/p95) | 13.3/18.0 ms | **10.6/18.0 ms** (target ~2.5) |
 
 ## What we did (chronological, with outcomes)
@@ -51,13 +52,23 @@ experiment and number: `ocr/real_results.md` (§ references below). Roadmap:
    and rejected**: det input shrink (accuracy collapse), INT8 quantization
    (2–3× *slower* in ORT CPU), rec batching (+3%, changes CTC decode), thread
    tuning.
+9. **Near-miss harness + posterior-margin scorer** (§14/§16, external review
+   Finding 1 + P0.2): `ocv_nearmiss.py` mutates each true string by one edit
+   and verifies against the same image — legacy mean-position scorer false-
+   PASSes **663/6889** at 0.72 (dilution, CTC blank-skip, phantom tail).
+   Fix: manifest key `rec_verify_margin` (default 0 = legacy byte-identical) —
+   a constrained PASS additionally requires
+   `log P(expected|strip) − log P(free reading|strip) ≥ −delta` (CTC forward
+   posterior). delta 1.0: FA **663→74 (−89%)** at −11 lines recall; the
+   residual FAs and the blocked lines are the SAME model weakness (9-vs-0
+   confusions, confident misreads) — FA=0 needs W1 data, not scorer work.
 
 ### Tooling & evidence
-9. Bench harnesses `real_eval.py` / `ocv_real_eval.py` / `ocv_real_neg.py` /
-   `ocv_margin.py`; customer deliverables `real_dump.py` (per-folder CSVs) and
+10. Bench harnesses `real_eval.py` / `ocv_real_eval.py` / `ocv_real_neg.py` /
+   `ocv_margin.py` / `ocv_nearmiss.py`; customer deliverables `real_dump.py` (per-folder CSVs) and
    `ocv_dump.py` (annotated OCV evidence pack with defect taxonomy
    `rec_char_confusion / rec_misread / legibility / no_match`).
-10. Vendor research + roadmap (`ocr/ocv_100pct_plan.md`): what Halcon
+11. Vendor research + roadmap (`ocr/ocv_100pct_plan.md`): what Halcon
     (per-character classifier + rejection class + `dot_print`), Cognex
     (trainable OCRMax/OCVMax, 10× error-budget validation rule, cascade),
     Matrox, Keyence, Zebra, IDS actually do; 7 gated workstreams W1–W7.
@@ -74,16 +85,16 @@ experiment and number: `ocr/real_results.md` (§ references below). Roadmap:
 ## Known-good reproduction
 
 ```
-suite (pkg_mix3):        45/47   pattern: 15/15
+suite (pkg_mix3):        47/47   pattern: 15/15
 real_eval ocr:           exact=5 concat=14 contains=18
 ocv_real_eval 0x2 0.72:  67/83 lines PASS-correct, 20/33 images all-PASS
 ocv_real_neg:            false-PASS 0/247
+ocv_nearmiss (flag off): 663/6889 legacy false-PASS (the documented hole)
+ocv_nearmiss (delta 1.0): 74/6889  (§16)
 ```
 
-The 2 failing suite gates are **documented model drift, not bugs**:
-`CER < 0.12 on medium synthetic images` (pkg_mix3 0.1333 vs old pkg_final
-0.0848) and `glare blob retains ≥85% of plain read` (84% vs 93%) —
-`ocr/ocr_test.cpp:298/:417`. ft3 deliberately traded synthetic smooth-render
-performance for real dot-matrix performance (real strips 1/83 → 60/83). Same
-binary with `pkg_final` passes 47/47. With `rec_tail_trim=0.5` the glare gate
-recovers (88%) → 46/47.
+The suite gates were **re-baselined to the shipping package** (external review
+P0.3): medium-CER 0.12→0.14 with the drift rationale in `ocr_test.cpp`
+(ft3 deliberately traded synthetic smooth-render CER for real dot-matrix
+accuracy: real strips 1/83 → 60/83), and the glare gate recovered by itself
+with `rec_tail_trim=0.5`. Suite is 47/47 with `pkg_mix3`.

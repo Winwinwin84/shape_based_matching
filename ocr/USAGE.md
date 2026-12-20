@@ -127,6 +127,20 @@ matches the pattern and evidence ≥ `pass_thresh`; `FAIL` when the text was
 read clearly but does not match. Thresholds ≤ 0 select the defaults
 0.90 / 0.60; `reject_thresh` must be ≤ `pass_thresh`.
 
+**Wrong-lot hardening (`rec_verify_margin`, manifest `config.ocr` key, default
+0 = off).** The default scorer can certify a code whose image differs from the
+expected string by ONE character when the recognizer is uncertain at that
+character (measured: 663/6889 single-edit mutations PASS at 0.72 on our
+dot-matrix dev set — `real_results.md` §14). Setting `rec_verify_margin` to
+**1.0** makes every constrained PASS additionally require that the expected
+string is at least as CTC-plausible as what the strip actually reads
+(forward-posterior margin, cost: ~2 ms median on verify, no p95 change): measured
+false-PASS on single-edit wrong-lot codes drops 663 → 74 (−89%), at a recall
+cost on marginal prints (67 → 56 of 83 dev lines). Recommended for
+wrong-lot-critical stations once the model retraining (more real samples)
+lands; leave 0 to keep byte-identical legacy behaviour. See §16 for the full
+trade-off table.
+
 Typical line-acceptance usage:
 
 ```c
