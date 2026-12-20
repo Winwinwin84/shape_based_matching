@@ -261,6 +261,10 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         if (ok && v)
             cfg.rec_pad = (int32_t) v;
         v = 0;
+        ok = ok && get_num("rec_tail_trim", v);
+        if (ok && v)
+            cfg.rec_tail_trim = (float) v;
+        v = 0;
         ok = ok && get_num("box_thresh", v);
         if (ok && v)
             cfg.box_thresh = (float) v;
@@ -292,6 +296,8 @@ std::shared_ptr<const Engine> Engine::create(const shm_ai::ModelPackage &pkg,
         return fail("ocr config: out-of-range sizes");
     if (cfg.rec_pad < 0 || cfg.rec_pad > 128)
         return fail("ocr config: rec_pad out of range");
+    if (cfg.rec_tail_trim < 0.0f || cfg.rec_tail_trim > 1.0f)
+        return fail("ocr config: rec_tail_trim out of range");
 
     std::string e;
     eng->det_ = shm_ai::Model::get_or_load(pkg.resolve_file(cfg.det_file), sp, &e);
@@ -474,6 +480,8 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
         Line line;
         double conf_sum = 0.0;
         int emitted = 0, prev = -1;
+        std::vector<double> probs; /* per-emitted-char prob (for rec_tail_trim) */
+        std::vector<char> chars;   /* emitted char, 0 when not in charset */
         for (int t = 0; t < T; t++)
         {
             const float *row = lg.data() + (size_t) t * NC;
@@ -484,8 +492,9 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
                     bestv = row[c], best = c;
             if (best != prev && best != 0)
             {
+                double prob;
                 if (cfg_.rec_probs)
-                    conf_sum += row[best];
+                    prob = row[best];
                 else
                 {
                     double mx = -1e30;
@@ -494,17 +503,39 @@ bool Engine::read(const cv::Mat &bgr, std::vector<Line> &out, std::string *err,
                     double sum = 0.0;
                     for (int c = 0; c < NC; c++)
                         sum += std::exp(row[c] - mx);
-                    conf_sum += std::exp(row[best] - mx) / sum;
+                    prob = std::exp(row[best] - mx) / sum;
                 }
+                conf_sum += prob;
                 emitted++;
+                probs.push_back(prob);
                 size_t ci = (size_t) best - 1;
-                if (ci < cfg_.charset.size())
-                    line.text.push_back(cfg_.charset[ci]);
+                const char ch = ci < cfg_.charset.size() ? cfg_.charset[ci] : 0;
+                chars.push_back(ch);
+                if (ch)
+                    line.text.push_back(ch);
             }
             prev = best;
         }
         if (emitted == 0)
             continue;
+        /* optional phantom-tail trim (manifest rec_tail_trim): the CRNN hallucinates
+         * a trailing char when the last glyph sits at the crop edge; those emissions
+         * carry low probability, so drop trailing chars below the threshold, always
+         * keeping >= 1 char. */
+        if (cfg_.rec_tail_trim > 0.0f)
+        {
+            while (probs.size() > 1 && probs.back() < (double) cfg_.rec_tail_trim)
+            {
+                if (chars.back())
+                    line.text.pop_back();
+                probs.pop_back();
+                chars.pop_back();
+            }
+            conf_sum = 0.0;
+            for (double p : probs)
+                conf_sum += p;
+            emitted = (int) probs.size();
+        }
         line.conf = (float) (conf_sum / emitted);
         std::memcpy(line.quad, q, sizeof(line.quad));
         out.push_back(std::move(line));

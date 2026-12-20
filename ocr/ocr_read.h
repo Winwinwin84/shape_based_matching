@@ -59,6 +59,9 @@ struct Config
     int32_t rec_pad = 0;         /* trailing black px appended before rec (0 = legacy);
                                     the CRNN emits phantom tail chars when the strip
                                     has < ~8 px of black context after the last glyph */
+    float rec_tail_trim = 0.0f;  /* 0 = legacy; >0 = drop trailing emitted chars whose
+                                    emission prob < this (phantom-tail suppression,
+                                    keeps >= 1 char) */
     std::string charset;         /* class i>=1 -> charset[i-1] */
 
     /* optional B13 line-embedding stage (template OCV) */
