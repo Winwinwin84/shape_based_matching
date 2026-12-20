@@ -468,6 +468,28 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t 
 SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enable);
 
 /*
+ * Choose the sub-pixel position estimator for the level-0 response peak
+ * (opt-in; default 0 = parabola = bit-identical legacy behaviour). Applies
+ * to refine modes 1 and 2 (in mode 2 it also improves the ICP seed); never
+ * changes the score.
+ *
+ * mode 0 (default): parabola through the 3 response samples at stride T
+ * around the peak. On a response wider than the sampling lattice (blurred
+ * or rounded parts) the 3-point vertex is spread-biased: measured per-angle
+ * systematic bias 1.38 px on the exact-GT self-rotation set (DS6).
+ * mode 1: pedestal-subtracted centroid of the 5x5 response window around the
+ * peak - unbiased for any symmetric response regardless of spread, and free
+ * (integer adds on the already-computed similarity map; no extra similarity
+ * evaluations). Falls back to the parabola near map edges.
+ *
+ * Measured on DS6 (exact GT, refine 1): see
+ * docs/review/experiments/007_subpixel_centroid_estimator.md. mode < 0 or
+ * > 1 -> SHM_ERR_INVALID_ARG. Last call wins; per-instance; not stored in
+ * the model file (re-applied by shm_load); callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_subpixel_estimator(ShmHandle handle, int32_t mode);
+
+/*
  * Opt-in normalized-correlation verification of the returned poses (opt-in;
  * default off = bit-identical behaviour). After refinement, each candidate
  * pose is re-checked by sampling the scene onto the template grid at that

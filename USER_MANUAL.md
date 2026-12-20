@@ -370,6 +370,16 @@ Notes that matter in practice:
   and the score are untouched; models saved before this feature simply keep the old
   behaviour. Off by default (bit-identical); per-instance, not stored in the model
   file, callable any time.
+- `shm_set_subpixel_estimator(h, 1)` (refine modes 1 and 2, default 0) estimates the
+  sub-pixel peak by a pedestal-subtracted **centroid** of the 5×5 response window
+  instead of the 3-point parabola. The parabola is biased when the response is wider
+  than the sampling lattice (blurred or rounded parts); the centroid is unbiased for
+  any symmetric response and costs nothing extra. Measured on the exact-GT
+  self-rotation set: refine-1 median **1.48 → 1.41 px**, p95 **2.78 → 2.66 px**;
+  as the ICP seed (mode 2) p95 **1.28 → 1.18 px**. Never worse on any DS6 statistic;
+  the bulk of the refine-1 error is lattice quantization, which no estimator on the
+  coarse response grid can remove — for best absolute accuracy use mode 2.
+  Off by default (bit-identical); per-instance, callable any time.
 
 ---
 
@@ -675,6 +685,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_max_candidates(h, K)` | keep only the K best candidates per template in the funnel; 0 = unlimited (default). Speeds up wide-angle / low-threshold searches (measured: full-rotation F435 283→83 ms at K=16) |
 | `shm_set_max_candidates_global(h, K)` | keep only the K best coarse candidates across **all** templates before full-resolution refinement; 0 = unlimited (default). Bounds the aggregate flood (occlusion / very low thresholds): measured 9548→1021 ms at K=512 on the occlusion benchmark, recall unchanged |
 | `shm_set_icp_float_points(h, on)` | ICP (refine mode 2) fits exact float model points of rotated variants instead of int-rounded ones; off = default (bit-identical). Worst-pose accuracy: position p95 2.33→1.28 px, angle p95 1.00→0.15° on the exact-GT self-rotation set |
+| `shm_set_subpixel_estimator(h, mode)` | 0 = parabola (default, bit-identical), 1 = pedestal-subtracted centroid of the 5×5 response window (unbiased for wide/symmetric responses). Refine-1 median 1.48→1.41 px, p95 2.78→2.66 px on the exact-GT self-rotation set |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).

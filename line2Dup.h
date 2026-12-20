@@ -287,6 +287,25 @@ public:
     int refineMode() const { return refine_mode_; }
 
     /**
+     * \brief Sub-pixel position estimator for the level-0 peak (opt-in,
+     * default 0 = parabola = bit-identical behaviour).
+     *
+     * mode 0: parabola through the 3 response samples at stride T around the
+     * peak. On a response wider than the lattice (blurred or rounded parts)
+     * the 3-point vertex is biased: measured per-angle systematic bias of
+     * 1.38 px on the DS6 self-rotation set (exact GT).
+     * mode 1: pedestal-subtracted centroid of the 5x5 response window around
+     * the peak. For any symmetric response the centroid is unbiased regardless
+     * of spread, and it costs only integer adds on the already-computed
+     * similarity map (no extra similarity evaluations, unlike a fine rescan).
+     * Falls back to the parabola estimate when the 5x5 window is not strictly
+     * interior to the response map.
+     *
+     * Affects refine modes 1 and 2 (the ICP seed); never the score.
+     */
+    void setSubpixelEstimator(int mode) { subpixel_estimator_ = mode == 1 ? 1 : 0; }
+
+    /**
      * \brief Relax the score gate of the coarse search at the lowest pyramid
      * level only (opt-in, default 1.0 = full threshold everywhere). The
      * relaxation can only ADD candidates early; every returned match still
@@ -405,6 +424,7 @@ protected:
     int pyramid_levels;
     std::vector<int> T_at_level;
     int refine_mode_ = 0; // 0 off, 1 parabolic position, 2 ICP SE(2)
+    int subpixel_estimator_ = 0; // 0 parabola, 1 centroid (see setSubpixelEstimator)
     float coarse_score_factor_ = 1.0f;
     int max_cands_per_template_ = 0; // 0 = unlimited (see setMaxCandidatesPerTemplate)
     int max_cands_global_ = 0;       // 0 = unlimited (see setMaxCandidatesGlobal)

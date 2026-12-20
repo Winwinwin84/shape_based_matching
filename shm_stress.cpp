@@ -2055,6 +2055,43 @@ static void test_icp_float_points(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+static void test_subpix_estimator(const cv::Mat &templ)
+{
+    printf("\n[subpixest] shm_set_subpixel_estimator\n");
+    CHECK(shm_set_subpixel_estimator(nullptr, 1) == SHM_ERR_INVALID_HANDLE,
+          "subpixest: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_subpixel_estimator(h, 2) == SHM_ERR_INVALID_ARG, "subpixest: mode 2 -> INVALID_ARG");
+    CHECK(shm_set_subpixel_estimator(h, -1) == SHM_ERR_INVALID_ARG, "subpixest: mode -1 -> INVALID_ARG");
+    CHECK(shm_set_subpixel_estimator(h, 0) == SHM_OK, "subpixest: mode 0 accepted");
+    CHECK(shm_set_subpixel_estimator(h, 1) == SHM_OK, "subpixest: mode 1 accepted");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 10.f, 1.f, 0.f, 0.f, 0.f, 128, "e") == SHM_OK,
+          "subpixest: train model");
+    shm_set_refine(h, 1);
+
+    const double cx = 301.375, cy = 301.625;
+    cv::Mat sc = composite_rot(templ, cx, cy, 640, 3.2);
+    shm_set_subpixel_estimator(h, 0);
+    FindResult para = do_find(h, sc, "e", 80.f, 4, 0.5f, 0.5f);
+    shm_set_subpixel_estimator(h, 1);
+    FindResult cent = do_find(h, sc, "e", 80.f, 4, 0.5f, 0.5f);
+    bool hit = cent.count >= 1 && std::abs(cent.x[0] - cx) <= 2.5 && std::abs(cent.y[0] - cy) <= 2.5;
+    CHECK(hit, "subpixest: centroid mode refines within 2.5 px of GT");
+    CHECK(para.count == cent.count, "subpixest: estimator does not change match count");
+    bool det = true;
+    for (int r = 0; r < 5 && det; ++r)
+    {
+        FindResult again = do_find(h, sc, "e", 80.f, 4, 0.5f, 0.5f);
+        det = same_result(cent, again);
+    }
+    CHECK(det, "subpixest: centroid mode 5 repeats bit-identical");
+    shm_set_subpixel_estimator(h, 0);
+    FindResult back = do_find(h, sc, "e", 80.f, 4, 0.5f, 0.5f);
+    CHECK(same_result(para, back), "subpixest: mode 0 restores parabola bit-identical");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2105,6 +2142,7 @@ int main(int argc, char **argv)
     test_coverages();
     test_gbudget();
     test_icp_float_points(templ);
+    test_subpix_estimator(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

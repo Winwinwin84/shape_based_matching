@@ -60,6 +60,7 @@ struct Instance
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
     int max_cands_global = 0;     // global candidate budget; 0 = unlimited (see shm_set_max_candidates_global)
     int icp_float_points = 0;     // ICP fits exact float model points (see shm_set_icp_float_points)
+    int subpix_est = 0;           // sub-pixel estimator: 0 parabola, 1 centroid (see shm_set_subpixel_estimator)
     int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
     int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
@@ -1027,6 +1028,7 @@ SHM_EXPORT int SHM_CALL shm_set_subpixel(ShmHandle handle, int32_t enable)
         std::unique_lock<std::shared_mutex> lk(inst->mtx);
         inst->refine_mode = (enable != 0) ? 1 : 0;
         inst->det.setRefineMode(inst->refine_mode);
+        inst->det.setSubpixelEstimator(inst->subpix_est);
         return SHM_OK;
     }
     catch (...)
@@ -1254,6 +1256,34 @@ SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enabl
     catch (...)
     {
         set_error("shm_set_icp_float_points: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_subpixel_estimator(ShmHandle handle, int32_t mode)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_subpixel_estimator: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (mode < 0 || mode > 1)
+        {
+            set_error("shm_set_subpixel_estimator: mode must be 0 (parabola) or 1 (centroid)");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->subpix_est = mode;
+        inst->det.setSubpixelEstimator(inst->subpix_est);
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_subpixel_estimator: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -2054,6 +2084,7 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char *path)
             inst->pyramid_depth = 2;
         inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setRefineMode(inst->refine_mode);
+        inst->det.setSubpixelEstimator(inst->subpix_est);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->det.setMaxCandidatesGlobal(inst->max_cands_global);
@@ -2183,6 +2214,7 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
         if (inst->pyramid_depth == 2 || inst->pyramid_depth == 3)
             inst->det.setPyramidDepth(inst->pyramid_depth);
         inst->det.setRefineMode(inst->refine_mode);
+        inst->det.setSubpixelEstimator(inst->subpix_est);
         inst->det.setCoarseScoreFactor(inst->score_relax);
         inst->det.setMaxCandidatesPerTemplate(inst->max_cands);
         inst->det.setMaxCandidatesGlobal(inst->max_cands_global);

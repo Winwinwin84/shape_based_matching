@@ -2574,7 +2574,40 @@ void Detector::refineLevel0(const LinearMemories &lm0, Size gsize, Size psize, P
         // Guarded to genuine concave peaks; flat/edge cases keep the integer pos.
         match2.dx = 0.f;
         match2.dy = 0.f;
-        if (refine_mode_ >= 1 && best_r > 0 && best_r < 15 &&
+        if (refine_mode_ >= 1 && subpixel_estimator_ == 1 &&
+            best_r >= 2 && best_r <= 13 && best_c >= 2 && best_c <= 13)
+        {
+            // Pedestal-subtracted centroid of the 5x5 window around the peak
+            // (see setSubpixelEstimator). Integer sums -> exact and
+            // deterministic; the pedestal estimate is the window mean, so a
+            // symmetric response yields an unbiased centre regardless of
+            // spread (the 3-point parabola is spread-biased).
+            long long sw = 0, sx = 0, sy = 0;
+            long long sum = 0;
+            for (int r = best_r - 2; r <= best_r + 2; ++r)
+                for (int c = best_c - 2; c <= best_c + 2; ++c)
+                    sum += acc[r * 16 + c];
+            const long long ped = (sum + 12) / 25; // window mean = pedestal estimate
+            for (int r = best_r - 2; r <= best_r + 2; ++r)
+                for (int c = best_c - 2; c <= best_c + 2; ++c)
+                {
+                    const long long w = static_cast<long long>(acc[r * 16 + c]) - ped;
+                    if (w <= 0)
+                        continue;
+                    sw += w;
+                    sx += w * (c - best_c);
+                    sy += w * (r - best_r);
+                }
+            if (sw > 0)
+            {
+                const float half = 0.5f * T;
+                const float ddx = (static_cast<float>(sx) / static_cast<float>(sw)) * static_cast<float>(T);
+                const float ddy = (static_cast<float>(sy) / static_cast<float>(sw)) * static_cast<float>(T);
+                match2.dx = std::max(-half, std::min(half, ddx));
+                match2.dy = std::max(-half, std::min(half, ddy));
+            }
+        }
+        else if (refine_mode_ >= 1 && best_r > 0 && best_r < 15 &&
             best_c > 0 && best_c < 15)
         {
             const ushort *pc = acc + best_r * 16;

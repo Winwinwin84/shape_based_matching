@@ -142,6 +142,17 @@ shm_set_icp_float_points(handle, I32 enable) -> I32
      position p95 2.33 -> 1.28 px, angle p95 1.00 -> 0.15 deg; the coarse
      search and score are untouched. Default 0 = bit-identical. Last call
      wins; not stored in the model file; per-instance; callable any time.
+
+shm_set_subpixel_estimator(handle, I32 mode) -> I32
+     Sub-pixel peak estimator for refine modes 1 and 2 (mode 2: also the ICP
+     seed). 0 (default) = parabola through the 3 coarse response samples
+     around the peak - bit-identical legacy. 1 = pedestal-subtracted centroid
+     of the 5x5 response window: unbiased for symmetric responses of any
+     width (the parabola is spread-biased on blurred/rounded parts) and
+     costs nothing extra. Measured on the exact-GT self-rotation set:
+     refine-1 median 1.48 -> 1.41 px, p95 2.78 -> 2.66 px; as ICP seed p95
+     1.28 -> 1.18 px. mode < 0 or > 1 -> SHM_ERR_INVALID_ARG. Last call
+     wins; not stored in the model file; per-instance; callable any time.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)
