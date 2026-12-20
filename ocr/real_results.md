@@ -1067,3 +1067,15 @@ only with a written rationale, same rule as the suite CER gate.
 folders gained json sidecars and Line/ crop subfolders) instead of printing
 imread warnings. First run_gates run exposed a gate-regex bug of my own
 (matching a per-folder line instead of the overall one) - fixed and re-green.
+
+**Post-change equivalence proof + pack refresh.** parity_old_new.py dumps every
+real-image result (54 DM x {default, FAST|DM, ADAPTIVE3, ADAPTIVE3|FAST}:
+payloads + quads; 33 OCR: read lines + conf + verify verdicts/scores at 0 and
+0x2) for two DLLs and diffs the JSON. Run pre-L5/L7 pack DLL vs current merged
+build: **0 diffs** - the L5 merge, L7 bound and collect-refactor are provably
+behavior-neutral on all real frames (all single-code; the merge only fires on
+partial multi-code hits). Release pack rebuilt from the current binary and
+re-validated by pack_smoke (DM payload both modes, OCR AH conf 0.98). Exports
+re-verified against shm_api.h: 32 declared = 32 exported, none missing, none
+extra. Remaining suites re-run post-rebuild: matrix 144/144, ab unchanged
+(156/160 classical, 159/160 ai), stress 140/140, vision-stress PASS.
