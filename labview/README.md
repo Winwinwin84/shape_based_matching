@@ -379,6 +379,7 @@ Wiring notes:
 | 4 | 16 | `SHM_CODE_FLAG_PURE` | Image is exactly one clean symbol, nothing else |
 | 5 | 32 | `SHM_CODE_FLAG_AI` | If the classical full-frame read finds nothing, run the code2d model's detector → rectify → decode stage (requires `shm_runtime_load_model`; without a package the call returns `-7`, it never silently falls back) |
 | 6 | 64 | `SHM_CODE_FLAG_AI_ONLY` | AI stage only, skip the classical full-frame attempt (implies bit 5) |
+| 7 | 128 | `SHM_CODE_FLAG_ADAPTIVE3` | For frames the internal 1/3-scale fast path does not cover (tight ROI around the code, very large frames): decode a 1/3 box-average layer first, fall back to the standard pipeline on a miss. Dot-matrix codes in tight ROIs read far more and much faster; ignored with FAST. First pass that finds any symbol wins — use per-code ROIs for mixed-difficulty multi-symbol frames |
 | 8..14 | 0x7F00 | format mask | Symbologies to look for; `0` = QR + DataMatrix |
 
 Format mask bits (shifted left by 8 when combined into `flags`): QR `1<<0`,
