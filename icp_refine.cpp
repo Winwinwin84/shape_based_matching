@@ -335,6 +335,7 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     const int rad = maxDist > 3.0 ? static_cast<int>(std::ceil(maxDist)) : 2;
     const double minMag2 = double(p.min_grad_mag) * double(p.min_grad_mag);
     const double cos2Max = 0.75; // cos^2(30 deg): |dpsi| <= 30 deg gate
+    const bool want_centroid = p.corr_mode != 0; // subpixel target (see header)
     const size_t minCorr = std::max<size_t>(16, static_cast<size_t>(0.3 * n));
     const int xmax = scene.cols - 2, ymax = scene.rows - 2;
 
@@ -380,11 +381,14 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
             const int qj = static_cast<int>(std::lround(qy));
             double bestScore = -1.0;
             int bx = -1, by = -1;
+            double csw = 0.0, csx = 0.0, csy = 0.0; // centroid accumulators (corr_mode 1)
 #ifdef __AVX2__
-            const bool vec_done = icpWindowBestAvx2(scene, qi, qj, rad, qx, qy,
-                                                   maxDist * maxDist, cs, sn,
-                                                   minMag2, cos2Max, xmax, ymax,
-                                                   bestScore, bx, by);
+            // The vector path scores the winner only; the centroid mode runs
+            // the scalar loop, which accumulates the weighted sums in one pass.
+            const bool vec_done = !want_centroid && icpWindowBestAvx2(scene, qi, qj, rad, qx, qy,
+                                                                      maxDist * maxDist, cs, sn,
+                                                                      minMag2, cos2Max, xmax, ymax,
+                                                                      bestScore, bx, by);
             if (vec_done) PROF_COUNT(cnt_icp_vec); else PROF_COUNT(cnt_icp_scalar);
             if (!vec_done)
 #endif
@@ -415,16 +419,35 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
                         bestScore = score;
                         bx = sx; by = sy;
                     }
+                    if (want_centroid)
+                    {
+                        csw += score;
+                        csx += score * double(sx);
+                        csy += score * double(sy);
+                    }
                 }
             }
             if (bx < 0) continue;
             ++ncorr;
 
+            // Subpixel target (corr_mode 1): the score-weighted centroid of
+            // the gate-passing candidates estimates the continuous edge; the
+            // integer winner quantizes it to the grid by a per-(angle,feature)
+            // offset (experiment 008's systematic). Only the component along
+            // the correspondence normal matters for the point-to-line error;
+            // the tangential centroid spread is noise-free but irrelevant.
+            double tx = double(bx), ty = double(by);
+            if (want_centroid && csw > 0.0)
+            {
+                tx = csx / csw;
+                ty = csy / csw;
+            }
+
             // Point-to-line error and Jacobian row J = [n_x, n_y, (dS/dth*(p-a)).n,
             // (s*S(th)(p-a)).n/s] with dS/dth = [[-sin th, cos th], [-cos th, -sin th]]
             // (standard point-to-line approximation: ignore d(n)/d(th)). The 4th
             // column (scale) is only built in similarity mode.
-            double e = (qx - bx) * cs + (qy - by) * sn;
+            double e = (qx - tx) * cs + (qy - ty) * sn;
             double jr = sc * ((-sth * rx + cth * ry) * cs + (-cth * rx - sth * ry) * sn);
             const double js = use_scale ? ux * cs + uy * sn : 0.0;
             double w = 1.0;

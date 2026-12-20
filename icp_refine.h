@@ -37,6 +37,15 @@ struct IcpParams
     // Reject the fit when |s - 1| exceeds this: a correction larger than the
     // caller's scale-grid half-step means a wrong fit, not a refinement.
     float max_scale_corr = 0.25f;
+    // Correspondence target mode:
+    //   0 (default) = the integer winner pixel (bit-identical legacy).
+    //   1 = subpixel: score-weighted centroid of the gate-passing window
+    //       candidates replaces the winner as the point-to-line target. The
+    //       integer winner quantizes the edge to the pixel grid by an amount
+    //       fixed per (angle, feature) - the per-angle systematic measured
+    //       in experiment 008; the centroid estimates the continuous edge.
+    //       See shm_set_icp_corr.
+    int corr_mode = 0;
 };
 
 /**

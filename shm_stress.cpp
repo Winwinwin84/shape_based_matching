@@ -2220,6 +2220,45 @@ static void test_null_score(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+static void test_icp_corr(const cv::Mat &templ)
+{
+    printf("\n[icpcorr] shm_set_icp_corr\n");
+    CHECK(shm_set_icp_corr(nullptr, 1) == SHM_ERR_INVALID_HANDLE,
+          "icpcorr: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_icp_corr(h, 0) == SHM_OK, "icpcorr: mode 0 accepted");
+    CHECK(shm_set_icp_corr(h, 1) == SHM_OK, "icpcorr: mode 1 accepted");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 40.f, 1.f, 0.f, 0.f, 0.f, 128, "g") == SHM_OK,
+          "icpcorr: train rotation model");
+    shm_set_refine(h, 2);
+    shm_set_icp_float_points(h, 1);
+
+    const double cx = 301.375, cy = 301.625;
+    const double angles[] = {2.7, 8.8, 17.9, 33.4};
+    for (int k = 0; k < 4; ++k)
+    {
+        cv::Mat sc = composite_rot(templ, cx, cy, 640, angles[k]);
+        shm_set_icp_corr(h, 0);
+        FindResult off = do_find(h, sc, "g", 80.f, 4, 0.5f, 0.5f);
+        shm_set_icp_corr(h, 1);
+        FindResult on = do_find(h, sc, "g", 80.f, 4, 0.5f, 0.5f);
+        bool hit_off = off.count >= 1 && std::abs(off.x[0] - cx) <= 2.0 && std::abs(off.y[0] - cy) <= 2.0;
+        bool hit_on = on.count >= 1 && std::abs(on.x[0] - cx) <= 2.0 && std::abs(on.y[0] - cy) <= 2.0;
+        CHECK(hit_off && hit_on, "icpcorr: both modes refine within 2 px of GT");
+        bool score_same = off.count == on.count;
+        for (int i = 0; score_same && i < off.count; ++i)
+            score_same = off.score[i] == on.score[i];
+        CHECK(score_same, "icpcorr: correspondence mode never touches the score");
+        FindResult again = do_find(h, sc, "g", 80.f, 4, 0.5f, 0.5f);
+        CHECK(same_result(on, again), "icpcorr: mode 1 repeat bit-identical");
+        shm_set_icp_corr(h, 0);
+        FindResult back = do_find(h, sc, "g", 80.f, 4, 0.5f, 0.5f);
+        CHECK(same_result(off, back), "icpcorr: mode 0 restores default bit-identical");
+    }
+    shm_destroy(h);
+}
+
 static void test_measure_clutter(const cv::Mat & /*templ*/)
 {
     printf("\n[clutter] shm_measure_clutter\n");
@@ -2341,6 +2380,7 @@ int main(int argc, char **argv)
     test_subpix_estimator(templ);
     test_icp_scale(templ);
     test_null_score(templ);
+    test_icp_corr(templ);
     test_measure_clutter(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",

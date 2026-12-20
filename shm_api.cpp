@@ -61,6 +61,7 @@ struct Instance
     int max_cands_global = 0;     // global candidate budget; 0 = unlimited (see shm_set_max_candidates_global)
     int icp_float_points = 0;     // ICP fits exact float model points (see shm_set_icp_float_points)
     int icp_scale = 0;            // ICP additionally fits scale (see shm_set_icp_scale)
+    int icp_corr = 0;             // ICP subpixel correspondence target (see shm_set_icp_corr)
     int subpix_est = 0;           // sub-pixel estimator: 0 parabola, 1 centroid (see shm_set_subpixel_estimator)
     int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
@@ -1257,6 +1258,28 @@ SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enabl
     catch (...)
     {
         set_error("shm_set_icp_float_points: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_icp_corr(ShmHandle handle, int32_t mode)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_icp_corr: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->icp_corr = mode > 0 ? 1 : 0; // 0 = integer winner (default), 1 = subpixel centroid
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_icp_corr: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -2809,6 +2832,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             ip.max_corr_dist = inst->max_deformation;
             ip.use_float_points = inst->icp_float_points;
             ip.use_scale = inst->icp_scale;
+            ip.corr_mode = inst->icp_corr;
             const int32_t n_icp = verify_first ? n_out : n;
             for (int32_t i = 0; i < n_icp; ++i)
             {

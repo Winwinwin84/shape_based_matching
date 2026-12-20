@@ -396,6 +396,17 @@ Notes that matter in practice:
   unobservable, e.g. one straight edge) fall back to pose-only refinement; a fitted
   correction |s−1| > 0.25 rejects and keeps the grid scale. Off by default
   (bit-identical); per-instance, callable any time.
+- `shm_set_icp_corr(h, 1)` (mode 2 only, default 0) replaces the ICP correspondence
+  **target** — the scene pixel a model point is pulled toward — with the score-weighted
+  **centroid** of the accepted window candidates instead of the single best integer pixel.
+  The integer target adds up to 0.5 px of quantization noise per correspondence, which
+  was tripping the acceptance guards on borderline poses and dropping them back to the
+  coarse seed. Measured on the exact-GT self-rotation set (288 poses): ICP acceptance
+  **263/288 → 287/288**, position p95 **~2.5 → 0.88 px**, max **3.46 → 3.01 px** — the
+  rejection tail (the worst poses) collapses. On F435 the position median improves
+  **1.27 → 0.88 px**. The correspondence *search* and the score are untouched; the
+  per-angle systematic floor (~0.65 px) is **not** what this fixes (measured unchanged —
+  see experiment 012). Off by default (bit-identical); per-instance, callable any time.
 
 ---
 
@@ -746,6 +757,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_icp_float_points(h, on)` | ICP (refine mode 2) fits exact float model points of rotated variants instead of int-rounded ones; off = default (bit-identical). Worst-pose accuracy: position p95 2.33→1.28 px, angle p95 1.00→0.15° on the exact-GT self-rotation set |
 | `shm_set_subpixel_estimator(h, mode)` | 0 = parabola (default, bit-identical), 1 = pedestal-subtracted centroid of the 5×5 response window (unbiased for wide/symmetric responses). Refine-1 median 1.48→1.41 px, p95 2.78→2.66 px on the exact-GT self-rotation set |
 | `shm_set_icp_scale(h, on)` | ICP (refine mode 2) additionally fits an isotropic scale correction centred on the reported anchor; off = default (bit-identical). Exact-GT self-scale set: scale err median 0.0125→0.0016, pos median 0.73→0.57 px; coarse grid + scale ICP beats fine grid without it. Leave off if instance scale never varies (slight tail cost on scale-1 parts) |
+| `shm_set_icp_corr(h, mode)` | ICP (refine mode 2) correspondence target: 0 = best integer pixel (default, bit-identical), 1 = score-weighted centroid of the accepted window candidates (subpixel target). Removes per-correspondence quantization noise that tripped the acceptance guards: exact-GT acceptance 263→287/288, p95 ~2.5→0.88 px; F435 median 1.27→0.88 px |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).

@@ -573,6 +573,31 @@ SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enabl
 SHM_EXPORT int SHM_CALL shm_set_icp_scale(ShmHandle handle, int32_t enable);
 
 /*
+ * Choose the refine-mode-2 ICP correspondence TARGET (opt-in; default 0 =
+ * bit-identical legacy behaviour). The correspondence search (unchanged in
+ * both modes) picks the window pixel whose scene gradient best matches the
+ * model feature orientation; mode 0 uses that integer pixel as the
+ * point-to-line target, mode 1 replaces it with the score-weighted centroid
+ * of all gate-passing window candidates - a subpixel estimate of the
+ * continuous edge.
+ *
+ * Purpose: the integer winner quantizes the edge to the pixel grid by an
+ * offset that is FIXED per (angle, feature), so it does not average out over
+ * features and shows up as a per-angle systematic pose bias (measured: 0.65
+ * px median on the exact-GT DS6 set, experiment 008 - the residual refine-2
+ * budget). The centroid along the correspondence normal estimates the true
+ * edge position and should remove that floor.
+ *
+ * Cost: mode 1 runs the scalar window loop (no vector path) - refine applies
+ * only to returned matches, so the cost is bounded and small. Score is never
+ * affected; acceptance rules are unchanged.
+ *
+ * Requires refine mode 2. Default 0 = bit-identical. Last call wins;
+ * per-instance; not stored in the model file; callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_icp_corr(ShmHandle handle, int32_t mode);
+
+/*
  * Choose the sub-pixel position estimator for the level-0 response peak
  * (opt-in; default 0 = parabola = bit-identical legacy behaviour). Applies
  * to refine modes 1 and 2 (in mode 2 it also improves the ICP seed); never

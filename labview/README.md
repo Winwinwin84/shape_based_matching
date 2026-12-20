@@ -166,6 +166,19 @@ shm_set_icp_scale(handle, I32 enable) -> I32
      tail cost on scale-1 parts). Score never affected. enable = 0 (default)
      = bit-identical legacy. Last call wins; not stored in the model file;
      per-instance; callable any time.
+
+shm_set_icp_corr(handle, I32 mode) -> I32
+     Refine mode 2 only: the correspondence TARGET (the scene pixel each
+     model point is pulled toward). mode 0 (default) = the best integer
+     pixel; mode 1 = the score-weighted centroid of the accepted window
+     candidates (a subpixel estimate of the true edge). The integer target
+     carries up to 0.5 px quantization noise per correspondence that tripped
+     the acceptance guards on borderline poses and dropped them to the coarse
+     seed; the centroid removes it. Exact-GT self-rotation set: ICP
+     acceptance 263 -> 287 of 288, position p95 ~2.5 -> 0.88 px, max 3.46 ->
+     3.01 px; F435 median 1.27 -> 0.88 px. The search and the score are
+     untouched. mode 0 (default) = bit-identical legacy. Last call wins; not
+     stored in the model file; per-instance; callable any time.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)
