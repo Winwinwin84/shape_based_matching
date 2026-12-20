@@ -380,6 +380,22 @@ Notes that matter in practice:
   the bulk of the refine-1 error is lattice quantization, which no estimator on the
   coarse response grid can remove — for best absolute accuracy use mode 2.
   Off by default (bit-identical); per-instance, callable any time.
+- `shm_set_icp_scale(h, 1)` (mode 2 only, default 0) makes the ICP additionally
+  fit an isotropic **scale** correction (similarity transform). The coarse search
+  can only report a trained scale-grid point, so the scale error floor is half
+  the training grid step and SE(2) cannot absorb the mismatch. Measured on the
+  exact-GT self-scale set (grid step 0.05): scale error median **0.0125 → 0.0016**
+  (8× below the grid floor), position median **0.73 → 0.57 px**, p95 **2.66 → 2.19 px**.
+  A **coarser scale grid becomes viable**: grid step 0.1 + scale ICP beats step 0.05
+  without it on every statistic (median 0.63, p95 1.65 px) at ~half the scale-axis
+  training cost. The scale is centred on the reported anchor, so the reported
+  position keeps its exact meaning; the score is never affected. Honest cost on
+  parts whose scale never varies: on the self-rotation set the extra DOF worsens
+  the position tail slightly (p95 1.28 → 1.70 px, median unchanged) - **leave the
+  flag off unless instance scale actually varies**. Ill-conditioned cases (scale
+  unobservable, e.g. one straight edge) fall back to pose-only refinement; a fitted
+  correction |s−1| > 0.25 rejects and keeps the grid scale. Off by default
+  (bit-identical); per-instance, callable any time.
 
 ---
 
@@ -686,6 +702,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_max_candidates_global(h, K)` | keep only the K best coarse candidates across **all** templates before full-resolution refinement; 0 = unlimited (default). Bounds the aggregate flood (occlusion / very low thresholds): measured 9548→1021 ms at K=512 on the occlusion benchmark, recall unchanged |
 | `shm_set_icp_float_points(h, on)` | ICP (refine mode 2) fits exact float model points of rotated variants instead of int-rounded ones; off = default (bit-identical). Worst-pose accuracy: position p95 2.33→1.28 px, angle p95 1.00→0.15° on the exact-GT self-rotation set |
 | `shm_set_subpixel_estimator(h, mode)` | 0 = parabola (default, bit-identical), 1 = pedestal-subtracted centroid of the 5×5 response window (unbiased for wide/symmetric responses). Refine-1 median 1.48→1.41 px, p95 2.78→2.66 px on the exact-GT self-rotation set |
+| `shm_set_icp_scale(h, on)` | ICP (refine mode 2) additionally fits an isotropic scale correction centred on the reported anchor; off = default (bit-identical). Exact-GT self-scale set: scale err median 0.0125→0.0016, pos median 0.73→0.57 px; coarse grid + scale ICP beats fine grid without it. Leave off if instance scale never varies (slight tail cost on scale-1 parts) |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).

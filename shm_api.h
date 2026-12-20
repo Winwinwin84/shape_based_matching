@@ -468,6 +468,32 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t 
 SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enable);
 
 /*
+ * Let the refine-mode-2 ICP additionally fit an isotropic SCALE correction
+ * (similarity transform: translation + rotation + scale; opt-in, default 0 =
+ * SE(2) only = bit-identical legacy behaviour). The reported scale becomes
+ * trained grid scale x fitted correction; the scale is centred on the
+ * reported anchor, so the reported position keeps its exact meaning.
+ *
+ * Purpose: the coarse search can only report a trained scale-grid point, so
+ * the scale error floor is half the training grid step (0.025 for the
+ * production step 0.05) and SE(2) cannot absorb the mismatch (measured: DS6
+ * self-scale set, pos p95 identical with and without refine 2). With scale
+ * refinement the ICP recovers the true scale between grid points - and a
+ * coarser scale grid becomes viable, cutting training time.
+ *
+ * Guards: a normal matrix whose scale column is (near-)degenerate (e.g.
+ * features on one straight edge, where scale is unobservable) takes a
+ * pose-only step that pass; a fitted correction |s-1| > 0.25 rejects the
+ * fit. Rejection keeps the grid scale and the un-refined pose.
+ * Score is never affected. Interacts with shm_set_pipeline 0 + verification:
+ * the gates then judge the refined (scaled) pose.
+ *
+ * Requires refine mode 2. Default 0 = bit-identical. Last call wins;
+ * per-instance; not stored in the model file; callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_icp_scale(ShmHandle handle, int32_t enable);
+
+/*
  * Choose the sub-pixel position estimator for the level-0 response peak
  * (opt-in; default 0 = parabola = bit-identical legacy behaviour). Applies
  * to refine modes 1 and 2 (in mode 2 it also improves the ICP seed); never

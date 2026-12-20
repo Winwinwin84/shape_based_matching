@@ -153,6 +153,19 @@ shm_set_subpixel_estimator(handle, I32 mode) -> I32
      refine-1 median 1.48 -> 1.41 px, p95 2.78 -> 2.66 px; as ICP seed p95
      1.28 -> 1.18 px. mode < 0 or > 1 -> SHM_ERR_INVALID_ARG. Last call
      wins; not stored in the model file; per-instance; callable any time.
+
+shm_set_icp_scale(handle, I32 enable) -> I32
+     Refine mode 2 only: the ICP additionally fits an isotropic SCALE
+     correction (similarity transform), reported as grid scale x fitted
+     correction; the scale is centred on the reported anchor so positions
+     keep their exact meaning. Use when instance scale varies between the
+     trained scale-grid points: exact-GT self-scale set scale error median
+     0.0125 -> 0.0016, pos median 0.73 -> 0.57 px; a coarser scale grid
+     (step 0.1) + this flag beats the fine grid (0.05) without it at ~half
+     the scale-axis training cost. Leave OFF if scale never varies (small
+     tail cost on scale-1 parts). Score never affected. enable = 0 (default)
+     = bit-identical legacy. Last call wins; not stored in the model file;
+     per-instance; callable any time.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)

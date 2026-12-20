@@ -1,10 +1,13 @@
 /*
- * icp_refine.cpp — point-to-line ICP SE(2) pose refinement for shm.dll.
+ * icp_refine.cpp — point-to-line ICP SE(2)/similarity pose refinement for shm.dll.
  *
  * Refines a final match to continuous pose (X, Y, dtheta) in the template
  * frame: template points are rotated by dtheta around the template centre
  * and translated to (X, Y), then matched against image gradients with a
- * point-to-line error and a Gauss-Newton solve. Scale is NOT refined.
+ * point-to-line error and a Gauss-Newton solve. Scale is not refined unless
+ * IcpParams::use_scale (opt-in), which adds a 4th DOF: an isotropic scale
+ * correction s about the caller's anchor (similarity transform); at s = 1
+ * the model is exactly the SE(2) model.
  *
  * Angle convention: th is the CCW-on-screen angle in the cv::
  * getRotationMatrix2D(center, +deg, 1) convention — the same one used to
@@ -177,8 +180,10 @@ const double kMinInlierRatio = 0.60;
 /**
  * Solve a 3x3 system A*x = b by hand-rolled Gaussian elimination with
  * partial pivoting. Returns false if the matrix is (near-)singular.
+ * A/b may point at larger buffers (the caller's 4-DOF storage); only the
+ * leading 3x3 block / 3-vector is read.
  */
-bool solve3x3(double A[3][3], double b[3], double x[3])
+bool solve3x3(const double A[4][4], const double b[4], double x[4])
 {
     double M[3][4];
     for (int r = 0; r < 3; ++r)
@@ -210,6 +215,53 @@ bool solve3x3(double A[3][3], double b[3], double x[3])
 }
 
 /**
+ * Solve the 4x4 similarity normal equations A*x = b (same partial-pivoting
+ * elimination as solve3x3) with a relative conditioning guard: a pivot far
+ * below the largest pivot means the scale column is (near-)collinear with
+ * the translation columns — e.g. all features on one straight edge, where a
+ * scale about any centre cannot be observed from point-to-line residuals.
+ * The Levenberg damping (1e-6) would otherwise let a wild scale through.
+ * Returns false on (near-)singularity; the caller then retries the pass with
+ * the scale column fixed (pose-only step) or rejects if that fails too.
+ */
+bool solve4x4(const double A[4][4], const double b[4], double x[4])
+{
+    double M[4][5];
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c) M[r][c] = A[r][c];
+        M[r][4] = b[r];
+    }
+    double piv[4], pivmax = 0.0;
+    for (int col = 0; col < 4; ++col)
+    {
+        int p = col;
+        for (int r = col + 1; r < 4; ++r)
+            if (std::fabs(M[r][col]) > std::fabs(M[p][col])) p = r;
+        if (std::fabs(M[p][col]) < 1e-12) return false;
+        if (p != col)
+            for (int c = col; c < 5; ++c)
+            {
+                double t = M[col][c]; M[col][c] = M[p][c]; M[p][c] = t;
+            }
+        piv[col] = std::fabs(M[col][col]);
+        if (piv[col] > pivmax) pivmax = piv[col];
+        for (int r = col + 1; r < 4; ++r)
+        {
+            double f = M[r][col] / M[col][col];
+            for (int c = col; c < 5; ++c) M[r][c] -= f * M[col][c];
+        }
+    }
+    for (int col = 0; col < 4; ++col)
+        if (piv[col] < 1e-8 * pivmax) return false;
+    x[3] = M[3][4] / M[3][3];
+    x[2] = (M[2][4] - M[2][3] * x[3]) / M[2][2];
+    x[1] = (M[1][4] - M[1][2] * x[2] - M[1][3] * x[3]) / M[1][1];
+    x[0] = (M[0][4] - M[0][1] * x[1] - M[0][2] * x[2] - M[0][3] * x[3]) / M[0][0];
+    return isFinite(x[0]) && isFinite(x[1]) && isFinite(x[2]) && isFinite(x[3]);
+}
+
+/**
  * 3x3 Sobel gradients at scene pixel (x, y), identical values to
  * cv::Sobel(..., CV_32F, ksize=3) on 8U input (scale 1, delta 0).
  * Caller guarantees 1 <= x <= cols-2, 1 <= y <= rows-2.
@@ -226,7 +278,8 @@ inline void sobelAt(const uchar *up, const uchar *mid, const uchar *dn,
 } // namespace
 
 bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
-                  float &dx, float &dy, float &dangle, const IcpParams &p)
+                  float &dx, float &dy, float &dangle, const IcpParams &p,
+                  float *dscale)
 {
     if (scene.empty() || scene.type() != CV_8UC1)
         return false;
@@ -265,6 +318,16 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     const double th0 = deg2rad(static_cast<double>(dangle));
     double X = X0, Y = Y0, th = th0;
 
+    // Similarity mode (opt-in): scale correction s about the anchor a in the
+    // template frame. The anchor is the REPORTED point, so the caller's pose
+    // conversion (anchor scene position = X + a) is unchanged at any s.
+    // anchor < 0 = template centre (the SE(2) rotation centre).
+    const bool use_scale = p.use_scale != 0;
+    const double ax = use_scale && p.anchor_x >= 0.f ? double(p.anchor_x) : cx;
+    const double ay = use_scale && p.anchor_y >= 0.f ? double(p.anchor_y) : cy;
+    const int dof = use_scale ? 4 : 3;
+    double sc = 1.0;
+
     const double maxDist = p.max_corr_dist;
     // Correspondence window half-size: stays 2 (5x5, bit-identical default)
     // unless the caller raised max_deformation above its 3 px default, in
@@ -285,8 +348,8 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
         const double cth = std::cos(th), sth = std::sin(th);
 
         // Gauss-Newton system for this iteration.
-        double A[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
-        double rhs[3] = {0, 0, 0};
+        double A[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+        double rhs[4] = {0, 0, 0, 0};
         int ncorr = 0;
         double sumAbsE = 0.0;
         int nInlier = 0;
@@ -294,12 +357,14 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
         PROF(t_corr, icp_corr);
         for (size_t i = 0; i < n; ++i)
         {
-            // Model point q_i = S(th)*(p_i - c) + (X + c, Y + c), with
+            // Model point q_i = s*S(th)*(p_i - a) + (X + ax, Y + ay), with
             // S(th) = [[cos th, sin th], [-sin th, cos th]] (CCW-on-screen,
-            // getRotationMatrix2D convention — see file header).
-            double rx = px[i] - cx, ry = py[i] - cy;
-            double qx = cth * rx + sth * ry + X + cx;
-            double qy = -sth * rx + cth * ry + Y + cy;
+            // getRotationMatrix2D convention — see file header). Default path
+            // (s = 1, a = c) is exactly the SE(2) model, same arithmetic.
+            double rx = px[i] - ax, ry = py[i] - ay;
+            double ux = cth * rx + sth * ry, uy = -sth * rx + cth * ry;
+            double qx = sc * ux + X + ax;
+            double qy = sc * uy + Y + ay;
 
             // Correspondence: (2*rad+1)^2 window around round(q_i),
             // row-major; maximise mag*cos^2(psi - phi'); first pixel wins
@@ -355,22 +420,24 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
             if (bx < 0) continue;
             ++ncorr;
 
-            // Point-to-line error and Jacobian row J = [n_x, n_y, (dS/dth*(p-c)).n]
-            // with dS/dth = [[-sin th, cos th], [-cos th, -sin th]]
-            // (standard point-to-line approximation: ignore d(n)/d(th)).
+            // Point-to-line error and Jacobian row J = [n_x, n_y, (dS/dth*(p-a)).n,
+            // (s*S(th)(p-a)).n/s] with dS/dth = [[-sin th, cos th], [-cos th, -sin th]]
+            // (standard point-to-line approximation: ignore d(n)/d(th)). The 4th
+            // column (scale) is only built in similarity mode.
             double e = (qx - bx) * cs + (qy - by) * sn;
-            double jr = (-sth * rx + cth * ry) * cs + (-cth * rx - sth * ry) * sn;
+            double jr = sc * ((-sth * rx + cth * ry) * cs + (-cth * rx - sth * ry) * sn);
+            const double js = use_scale ? ux * cs + uy * sn : 0.0;
             double w = 1.0;
             double absE = std::fabs(e);
             if (absE > p.huber_delta)
                 w = p.huber_delta / absE;
             if (absE <= kInlierPx) ++nInlier;
             sumAbsE += absE;
-            double J[3] = {cs, sn, jr};
-            for (int a = 0; a < 3; ++a)
+            double J[4] = {cs, sn, jr, js};
+            for (int a = 0; a < dof; ++a)
             {
                 rhs[a] -= w * J[a] * e;
-                for (int b = 0; b < 3; ++b)
+                for (int b = 0; b < dof; ++b)
                     A[a][b] += w * J[a] * J[b];
             }
         }
@@ -381,21 +448,43 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
         if (ncorr < static_cast<int>(minCorr))
             break; // not enough correspondences this iteration
 
-        for (int a = 0; a < 3; ++a) A[a][a] += 1e-6; // Levenberg damping
+        for (int a = 0; a < dof; ++a) A[a][a] += 1e-6; // Levenberg damping
 
-        double d[3];
-        if (!solve3x3(A, rhs, d))
+        double d[4] = {0, 0, 0, 0};
+        bool solved = false;
+        if (use_scale)
+        {
+            solved = solve4x4(A, rhs, d);
+            if (!solved && solve3x3(A, rhs, d))
+            {
+                // Scale column (near-)degenerate this pass (e.g. seed scale
+                // error pushed the far features out of the correspondence
+                // window, or the part is one straight edge): take a pose-only
+                // step (ds = 0 is the correct GN step with scale fixed)
+                // instead of throwing away the pose refinement too.
+                solved = true;
+                d[3] = 0.0;
+            }
+        }
+        else
+            solved = solve3x3(A, rhs, d);
+        if (!solved)
             return false;
         if (!isFinite(d[0]) || !isFinite(d[1]) || !isFinite(d[2]))
             return false;
+        if (use_scale && (!isFinite(d[3]) || std::fabs(d[3]) > 0.5))
+            return false; // runaway scale step
 
         X += d[0];
         Y += d[1];
         th += d[2];
+        if (use_scale)
+            sc += d[3];
         if (!isFinite(X) || !isFinite(Y) || !isFinite(th))
             return false;
 
-        if (std::fabs(d[0]) < 1e-3 && std::fabs(d[1]) < 1e-3 && std::fabs(d[2]) < 1.75e-4)
+        if (std::fabs(d[0]) < 1e-3 && std::fabs(d[1]) < 1e-3 && std::fabs(d[2]) < 1.75e-4 &&
+            (!use_scale || std::fabs(d[3]) < 1e-4))
             break; // converged
         if (lastMeanE > kMaxMeanResid && lastMeanE >= prevMeanE)
             break; // residual plateaued above the acceptance bound: further
@@ -413,6 +502,8 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     if (std::fabs(X - X0) > p.max_pos_corr || std::fabs(Y - Y0) > p.max_pos_corr) ok = false;
     if (std::fabs(rad2deg(th - th0)) > p.max_angle_corr) ok = false;
     if (!isFinite(X) || !isFinite(Y) || !isFinite(th)) ok = false;
+    if (use_scale && (std::fabs(sc - 1.0) > double(p.max_scale_corr) || !isFinite(sc)))
+        ok = false; // correction beyond the caller's grid half-step: wrong fit
 
     if (!ok)
         return false;
@@ -420,6 +511,8 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     dx = static_cast<float>(X);
     dy = static_cast<float>(Y);
     dangle = static_cast<float>(rad2deg(th));
+    if (use_scale && dscale)
+        *dscale = static_cast<float>(sc);
     return true;
 }
 

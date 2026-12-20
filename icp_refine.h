@@ -24,15 +24,36 @@ struct IcpParams
     // int-rounded feature points (bit-identical legacy behaviour).
     // See shm_set_icp_float_points.
     int use_float_points = 0;
+    // Non-zero: additionally fit an isotropic scale correction s about
+    // (anchor_x, anchor_y) — similarity transform, 4 DOF (opt-in; 0 = SE(2)
+    // = bit-identical legacy behaviour). See shm_set_icp_scale.
+    int use_scale = 0;
+    // Scale centre in template (cropped-bbox) coordinates. The caller passes
+    // the reported anchor (anchor - tl) so its scene position stays exactly
+    // (X + anchor) at any fitted scale; negative = fall back to the template
+    // centre (0.5*w, 0.5*h).
+    float anchor_x = -1.f;
+    float anchor_y = -1.f;
+    // Reject the fit when |s - 1| exceeds this: a correction larger than the
+    // caller's scale-grid half-step means a wrong fit, not a refinement.
+    float max_scale_corr = 0.25f;
 };
 
 /**
- * Point-to-line ICP over SE(2) (translation + rotation; scale NOT refined)
- * in the template frame. dx/dy are the ABSOLUTE scene coordinates of the
- * model anchor (seed with the parabolic result, e.g. m.x + m.dx), dangle is
- * the rotation correction in degrees applied to the matched template's
- * nominal angle. The refined absolute pose is written back to dx/dy on
- * success; the caller converts to offsets (m.dx = X - m.x) if needed.
+ * Point-to-line ICP over SE(2) (translation + rotation; scale NOT refined
+ * unless p.use_scale) in the template frame. dx/dy are the ABSOLUTE scene
+ * coordinates of the model anchor (seed with the parabolic result, e.g.
+ * m.x + m.dx), dangle is the rotation correction in degrees applied to the
+ * matched template's nominal angle. The refined absolute pose is written
+ * back to dx/dy on success; the caller converts to offsets (m.dx = X - m.x)
+ * if needed.
+ *
+ * When p.use_scale the model becomes q = s*S(th)*(p - a) + (X + a) with a =
+ * (p.anchor_x, p.anchor_y) and the fitted multiplicative scale correction
+ * is written to *dscale (left untouched when dscale is null). At s = 1 the
+ * model is exactly the SE(2) model above. A near-degenerate normal matrix
+ * (scale column collinear with the translation columns — e.g. features on a
+ * single straight edge, where scale cannot be observed) rejects the fit.
  *
  * On success the refined values are written to dx/dy/dangle and true is
  * returned. On any reject (too few correspondences, unbounded correction,
@@ -43,7 +64,8 @@ struct IcpParams
  * ties. No shared state; safe to call from multiple threads.
  */
 bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
-                  float &dx, float &dy, float &dangle, const IcpParams &p = IcpParams());
+                  float &dx, float &dy, float &dangle, const IcpParams &p = IcpParams(),
+                  float *dscale = nullptr);
 
 } // namespace line2Dup
 

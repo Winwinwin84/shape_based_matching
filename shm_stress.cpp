@@ -243,19 +243,28 @@ static double wrap90(double a)
 // (the training-style warp) and placed with its centre at fractional (cx, cy).
 // Same replicated-border background trick as composite(); pixels outside the
 // rotated template stay black, matching shm_add_template's zero padding.
-static cv::Mat composite_rot(const cv::Mat &templ, double cx, double cy, int S, double angle)
+// s != 1 additionally scales the object about its centre (GT pose scale).
+static cv::Mat composite_rot(const cv::Mat &templ, double cx, double cy, int S, double angle,
+                             double s = 1.0)
 {
+    // The warp canvas grows with s so a scaled-up object is not clipped (the
+    // object centre maps to the canvas centre); for s = 1 the canvas and M are
+    // exactly the historical ones (bit-identical existing call sites).
+    const int cw = int(std::ceil(templ.cols * std::max(s, 1.0)));
+    const int ch = int(std::ceil(templ.rows * std::max(s, 1.0)));
     const cv::Point2f ctr(float(templ.cols) / 2.f, float(templ.rows) / 2.f);
-    const cv::Mat M = cv::getRotationMatrix2D(ctr, angle, 1.0);
+    cv::Mat M = cv::getRotationMatrix2D(ctr, angle, s);
+    M.at<double>(0, 2) += cw / 2.0 - ctr.x; // object centre -> canvas centre
+    M.at<double>(1, 2) += ch / 2.0 - ctr.y;
     cv::Mat ones(templ.size(), CV_8UC1, cv::Scalar(255));
     cv::Mat rot, rmask;
-    cv::warpAffine(templ, rot, M, templ.size(), cv::INTER_CUBIC, cv::BORDER_CONSTANT,
+    cv::warpAffine(templ, rot, M, cv::Size(cw, ch), cv::INTER_CUBIC, cv::BORDER_CONSTANT,
                    cv::Scalar(0));
-    cv::warpAffine(ones, rmask, M, templ.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+    cv::warpAffine(ones, rmask, M, cv::Size(cw, ch), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
                    cv::Scalar(0));
 
-    const double tx = cx - templ.cols / 2.0;
-    const double ty = cy - templ.rows / 2.0;
+    const double tx = cx - cw / 2.0;
+    const double ty = cy - ch / 2.0;
     const int padL = int(std::floor(tx));
     const int padT = int(std::floor(ty));
     cv::Mat scene;
@@ -2092,6 +2101,69 @@ static void test_subpix_estimator(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+static void test_icp_scale(const cv::Mat &templ)
+{
+    printf("\n[icpscale] shm_set_icp_scale\n");
+    CHECK(shm_set_icp_scale(nullptr, 1) == SHM_ERR_INVALID_HANDLE,
+          "icpscale: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_icp_scale(h, 0) == SHM_OK, "icpscale: 0 accepted");
+    CHECK(shm_set_icp_scale(h, 7) == SHM_OK, "icpscale: non-zero accepted");
+    // Production-style scale grid: 0.90..1.10 step 0.05, zero angles.
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 1.f, 0.9f, 1.1f, 0.05f, 128, "s") == SHM_OK,
+          "icpscale: train scale-grid model");
+    shm_set_refine(h, 2);
+
+    const double cx = 301.375, cy = 301.625;
+    const auto is_grid_scale = [](double s)
+    { return std::abs(s * 20.0 - std::lround(s * 20.0)) < 1e-6; };
+
+    // GT scale strictly between grid points (nearest grid scale 1.05): the
+    // SE(2) path can only report the grid point; the similarity ICP must
+    // recover the true scale.
+    const double gs = 1.0375;
+    cv::Mat sc = composite_rot(templ, cx, cy, 640, 0.0, gs);
+    shm_set_icp_scale(h, 0);
+    FindResult off = do_find(h, sc, "s", 80.f, 4, 0.5f, 0.5f);
+    CHECK(off.count >= 1, "icpscale: scaled composite found (flag off)");
+    CHECK(off.count >= 1 && is_grid_scale(off.scale[0]),
+          "icpscale: flag off reports a grid scale (quantized)");
+    shm_set_icp_scale(h, 1);
+    FindResult on = do_find(h, sc, "s", 80.f, 4, 0.5f, 0.5f);
+    if (off.count >= 1 && on.count >= 1)
+        printf("  gs=%.4f: off scale=%.5f, on scale=%.5f (pos err %.2f px)\n",
+               gs, off.scale[0], on.scale[0], std::hypot(on.x[0] - cx, on.y[0] - cy));
+    CHECK(on.count >= 1 && std::abs(on.x[0] - cx) <= 1.5 && std::abs(on.y[0] - cy) <= 1.5,
+          "icpscale: similarity ICP pose within 1.5 px of GT");
+    CHECK(on.count >= 1 && std::abs(on.scale[0] - gs) <= 0.01,
+          "icpscale: fitted scale within 0.01 of GT (grid floor was 0.0125)");
+    bool det = true;
+    for (int r = 0; r < 5 && det; ++r)
+    {
+        FindResult again = do_find(h, sc, "s", 80.f, 4, 0.5f, 0.5f);
+        det = same_result(on, again);
+    }
+    CHECK(det, "icpscale: scale mode 5 repeats bit-identical");
+    shm_set_icp_scale(h, 0);
+    FindResult back = do_find(h, sc, "s", 80.f, 4, 0.5f, 0.5f);
+    CHECK(same_result(off, back), "icpscale: mode 0 restores grid-scale result bit-identical");
+
+    // Second GT on the other side of a grid point (0.9625, nearest 0.95).
+    cv::Mat sc2 = composite_rot(templ, cx, cy, 640, 0.0, 0.9625);
+    shm_set_icp_scale(h, 1);
+    FindResult on2 = do_find(h, sc2, "s", 80.f, 4, 0.5f, 0.5f);
+    CHECK(on2.count >= 1 && std::abs(on2.scale[0] - 0.9625) <= 0.01 &&
+              std::abs(on2.x[0] - cx) <= 1.5 && std::abs(on2.y[0] - cy) <= 1.5,
+          "icpscale: second GT scale recovered within 0.01 / 1.5 px");
+    // Scale-1.0 composite: the fit must stay ~1 (no scale bias introduced).
+    cv::Mat sc3 = composite_rot(templ, cx, cy, 640, 0.0, 1.0);
+    FindResult on3 = do_find(h, sc3, "s", 80.f, 4, 0.5f, 0.5f);
+    CHECK(on3.count >= 1 && std::abs(on3.scale[0] - 1.0) <= 0.01,
+          "icpscale: scale-1 composite stays 1.0 within 0.01");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2143,6 +2215,7 @@ int main(int argc, char **argv)
     test_gbudget();
     test_icp_float_points(templ);
     test_subpix_estimator(templ);
+    test_icp_scale(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

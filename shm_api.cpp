@@ -60,6 +60,7 @@ struct Instance
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
     int max_cands_global = 0;     // global candidate budget; 0 = unlimited (see shm_set_max_candidates_global)
     int icp_float_points = 0;     // ICP fits exact float model points (see shm_set_icp_float_points)
+    int icp_scale = 0;            // ICP additionally fits scale (see shm_set_icp_scale)
     int subpix_est = 0;           // sub-pixel estimator: 0 parabola, 1 centroid (see shm_set_subpixel_estimator)
     int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
@@ -1256,6 +1257,28 @@ SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enabl
     catch (...)
     {
         set_error("shm_set_icp_float_points: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_icp_scale(ShmHandle handle, int32_t enable)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_icp_scale: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->icp_scale = enable ? 1 : 0;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_icp_scale: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -2771,18 +2794,21 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
 
         // Opt-in ICP SE(2) pose refinement (refine mode 2), applied only to
         // the matches that are actually returned, after NMS. Runs in the
-        // template frame; scale and score are untouched. Sequential on
-        // purpose: shm_find() is called concurrently from LabVIEW workers,
-        // so the refinement must stay per-call local. Rejections fall back
-        // to the un-refined (parabolic) result (dangle stays 0). In pipeline
-        // mode 1 only the verify survivors are refined, seeded from their
-        // (possibly snapped) verified pose.
+        // template frame; the score is untouched, and the scale only when
+        // shm_set_icp_scale is on (similarity ICP: the reported scale becomes
+        // grid scale x fitted correction). Sequential on purpose: shm_find()
+        // is called concurrently from LabVIEW workers, so the refinement must
+        // stay per-call local. Rejections fall back to the un-refined
+        // (parabolic) result (dangle stays 0). In pipeline mode 1 only the
+        // verify survivors are refined, seeded from their (possibly snapped)
+        // verified pose.
         if (inst->det.refineMode() == 2)
         {
             PROF(t_icp, api_icp);
             line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
             ip.max_corr_dist = inst->max_deformation;
             ip.use_float_points = inst->icp_float_points;
+            ip.use_scale = inst->icp_scale;
             const int32_t n_icp = verify_first ? n_out : n;
             for (int32_t i = 0; i < n_icp; ++i)
             {
@@ -2808,8 +2834,18 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                     dY = static_cast<float>(m.y) + m.dy;
                 }
                 float dA = 0.f;
+                float dS = 1.f;
+                if (inst->icp_scale)
+                {
+                    // Scale about the REPORTED anchor (template frame =
+                    // padded coords - crop origin): the anchor's scene
+                    // position stays X + anchor at any fitted scale, so the
+                    // pose conversion below is exact unchanged.
+                    ip.anchor_x = static_cast<float>(r.ti->anchor_x) - float(r.tp0->tl_x);
+                    ip.anchor_y = static_cast<float>(r.ti->anchor_y) - float(r.tp0->tl_y);
+                }
                 PROF_COUNT(cnt_icp);
-                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip))
+                if (line2Dup::icpSe2Refine(scene, *r.tp0, dX, dY, dA, ip, &dS))
                 {
                     m.dx = dX - static_cast<float>(m.x);
                     m.dy = dY - static_cast<float>(m.y);
@@ -2817,6 +2853,8 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
                     r.x = double(m.x) + double(m.dx) - r.tp0->tl_x + r.ti->anchor_x;
                     r.y = double(m.y) + double(m.dy) - r.tp0->tl_y + r.ti->anchor_y;
                     r.angle = wrap_angle_deg(double(r.ti->angle) + double(m.dangle));
+                    if (inst->icp_scale)
+                        r.scale = double(r.ti->scale) * double(dS);
                 }
             }
         }
