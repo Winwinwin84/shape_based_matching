@@ -248,11 +248,12 @@ bool icpSe2Refine(const cv::Mat &scene, const Template &tp0,
     // concurrent shm_find() calls independent.
     thread_local std::vector<double> px, py, phi;
     px.assign(n, 0.0); py.assign(n, 0.0); phi.assign(n, 0.0);
+    const bool use_f = p.use_float_points && tp0.feats_f.size() == n;
     { PROF(t_setup, icp_setup);
     for (size_t i = 0; i < n; ++i)
     {
-        px[i] = tp0.features[i].x;
-        py[i] = tp0.features[i].y;
+        px[i] = use_f ? static_cast<double>(tp0.feats_f[i].x) : static_cast<double>(tp0.features[i].x);
+        py[i] = use_f ? static_cast<double>(tp0.feats_f[i].y) : static_cast<double>(tp0.features[i].y);
         phi[i] = deg2rad(tp0.features[i].theta);
     }
     PROF_ADD(cnt_icp_feat, (long long)n);

@@ -131,6 +131,17 @@ shm_set_max_candidates_global(handle, I32 K) -> I32
      template, then raster position), so results stay deterministic and
      concurrent finds stay bit-identical to single-threaded. Last call wins;
      not stored in the model file; per-instance; callable any time.
+
+shm_set_icp_float_points(handle, I32 enable) -> I32
+     Refine mode 2 only (ICP SE(2)). Rotated template variants store their
+     feature points rounded to integer pixels, so the ICP model carries up
+     to 0.5 px of per-point rounding noise that changes with the variant
+     angle. enable != 0 makes the ICP fit the exact float points instead
+     (stored in the model file since this feature; older model files simply
+     keep the old behaviour). Measured on the exact-GT self-rotation set:
+     position p95 2.33 -> 1.28 px, angle p95 1.00 -> 0.15 deg; the coarse
+     search and score are untouched. Default 0 = bit-identical. Last call
+     wins; not stored in the model file; per-instance; callable any time.
 ```
 
 ## shm_add_template (training VI — run once, or at startup after shm_load)

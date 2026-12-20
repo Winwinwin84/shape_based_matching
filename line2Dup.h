@@ -34,6 +34,14 @@ struct Template
     int tl_y;
     int pyramid_level;
     std::vector<Feature> features;
+    // Exact (float) level-0 feature positions for ROTATED variants
+    // (addTemplate_rotate): the int features carry up to 0.5 px of per-point
+    // rounding from rotating, and ICP fits against those. feats_f keeps the
+    // pre-rounding positions so an opt-in ICP can fit the exact model.
+    // Empty = use the int features (zero-angle variants: extraction is
+    // integer, so the int points ARE the exact points). Same order as
+    // features; serialized in the model file when present.
+    std::vector<cv::Point2f> feats_f;
 
     void read(const cv::FileNode &fn);
     void write(cv::FileStorage &fs) const;

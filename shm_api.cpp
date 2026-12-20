@@ -59,6 +59,7 @@ struct Instance
     bool auto_contrast = false;   // estimate gradient thresholds from the template (see shm_set_auto_contrast)
     int max_cands = 0;            // per-template candidate cap; 0 = unlimited (see shm_set_max_candidates)
     int max_cands_global = 0;     // global candidate budget; 0 = unlimited (see shm_set_max_candidates_global)
+    int icp_float_points = 0;     // ICP fits exact float model points (see shm_set_icp_float_points)
     int occlusion = 0;            // occlusion tolerance percent; 0 = off (see shm_set_occlusion)
     float feat_strong = 0.f;      // feature-extraction strong-threshold override; 0 = default (see shm_set_feature_sensitivity)
     int feat_nms = 0;             // feature NMS kernel override (odd); 0 = default (see shm_set_feature_sensitivity)
@@ -1231,6 +1232,28 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t 
     catch (...)
     {
         set_error("shm_set_max_candidates_global: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enable)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_set_icp_float_points: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        Instance *inst = sp.get();
+        std::unique_lock<std::shared_mutex> lk(inst->mtx);
+        inst->icp_float_points = enable ? 1 : 0;
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_set_icp_float_points: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -2727,6 +2750,7 @@ SHM_EXPORT int SHM_CALL shm_find(ShmHandle handle,
             PROF(t_icp, api_icp);
             line2Dup::IcpParams ip; // defaults; only the cap is user-tunable
             ip.max_corr_dist = inst->max_deformation;
+            ip.use_float_points = inst->icp_float_points;
             const int32_t n_icp = verify_first ? n_out : n;
             for (int32_t i = 0; i < n_icp; ++i)
             {

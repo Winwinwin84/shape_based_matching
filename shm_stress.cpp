@@ -1998,6 +1998,63 @@ static void test_gbudget()
     shm_destroy(h);
 }
 
+static void test_icp_float_points(const cv::Mat &templ)
+{
+    printf("\n[icpfloat] shm_set_icp_float_points\n");
+    CHECK(shm_set_icp_float_points(nullptr, 1) == SHM_ERR_INVALID_HANDLE,
+          "icpfloat: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_set_icp_float_points(h, 0) == SHM_OK, "icpfloat: 0 accepted");
+    CHECK(shm_set_icp_float_points(h, 7) == SHM_OK, "icpfloat: non-zero accepted");
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 40.f, 1.f, 0.f, 0.f, 0.f, 128, "f") == SHM_OK,
+          "icpfloat: train rotation model");
+    // Zero-angle model: no rotated variants -> no float points -> the flag
+    // must fall back to the int points without changing any result.
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 128, "z") == SHM_OK,
+          "icpfloat: train zero-angle model");
+    shm_set_refine(h, 2);
+
+    const double cx = 301.375, cy = 301.625;
+    const double angles[] = {2.7, 8.8, 17.9, 33.4};
+    for (int k = 0; k < 4; ++k)
+    {
+        cv::Mat sc = composite_rot(templ, cx, cy, 640, angles[k]);
+        shm_set_icp_float_points(h, 0);
+        FindResult off = do_find(h, sc, "f", 80.f, 4, 0.5f, 0.5f);
+        shm_set_icp_float_points(h, 1);
+        FindResult on = do_find(h, sc, "f", 80.f, 4, 0.5f, 0.5f);
+        bool hit_off = off.count >= 1 && std::abs(off.x[0] - cx) <= 2.0 && std::abs(off.y[0] - cy) <= 2.0;
+        bool hit_on = on.count >= 1 && std::abs(on.x[0] - cx) <= 2.0 && std::abs(on.y[0] - cy) <= 2.0;
+        CHECK(hit_off && hit_on, "icpfloat: both flag states refine within 2 px of GT");
+        FindResult again = do_find(h, sc, "f", 80.f, 4, 0.5f, 0.5f);
+        CHECK(same_result(on, again), "icpfloat: repeat with flag ON bit-identical");
+        shm_set_icp_float_points(h, 0);
+        FindResult zoff = do_find(h, sc, "z", 80.f, 4, 0.5f, 0.5f);
+        shm_set_icp_float_points(h, 1);
+        FindResult zon = do_find(h, sc, "z", 80.f, 4, 0.5f, 0.5f);
+        CHECK(same_result(zoff, zon), "icpfloat: zero-angle model unaffected (fallback)");
+    }
+
+    // Serialization: float points live in the model file, so a loaded model
+    // must reproduce the in-memory refined pose with the flag ON.
+    cv::Mat sc = composite_rot(templ, cx, cy, 640, 12.5);
+    shm_set_icp_float_points(h, 1);
+    FindResult mem = do_find(h, sc, "f", 80.f, 4, 0.5f, 0.5f);
+    CHECK(mem.count >= 1, "icpfloat: composite found for save/load check");
+    CHECK(shm_save(h, "shm_stress_icpfloat.yml") == SHM_OK, "icpfloat: save");
+    ShmHandle h2 = shm_create();
+    CHECK(shm_load(h2, "shm_stress_icpfloat.yml") == SHM_OK, "icpfloat: load");
+    shm_set_refine(h2, 2);
+    shm_set_icp_float_points(h2, 1);
+    FindResult lod = do_find(h2, sc, "f", 80.f, 4, 0.5f, 0.5f);
+    CHECK(same_result(mem, lod), "icpfloat: float points survive save/load");
+    shm_destroy(h2);
+    std::remove("shm_stress_icpfloat.yml");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2047,6 +2104,7 @@ int main(int argc, char **argv)
     test_polarity();
     test_coverages();
     test_gbudget();
+    test_icp_float_points(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

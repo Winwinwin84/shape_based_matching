@@ -446,6 +446,28 @@ SHM_EXPORT int SHM_CALL shm_set_max_candidates(ShmHandle handle, int32_t per_tem
 SHM_EXPORT int SHM_CALL shm_set_max_candidates_global(ShmHandle handle, int32_t k);
 
 /*
+ * Make the ICP refinement (shm_set_refine mode 2) fit against the EXACT float
+ * model points of rotated template variants instead of the integer-rounded
+ * ones (opt-in; default 0 = bit-identical legacy behaviour).
+ *
+ * Rotated variants are built by rotating the zero-angle feature points and
+ * rounding each result to an integer pixel: the model the ICP fits against
+ * then carries up to 0.5 px of per-point rounding noise that varies with the
+ * variant angle, which shows up as a pose-dependent position bias in the
+ * refined result. Training stores the pre-rounding float points alongside the
+ * int ones (rotated variants only; zero-angle extraction is already integer);
+ * this knob makes the ICP use them. The coarse search and scoring are
+ * untouched - only the refine-2 correction changes.
+ *
+ * Effect: measured on the DS6 self-rotation set (exact ground truth, full
+ * circle): see docs/review/experiments/006_icp_float_points.md. Models saved
+ * before this feature carry no float points; for those the ICP falls back to
+ * the int points regardless of this setting. enable != 0 turns it on. Last
+ * call wins; per-instance; not stored in the model file; callable any time.
+ */
+SHM_EXPORT int SHM_CALL shm_set_icp_float_points(ShmHandle handle, int32_t enable);
+
+/*
  * Opt-in normalized-correlation verification of the returned poses (opt-in;
  * default off = bit-identical behaviour). After refinement, each candidate
  * pose is re-checked by sampling the scene onto the template grid at that

@@ -19,6 +19,11 @@ struct IcpParams
     float huber_delta = 1.5f;     // px
     float max_angle_corr = 3.0f;  // deg; bounded-correction guard
     float max_pos_corr = 3.0f;    // px
+    // Non-zero: fit against Template::feats_f (exact float model points for
+    // rotated variants) when the template carries them; 0 (default) = the
+    // int-rounded feature points (bit-identical legacy behaviour).
+    // See shm_set_icp_float_points.
+    int use_float_points = 0;
 };
 
 /**

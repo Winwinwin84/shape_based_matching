@@ -361,6 +361,15 @@ Notes that matter in practice:
   point may travel to find its correspondence. Raise it only for genuinely deformed
   parts: on clean parts a larger cap was measured to **reduce** accuracy, because
   distant parallel edges can win the correspondence test.
+- `shm_set_icp_float_points(h, 1)` (mode 2 only, default 0) fits the ICP against the
+  exact float model points of rotated variants instead of the integer-rounded ones
+  (which carry up to 0.5 px per-point noise that varies with the variant angle).
+  Measured on the self-rotation set with exact ground truth (288 poses, full circle):
+  position error p95 **2.33 → 1.28 px**, angle error p95 **1.00 → 0.15°**; medians
+  improve less (0.72 → 0.66 px) — the win is in the worst poses. The coarse search
+  and the score are untouched; models saved before this feature simply keep the old
+  behaviour. Off by default (bit-identical); per-instance, not stored in the model
+  file, callable any time.
 
 ---
 
@@ -665,6 +674,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_set_auto_contrast(h, on)` | derive gradient thresholds from the template at training time |
 | `shm_set_max_candidates(h, K)` | keep only the K best candidates per template in the funnel; 0 = unlimited (default). Speeds up wide-angle / low-threshold searches (measured: full-rotation F435 283→83 ms at K=16) |
 | `shm_set_max_candidates_global(h, K)` | keep only the K best coarse candidates across **all** templates before full-resolution refinement; 0 = unlimited (default). Bounds the aggregate flood (occlusion / very low thresholds): measured 9548→1021 ms at K=512 on the occlusion benchmark, recall unchanged |
+| `shm_set_icp_float_points(h, on)` | ICP (refine mode 2) fits exact float model points of rotated variants instead of int-rounded ones; off = default (bit-identical). Worst-pose accuracy: position p95 2.33→1.28 px, angle p95 1.00→0.15° on the exact-GT self-rotation set |
 
 Full parameter documentation: `shm_api.h`. LabVIEW wiring per function:
 [labview/README.md](labview/README.md).

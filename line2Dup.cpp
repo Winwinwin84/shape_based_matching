@@ -293,6 +293,17 @@ void Template::read(const FileNode &fn)
     {
         features[i].read(*it);
     }
+
+    // Exact float level-0 points (rotated variants, P3.1). Absent in older
+    // files and in zero-angle templates -> empty -> ICP uses the int points.
+    FileNode ffn = fn["features_f"];
+    if (!ffn.empty() && ffn.size() == features.size() * 2)
+    {
+        feats_f.resize(features.size());
+        FileNodeIterator fit = ffn.begin();
+        for (size_t i = 0; i < feats_f.size(); ++i)
+            fit >> feats_f[i].x >> feats_f[i].y;
+    }
 }
 
 void Template::write(FileStorage &fs) const
@@ -310,6 +321,15 @@ void Template::write(FileStorage &fs) const
         features[i].write(fs);
     }
     fs << "]"; // features
+
+    if (!feats_f.empty())
+    {
+        fs << "features_f"
+           << "[";
+        for (size_t i = 0; i < feats_f.size(); ++i)
+            fs << feats_f[i].x << feats_f[i].y;
+        fs << "]"; // features_f
+    }
 }
 
 static Rect cropTemplates(std::vector<Template> &templates)
@@ -354,6 +374,11 @@ static Rect cropTemplates(std::vector<Template> &templates)
         {
             templ.features[j].x -= templ.tl_x;
             templ.features[j].y -= templ.tl_y;
+        }
+        for (size_t j = 0; j < templ.feats_f.size(); ++j)
+        {
+            templ.feats_f[j].x -= static_cast<float>(templ.tl_x);
+            templ.feats_f[j].y -= static_cast<float>(templ.tl_y);
         }
     }
 
@@ -2826,6 +2851,8 @@ int Detector::addTemplate_rotate(const string &class_id, int zero_id,
 
 
             tp[l].features.push_back(f_new);
+            if (l == 0)
+                tp[0].feats_f.push_back(Point2f(p_rot.x, p_rot.y)); // pre-rounding exact point
         }
         tp[l].pyramid_level = l;
     }
