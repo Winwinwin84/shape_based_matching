@@ -193,8 +193,9 @@ HSSM 90/90 + 0 FP byte-identical; each ships an experiment note in
   (`shm_set_icp_corr`, note 012 — refutes the systematic-bias hypothesis but
   collapses the rejection tail 263→287/288); 3.5b rejection policy **closed**
   by 3.5a. The 0.65 px per-angle systematic survives three root-cause
-  hypotheses and remains an honest open floor (below production instance
-  variation).
+  hypotheses and is localized to the engine-side correspondence selection
+  (warp-interpolation sweep refutes the dataset-warp theory); below production
+  instance variation, further instrumentation deferred.
 - **P4** done: 4.3 null-score calibration (`shm_measure_null_score`, note 010 —
   separation is dataset-dependent), 4.4 clutter/contrast second axis
   (`shm_measure_clutter`, note 011 — confirmed on HSSM where the score fails).
