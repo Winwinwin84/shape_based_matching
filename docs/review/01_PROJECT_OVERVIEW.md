@@ -113,7 +113,7 @@ cmake --build build --config Release --target shm shm_test shm_stress shm_prof
 | **Bitmap_HSSM** | 10 scenes × 9 instances (90) | recall/FP gate with all verify gates | 90/90 recall, 0 FP, p50 ≈ 11 ms |
 | **Pattern02** | 1 scene + template | scale-range exercise | scale 0.7–1.5 exercised |
 | **Pattern03** | 8 scenes + template, VDM (competitor) reference poses | occlusion + hard-case benchmark | 8/8 true poses, 0.6–5.9 px from VDM; occlusion cost documented in 03 |
-| **DS5** | built from F435: 5 scenes × (1 + 30 random rotations) = 155 images | rotation-search capability | 155/155 hits, angle err med 0.71° max 2.30°, pos err med 1.44 px, 12.4 ms/find with 360 variants; scripts in `tools/` |
+| **DS6** | built from F435 scene 1 (template's own source): 72 angles × 4 sub-pixel phases = 288 images, exact GT | full-circle angle-test set (exact GT) | refine 2: pos med 0.72 px, ang med 0.037°; + float points + subpixel corr: pos med 0.67 px p95 0.88 px, ICP acceptance 287/288; scripts in `tools/` (DS5, the earlier real-instance rotation set, was withdrawn 2026-12-21 — its images were generated from the wrong source folder) |
 
 ## Competitive position (summary)
 

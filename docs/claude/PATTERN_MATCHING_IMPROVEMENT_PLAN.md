@@ -180,7 +180,9 @@ Every default-path change kept F435 MD5 `3697BD259FD93424E5908782F1C9F0F8` and
 HSSM 90/90 + 0 FP byte-identical; each ships an experiment note in
 `docs/review/experiments/`. Full detail in `SHM_STATUS.md` §22.
 
-- **P0** done (instrumentation, DS5/DS6 exact-GT sets, recall/gate loggers).
+- **P0** done (instrumentation, DS6 exact-GT set, recall/gate loggers). DS5 was
+  withdrawn 2026-12-21 (images generated from the wrong source folder; data,
+  results and scripts deleted) — all capability evidence now cites DS6.
 - **P1** done: 1.1 coarse NMS **demoted** (no win), 1.3 global candidate budget
   shipped (`shm_set_max_candidates_global`). Flood frontier closed (P1.3+P2.2:
   Pattern03 9548→~400 ms).

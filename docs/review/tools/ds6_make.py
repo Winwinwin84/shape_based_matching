@@ -7,7 +7,7 @@ any detection error is pure engine error (no instance variation).
 
 Angles: 0..355 step 5 (72). Phases (extra translation): (0,0) (0.5,0) (0,0.5)
 (0.5,0.5) -> samples the fractional-pixel phase of the lattice. 288 images.
-Same canvas, part never clipped (verified in DS5: farthest corner ~395 px
+Same canvas, part never clipped (farthest corner ~395 px
 from centre inside the 965x1080 frame at every angle).
 """
 import csv, os, shutil

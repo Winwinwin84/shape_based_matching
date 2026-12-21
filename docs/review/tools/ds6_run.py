@@ -4,7 +4,8 @@ ground truth (self-rotations of the template's own source scene).
 Three passes over the same 288 images: refine 0 (integer lattice seed),
 refine 1 (sub-pixel parabola), refine 2 (sub-pixel + ICP = final). Reports
 per-level error, per 15-deg angle bucket, per fractional-pixel phase, the
-pixel-locking histogram (reviewer 3.3), and the DS5-vs-DS6 decision rule.
+pixel-locking histogram (reviewer 3.3). (The DS5-vs-DS6 decision rule was
+removed 2026-12-21 when DS5 was withdrawn; DS6's absolute numbers stand alone.)
 """
 import ctypes, csv, os, math, time
 import numpy as np, cv2
@@ -111,11 +112,6 @@ for level in (0, 1):
 
 r2 = [o for o in out if o['refine'] == 2 and o['pos_err'] != '']
 ds6_pos, ds6_ang = np.median([o['pos_err'] for o in r2]), np.median([o['ang_err'] for o in r2])
-print(f'\nDECISION (reviewer P0.1): DS6 final med pos {ds6_pos:.2f} px / ang {ds6_ang:.2f} deg '
-      f'vs DS5 1.44 px / 0.71 deg')
-if ds6_pos < 0.72:
-    print('  -> DS6 << DS5: DS5 error is dominated by INSTANCE VARIATION, not the engine')
-elif ds6_pos > 1.0:
-    print('  -> DS6 ~= DS5: the error is mostly ENGINE (grid/seed/ICP), not instance variation')
-else:
-    print('  -> mixed: engine contributes materially; instance variation adds on top')
+print(f'\nDS6 final med pos {ds6_pos:.2f} px / ang {ds6_ang:.2f} deg '
+      '(exact GT: this IS the engine error; the DS5 comparison was retired '
+      '2026-12-21 when DS5 was withdrawn)')

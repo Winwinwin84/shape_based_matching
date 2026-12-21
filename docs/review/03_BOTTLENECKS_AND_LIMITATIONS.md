@@ -103,9 +103,9 @@ runtimes above). ICP (`shm_set_refine 2`) refines position + angle to sub-pixel
 
 ## B5 — Angle grid vs runtime
 
-Full-circle search costs variant count: 16 variants ≈ 5–6 ms, 360 variants
-≈ 12.4 ms (DS5), 3060 variants ≈ seconds (with scale). At a 1° train step the
-measured angle error is med 0.71° / max 2.30° *after* ICP; without ICP the
+Full-circle search costs variant count: 16 variants ≈ 5–6 ms, 3060 variants
+≈ seconds (with scale). At a 1° train step the measured angle error on the
+exact-GT DS6 set is med **0.04°** *after* ICP (note 001); without ICP the
 error is bounded by the grid step.
 
 > **Q6.** Is there a standard trick to get continuous-angle capability without
@@ -145,7 +145,7 @@ future parallelization of the coarse scan.
   (OpenMP path) but production validation is Windows-only.
 - Test *images* are production data and are not in this repo — reviewers can
   rerun `shm_test`/`shm_stress` (self-contained, they synthesize their own
-  fixtures) but not the F435/HSSM/Pattern03/DS5 gates.
+  fixtures) but not the F435/HSSM/Pattern03/DS6 gates.
 - The occlusion pad grows the search frame; with `shm_set_search_roi` the ROI
   semantics (pad extends beyond ROI) are documented but occasionally surprise
   integrators.

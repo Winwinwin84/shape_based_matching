@@ -19,7 +19,7 @@ poses+scores).
 | feature | how | measured |
 |---|---|---|
 | sub-pixel centre | parabolic fit on the 3×3 similarity peak (`shm_set_subpixel`) | synthetic RMS 1.2 px → 0.4 px |
-| ICP SE(2) refine | point-to-point ICP on template features vs scene gradient field, SIMD inner loop (`shm_set_refine 2`) | angle error < 0.1° typical, position sub-px; DS5: median 0.71° / max 2.30° over full circle |
+| ICP SE(2) refine | point-to-point ICP on template features vs scene gradient field, SIMD inner loop (`shm_set_refine 2`) | angle error < 0.1° typical, position sub-px; DS6 exact-GT full circle: median 0.04° |
 | scale | discrete scale grid at train time (e.g. 0.05 steps); **no continuous scale refinement** (open item Q5) | Pattern02 exercised 0.7–1.5 |
 
 ## 2.3 Verification gates (all opt-in, run best-first inside NMS)
@@ -54,29 +54,28 @@ characterised (bottleneck B1).
 | `shm_get_coverages` (L4) | batch per-match coverage = 100·(matched+adjacent)/total features, quantizes the scene once per batch | 9-pose batch 5.6 ms vs 42.6 ms per-pose diagnostics (**7.6×**); score identity `score=(4m+3a)·100/(4t)` verified per pose |
 | `shm_score_visualization` | per-feature credit at one pose + **unmatched feature coordinates** (the occlusion/defect localisation) | reproduces the find score exactly (no occlusion) |
 
-## 2.6 Capability evidence (full-circle rotation test, DS5)
+## 2.6 Capability evidence (full-circle rotation test, DS6)
 
-Built from F435: 5 scenes × (original + 30 random rotations), part never
-clipped, ground truth through the same affine. Model trained 0–360°/1°
-(360 variants), min_score 65 (rationale in the DS5 README: cross-instance
-scores land 66–73, confusers ≤ 62):
+Built from F435 scene 1 — the template's own byte-exact source — so ground
+truth is exact (no instance variation): 72 angles (0..355° step 5°) × 4
+sub-pixel translation phases = 288 images, truth = the exact affine of the
+truth pose through the same warp matrix. Model trained 0–360°/1°
+(361 variants):
 
 ```
-155/155 hits (100%), 0 missed, 0 FP
-pos err:  med 1.44 px  p95 2.76  max 3.37
-ang err:  med 0.71°    p95 1.92  max 2.30°
-find time: med 12.4 ms per 965×1080 scene with 360 variants (4 threads)
-no angular dead zone (worst 45°-bucket median 2.13 px / 1.03°)
+288/288 hits, refine 2: pos err med 0.72 px, ang err med 0.037°
+with float points + subpixel correspondence (notes 006/012):
+pos med 0.67 px, p95 0.88 px, ICP acceptance 287/288
 ```
 
-**Caveat (reviewer P0.4):** these errors mix three sources — algorithmic
-error, train-grid/seed error, and *instance variation* (the template is
-cropped from scene 1 and tested on the other cells). A self-rotation set
-(rotating the template's own source scene, where ground truth is exact) is
-needed to isolate the algorithmic component before these numbers are read as
-engine accuracy limits.
+**History (2026-12-21):** the previous evidence set **DS5** (155 real-instance
+rotations, med 1.44 px / 0.71°) was **withdrawn and deleted**: its images were
+generated from the wrong source folder. DS6 replaces it as the full-circle
+capability evidence; being exact-GT, its numbers are strictly stronger — what
+is left is engine error, not instance variation (the DS5-vs-DS6 split was
+already made in experiment 001 before the withdrawal).
 
-Scripts: `tools/ds5_make.py`, `tools/ds5_run.py` (paths at top).
+Scripts: `tools/ds6_make.py`, `tools/ds6_run.py` (paths at top).
 
 ## 2.7 Performance summary (Ryzen 7 7940H, 4 workers)
 
@@ -84,7 +83,6 @@ Scripts: `tools/ds5_make.py`, `tools/ds5_run.py` (paths at top).
 |---|---|---|
 | F435 acceptance (±5°/1°) | 16 | ~5–6 ms |
 | HSSM (0° only, all gates on) | 1 | p50 ≈ 11 ms |
-| DS5 full circle | 360 | 12.4 ms |
 | Pattern03 occlusion 50% thr 30 | ~3060 | 5.2–6.7 s (see B1) |
 | Pattern03 occlusion 50% thr 90 | ~3060 | 284 ms |
 

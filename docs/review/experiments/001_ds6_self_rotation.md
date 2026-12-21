@@ -1,5 +1,15 @@
 # 001 DS6 self-rotation set (reviewer P0.1)
 
+> **Addendum (2026-12-21): DS5 withdrawn.** The DS5 baseline cited below is
+> void: the dataset's images were generated from the wrong source folder (not
+> as intended, owner's decision), and DS5 with its results has been deleted.
+> The DS6 numbers in this note stand on their own — DS6 is built directly from
+> the template's own source scene with exact GT — and the surviving conclusion
+> is the absolute one: engine final error on exact GT is **0.72 px / 0.037°**,
+> i.e. refine 2 absorbs the grid/seed error. The comparative claim against DS5
+> ("instance variation dominates DS5") is no longer supported by data and
+> should not be cited.
+
 Hypothesis (from D4/P0.1): DS5's med 1.44 px / 0.71° mixes engine error,
 grid/seed error and instance variation. If a self-rotation set (template's own
 source scene, exact GT) shows final error << DS5, then DS5 is dominated by
