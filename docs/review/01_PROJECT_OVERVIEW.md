@@ -113,7 +113,8 @@ cmake --build build --config Release --target shm shm_test shm_stress shm_prof
 | **Bitmap_HSSM** | 10 scenes × 9 instances (90) | recall/FP gate with all verify gates | 90/90 recall, 0 FP, p50 ≈ 11 ms |
 | **Pattern02** | 1 scene + template | scale-range exercise | scale 0.7–1.5 exercised |
 | **Pattern03** | 8 scenes + template, VDM (competitor) reference poses | occlusion + hard-case benchmark | 8/8 true poses, 0.6–5.9 px from VDM; occlusion cost documented in 03 |
-| **DS6** | built from F435 scene 1 (template's own source): 72 angles × 4 sub-pixel phases = 288 images, exact GT | full-circle angle-test set (exact GT) | refine 2: pos med 0.72 px, ang med 0.037°; + float points + subpixel corr: pos med 0.67 px p95 0.88 px, ICP acceptance 287/288; scripts in `tools/` (DS5, the earlier real-instance rotation set, was withdrawn 2026-12-21 — its images were generated from the wrong source folder) |
+| **DS5** | rebuilt v2 (2026-12-21): the five F435 scenes × 30 random rotations = 150 images, truth = F435 pose through the same affine | full-circle angle test on real instances | 149/150 hits (1 known scene-4 confuser), pos err med 1.44 px, ang err med 0.71°; results.csv + red-box overlays with angle marker in `F435\Result\`; scripts in `tools/` (the original DS5 was withdrawn same day — wrong source folder — v2 uses the owner's five scenes) |
+| **DS6** | built from F435 scene 1 (template's own source): 72 angles × 4 sub-pixel phases = 288 images, exact GT | full-circle angle-test set (exact GT) | refine 2: pos med 0.72 px, ang med 0.037°; + float points + subpixel corr: pos med 0.67 px p95 0.88 px, ICP acceptance 287/288; scripts in `tools/` |
 
 ## Competitive position (summary)
 

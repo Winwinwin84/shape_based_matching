@@ -44,7 +44,7 @@ build/Release/shm_test      # must print ALL TESTS PASSED
 build/Release/shm_stress    # must print 252/252 (or more)
 build/Release/shm_prof occl 50 30
 ```
-Test images (F435, HSSM, Pattern02/03, DS6, DS7) are local production data, not in git.
+Test images (F435, HSSM, Pattern02/03, DS5, DS6, DS7) are local production data, not in git.
 If they are missing, say so and use synthetic fixtures; never fabricate numbers.
 
 ## Do-not list

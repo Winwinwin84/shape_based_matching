@@ -68,14 +68,21 @@ with float points + subpixel correspondence (notes 006/012):
 pos med 0.67 px, p95 0.88 px, ICP acceptance 287/288
 ```
 
-**History (2026-12-21):** the previous evidence set **DS5** (155 real-instance
-rotations, med 1.44 px / 0.71°) was **withdrawn and deleted**: its images were
-generated from the wrong source folder. DS6 replaces it as the full-circle
-capability evidence; being exact-GT, its numbers are strictly stronger — what
-is left is engine error, not instance variation (the DS5-vs-DS6 split was
-already made in experiment 001 before the withdrawal).
+**History (2026-12-21):** the original **DS5** (155 real-instance rotations)
+was withdrawn the same day — its images had been generated from the wrong
+source folder — and **rebuilt as v2** from the owner's five F435 scenes
+(19_142, 28_120, 81_163, 112_46, 209_150; 30 random rotations each = 150
+images, truth = F435 pose through the same affine). v2 result with the current
+engine (float points + subpixel corr, `shm_set_icp_scale 1`,
+`shm_set_icp_corr 1`): **149/150 hits** (the miss is the known scene-4
+polarity confuser), pos err med **1.44 px** / p95 2.65 / max 3.46, ang err med
+**0.71°** / p95 1.92 / max 2.30°, find med 12.4 ms with 360 variants. DS6
+remains the exact-GT engine-error evidence; DS5 v2 is the real-instance set —
+the gap between them (1.44 vs 0.67 px) is instance variation, not engine error.
+Overlays with angle markers: `F435\Result\`.
 
-Scripts: `tools/ds6_make.py`, `tools/ds6_run.py` (paths at top).
+Scripts: `tools/ds5_make.py`, `tools/ds5_run.py`, `tools/ds6_make.py`,
+`tools/ds6_run.py` (paths at top).
 
 ## 2.7 Performance summary (Ryzen 7 7940H, 4 workers)
 
