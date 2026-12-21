@@ -1,0 +1,257 @@
+"""tuner.py - setup-time tuning tool: suggest best / fastest / safest config.
+
+Owner workflow (machine setup):
+  1. Capture ~20 example images with the part -> workdir\\images\\pos\\
+     Capture some images WITHOUT the part (optional but strongly recommended)
+     -> workdir\\images\\neg\\
+  2. python tuner.py <workdir> --crop        interactive ROI crop -> template.png
+     (cropping from a full frame also records source.png + roi.txt so the
+      context recipe can be evaluated)
+  3. python tuner.py <workdir>              sweep, evaluate, suggest
+  4. Production: shm_create -> shm_setup(handle, "setup_best.yml", &min_score)
+     -> shm_find(..., min_score, ...)
+
+What it does (this is a labeled parameter sweep + threshold calibration, not a
+decision tree): a reference model establishes each positive image's pose
+(pseudo-GT, saved to gt.json - edit if the top match was wrong), then every
+config in the grid is trained and measured on the SAME images:
+
+  recall   = positives with a match within pos-tol px / ang-tol deg of GT
+  min_pos  = lowest score a true instance reaches
+  max_neg  = highest score anywhere in the negatives (confuser ceiling);
+             with no negatives, the best score outside the GT window inside
+             the positives is used, and the report says FP risk is unmeasured
+  margin   = min_pos - max_neg;  suggested gate = midpoint (the note-017 rule)
+  time     = median shm_find ms over all images (thr 0, worst case)
+
+Suggestions among configs with recall == 100% and margin >= 3:
+  safest  = max margin
+  fastest = min median time
+  best    = max margin among configs within 1.25x the fastest time
+
+Outputs: report.csv, setup_safest.yml / setup_fastest.yml / setup_best.yml
+(shm_setup format). Grid: recipe (context if source.png exists, else tight)
+x angle_step {1,2} x pyramid_depth {2,3}; refine 2 + float ICP + corr fixed
+(accuracy knobs, not recall knobs). --grid full adds num_features {64,192}.
+"""
+import argparse, ctypes, csv, json, math, os, statistics, sys, time
+import numpy as np, cv2
+
+DLL = r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
+POS_TOL, ANG_TOL = 15.0, 10.0
+CTX_PAD = 12
+
+shm = ctypes.WinDLL(DLL)
+u8p = ctypes.POINTER(ctypes.c_uint8); i32 = ctypes.POINTER(ctypes.c_int32); f64 = ctypes.POINTER(ctypes.c_double)
+shm.shm_create.restype = ctypes.c_void_p; shm.shm_create.argtypes = []
+for fn, args in [('shm_set_config', [ctypes.c_void_p, ctypes.c_int32]),
+                 ('shm_set_refine', [ctypes.c_void_p, ctypes.c_int32]),
+                 ('shm_set_max_candidates', [ctypes.c_void_p, ctypes.c_int32]),
+                 ('shm_set_icp_float_points', [ctypes.c_void_p, ctypes.c_int32]),
+                 ('shm_set_icp_corr', [ctypes.c_void_p, ctypes.c_int32]),
+                 ('shm_add_template', [ctypes.c_void_p, u8p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, u8p,
+                     ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                     ctypes.c_int32, ctypes.c_char_p]),
+                 ('shm_add_template_roi', [ctypes.c_void_p, u8p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                     ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                     ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                     ctypes.c_int32, ctypes.c_char_p]),
+                 ('shm_find', [ctypes.c_void_p, u8p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p,
+                     ctypes.c_float, ctypes.c_int32, ctypes.c_float, f64, f64, f64, f64, f64, i32])]:
+    getattr(shm, fn).argtypes = args
+shm.shm_last_error.restype = ctypes.c_char_p
+def arr(m): return m.ctypes.data_as(u8p)
+def candiff(a):
+    a = a % 360.0
+    return min(a, 360.0 - a)
+
+M = 16
+def find(h, img, cls):
+    xs = (ctypes.c_double * M)(); ys = (ctypes.c_double * M)(); an = (ctypes.c_double * M)()
+    sc = (ctypes.c_double * M)(); sco = (ctypes.c_double * M)(); n = ctypes.c_int32(0)
+    t0 = time.perf_counter()
+    rc = shm.shm_find(h, arr(img), img.shape[1], img.shape[0], img.strides[0], cls,
+                      0.0, M, 0.5, xs, ys, an, sc, sco, ctypes.byref(n))
+    dt = (time.perf_counter() - t0) * 1000
+    if rc != 0:
+        raise RuntimeError(shm.shm_last_error().decode())
+    return [(xs[i], ys[i], an[i], sco[i]) for i in range(n.value)], dt
+
+def train(h, cfg, tpl, src, roi):
+    shm.shm_set_config(h, cfg['depth']); shm.shm_set_refine(h, 2)
+    shm.shm_set_max_candidates(h, 16); shm.shm_set_icp_float_points(h, 1); shm.shm_set_icp_corr(h, 1)
+    step = cfg['step']; nf = cfg.get('features', 128)
+    if cfg['recipe'] == 'context':
+        rc = shm.shm_add_template_roi(h, arr(src), src.shape[1], src.shape[0], src.strides[0],
+                                      *roi, CTX_PAD, 0.0, 360.0, step, 0.0, 0.0, 0.0, nf, b'C')
+    else:
+        rc = shm.shm_add_template(h, arr(tpl), tpl.shape[1], tpl.shape[0], tpl.strides[0], None,
+                                  0.0, 360.0, step, 0.0, 0.0, 0.0, nf, b'C')
+    if rc != 0:
+        raise RuntimeError(f"train failed ({cfg}): {shm.shm_last_error().decode()}")
+
+def crop_flow(wd):
+    pos = sorted(glob_images(os.path.join(wd, 'images', 'pos')))
+    if not pos:
+        sys.exit(f'no positive images in {wd}\\images\\pos - copy the setup captures there first')
+    img = cv2.imread(pos[0], cv2.IMREAD_GRAYSCALE)
+    print(f'crop the object in {os.path.basename(pos[0])} (drag rect; Enter=accept, c=cancel)')
+    r = cv2.selectROI('tuner crop', img, False)
+    cv2.destroyAllWindows()
+    x, y, w, h = (int(v) for v in r)
+    if w < 16 or h < 16:
+        sys.exit('crop too small')
+    cv2.imwrite(os.path.join(wd, 'template.png'), img[y:y + h, x:x + w])
+    json.dump({'source': os.path.basename(pos[0]), 'roi': [x, y, w, h]},
+              open(os.path.join(wd, 'roi.txt'), 'w'))
+    cv2.imwrite(os.path.join(wd, 'source.png'), img)
+    print(f'saved template.png + source.png + roi.txt (context recipe available). Now run: tuner.py {wd}')
+
+def glob_images(d):
+    if not os.path.isdir(d):
+        return []
+    return sorted(os.path.join(d, f) for f in os.listdir(d)
+                  if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('workdir')
+    ap.add_argument('--crop', action='store_true', help='interactive template crop from the first positive image')
+    ap.add_argument('--grid', choices=['quick', 'full'], default='quick')
+    ap.add_argument('--class', dest='cls', default=None, help='class_id for the setup files (default: workdir name)')
+    a = ap.parse_args()
+    wd = os.path.abspath(a.workdir)
+
+    if a.crop:
+        crop_flow(wd)
+        return
+
+    tpl_p = os.path.join(wd, 'template.png')
+    if not os.path.exists(tpl_p):
+        sys.exit('no template.png - run: tuner.py <workdir> --crop')
+    tpl = cv2.imread(tpl_p, cv2.IMREAD_GRAYSCALE)
+    src, roi = None, None
+    rp = os.path.join(wd, 'roi.txt')
+    if os.path.exists(os.path.join(wd, 'source.png')) and os.path.exists(rp):
+        src = cv2.imread(os.path.join(wd, 'source.png'), cv2.IMREAD_GRAYSCALE)
+        roi = json.load(open(rp))['roi']
+
+    pos_f, neg_f = glob_images(os.path.join(wd, 'images', 'pos')), glob_images(os.path.join(wd, 'images', 'neg'))
+    if not pos_f:
+        sys.exit('no positive images in images\\pos')
+    pos = [(os.path.basename(p), cv2.imread(p, cv2.IMREAD_GRAYSCALE)) for p in pos_f]
+    neg = [(os.path.basename(p), cv2.imread(p, cv2.IMREAD_GRAYSCALE)) for p in neg_f]
+    print(f'positives={len(pos)} negatives={len(neg)} template={tpl.shape[1]}x{tpl.shape[0]} '
+          f'context={"yes" if src is not None else "no"}')
+
+    # ---- pseudo-GT: reference model, top match per positive (gt.json editable) --
+    gt_p = os.path.join(wd, 'gt.json')
+    if os.path.exists(gt_p):
+        gt = json.load(open(gt_p))
+    else:
+        ref = {'recipe': 'context' if src is not None else 'tight', 'step': 1, 'depth': 2}
+        h = shm.shm_create(); train(h, ref, tpl, src, roi)
+        gt = {}
+        for name, img in pos:
+            dets, _ = find(h, img, b'C')
+            if dets:
+                gt[name] = [round(dets[0][0], 2), round(dets[0][1], 2), round(dets[0][2], 2), round(dets[0][3], 1)]
+                if dets[0][3] < 60:
+                    print(f'  WARNING {name}: reference top score {dets[0][3]:.1f} < 60 - check the crop')
+            else:
+                print(f'  WARNING {name}: reference found NOTHING - excluded from GT, will count as miss')
+        shm.shm_destroy(h)
+        json.dump(gt, open(gt_p, 'w'), indent=1)
+        print(f'wrote gt.json from the reference model - EDIT IT if a top match was wrong, then re-run')
+    print(f'GT for {len(gt)}/{len(pos)} positives')
+
+    # ---- sweep ---------------------------------------------------------------
+    grid = []
+    recipes = ['context', 'tight'] if src is not None else ['tight']
+    feats = [128] if a.grid == 'quick' else [64, 128, 192]
+    for recipe in recipes:
+        for step in (1, 2):
+            for depth in (2, 3):
+                for nf in feats:
+                    grid.append({'recipe': recipe, 'step': step, 'depth': depth, 'features': nf})
+    rows = []
+    for cfg in grid:
+        h = shm.shm_create(); train(h, cfg, tpl, src, roi)
+        pos_scores, times, recall = [], [], 0
+        for name, img in pos:
+            dets, dt = find(h, img, b'C')
+            times.append(dt)
+            g = gt.get(name)
+            near = [d for d in dets if g and math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL
+                    and candiff(d[2] - g[2]) <= ANG_TOL] if g else []
+            if near:
+                recall += 1
+                pos_scores.append(max(d[3] for d in near))
+        neg_scores = []
+        for name, img in neg:
+            dets, dt = find(h, img, b'C')
+            times.append(dt)
+            neg_scores.append(max((d[3] for d in dets), default=0.0))
+        conf_note = 'negatives'
+        if not neg:  # no negatives: confusers inside the positive frames (outside GT window)
+            conf_note = 'in-frame confusers (no negatives given - FP risk unmeasured)'
+            for name, img in pos:
+                dets, _ = find(h, img, b'C')
+                g = gt.get(name)
+                outside = [d[3] for d in dets if not (g and math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL)]
+                neg_scores.append(max(outside, default=0.0))
+        min_pos = min(pos_scores) if pos_scores else float('nan')
+        max_neg = max(neg_scores) if neg_scores else 0.0
+        margin = min_pos - max_neg if pos_scores else float('nan')
+        gate = round((min_pos + max_neg) / 2.0 * 2) / 2 if pos_scores else float('nan')
+        rows.append({**cfg, 'recall': f'{100.0 * recall / len(pos):.1f}', 'n_found': recall, 'n_pos': len(pos),
+                     'min_pos': round(min_pos, 1), 'max_confuser': round(max_neg, 1),
+                     'margin': round(margin, 1), 'gate': gate,
+                     'time_ms_med': round(statistics.median(times), 1)})
+        shm.shm_destroy(h)
+        r = rows[-1]
+        print(f"  {r['recipe']:8s} step{r['step']} d{r['depth']} f{r['features']:3d}: recall {r['recall']}%  "
+              f"min_pos {r['min_pos']:5.1f}  confuser {r['max_confuser']:5.1f}  margin {r['margin']:5.1f}  "
+              f"gate {r['gate']:5.1f}  {r['time_ms_med']:6.1f} ms")
+
+    with open(os.path.join(wd, 'report.csv'), 'w', newline='') as f:
+        wtr = csv.DictWriter(f, fieldnames=list(rows[0].keys())); wtr.writeheader(); wtr.writerows(rows)
+
+    qual = [r for r in rows if r['n_found'] == r['n_pos'] and r['margin'] >= 3]
+    if not qual:
+        print('\nNO config reached 100% recall with margin >= 3. See report.csv. Typical causes: '
+              'crop includes non-part edges, part deforms between frames, negatives contain look-alikes. '
+              'Widen --grid full, check gt.json, or re-crop with a cleaner region.')
+        return
+    safest = max(qual, key=lambda r: r['margin'])
+    fastest = min(qual, key=lambda r: r['time_ms_med'])
+    best = max((r for r in qual if r['time_ms_med'] <= 1.25 * fastest['time_ms_med']), key=lambda r: r['margin'])
+    picks = {'safest': safest, 'fastest': fastest, 'best': best}
+    cls = a.cls or os.path.basename(wd)
+    print()
+    for tag, r in picks.items():
+        p = write_setup(wd, cls, tag, r, src is not None)
+        print(f'{tag:8s} -> {os.path.basename(p)}   [{r["recipe"]} step{r["step"]} d{r["depth"]} f{r["features"]}, '
+              f'gate {r["gate"]}, margin {r["margin"]}, {r["time_ms_med"]} ms]')
+    print(f'\nconfuser source: {conf_note}')
+    print('production: shm_create -> shm_setup(handle, setup_best.yml, &min_score) -> shm_find(min_score)')
+
+def write_setup(wd, cls, tag, r, use_ctx):
+    lines = [f'class_id: {cls}']
+    if use_ctx:
+        lines += ['source: source.png',
+                  'roi: [%d, %d, %d, %d]' % tuple(json.load(open(os.path.join(wd, 'roi.txt')))['roi']),
+                  f'context_pad: {CTX_PAD}']
+    lines += ['template: template.png',
+              'angle_start: 0', 'angle_extent: 360', f'angle_step: {r["step"]}',
+              'scale_min: 0', 'scale_max: 0', 'scale_step: 0', f'num_features: {r["features"]}',
+              f'min_score: {r["gate"]}', 'settings:']
+    lines += [f'  pyramid_depth: {r["depth"]}', '  refine: 2', '  icp_float_points: 1', '  icp_corr: 1',
+              '  max_candidates: 16']
+    out = os.path.join(wd, f'setup_{tag}.yml')
+    with open(out, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    return out
+
+if __name__ == '__main__':
+    main()

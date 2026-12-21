@@ -7,6 +7,10 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp> // shm_setup reads template/source images
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #ifdef __AVX2__
 #include <immintrin.h> // orient-gate gather fast path (build sets /arch:AVX2)
 #endif
@@ -2360,6 +2364,212 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle)
     catch (...)
     {
         set_error("shm_clear: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+/* shm_setup: one-call station bring-up from a setup file (written by
+ * docs/review/tools/tuner.py or by hand). The YAML carries the template image
+ * (or a source image + ROI for the context recipe), the training parameters,
+ * the production settings, and the calibrated min_score. Order of operations
+ * is fixed: pre-train settings (pyramid depth, auto_contrast, feature
+ * sensitivity) -> train -> post-train settings (refine, ICP knobs, candidate
+ * caps, occlusion, polarity). Every step reuses the exported functions, so
+ * all their validation and error strings apply unchanged. Relative image
+ * paths resolve against the config file's directory. out_min_score (nullable)
+ * receives the calibrated threshold so the caller can pass it to shm_find.
+ * Returns SHM_ERR_IO (file/template unreadable), SHM_ERR_INVALID_ARG (missing
+ * keys, bad ROI), or the training error code. */
+SHM_EXPORT int SHM_CALL shm_setup(ShmHandle handle, const char *config_path,
+                                  double *out_min_score)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_setup: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!config_path || !config_path[0])
+        {
+            set_error("shm_setup: null config path");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+
+        // Read the config into memory: the bundled YAML parser requires the
+        // %YAML:1.0 directive, so plain hand-written files get it prepended
+        // (shm_save-written files already carry it and pass through untouched).
+        std::string text;
+        {
+            std::ifstream in(config_path, std::ios::binary);
+            if (!in)
+            {
+                set_error(std::string("shm_setup: cannot open '") + config_path + "'");
+                return SHM_ERR_IO;
+            }
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            text = ss.str();
+        }
+        if (text.compare(0, 6, "%YAML:") != 0)
+            text = "%YAML:1.0\n" + text;
+        cv::FileStorage fs(text, cv::FileStorage::READ | cv::FileStorage::MEMORY);
+        if (!fs.isOpened())
+        {
+            set_error(std::string("shm_setup: cannot parse '") + config_path + "' as YAML");
+            return SHM_ERR_IO;
+        }
+        auto rd_str = [&](const char *key, std::string &dst) {
+            cv::FileNode n = fs[key];
+            if (!n.empty())
+                n >> dst;
+        };
+        auto rd_int = [&](const char *key, int def) {
+            cv::FileNode n = fs[key];
+            return n.empty() ? def : static_cast<int>(n);
+        };
+        auto rd_flt = [&](const char *key, float def) {
+            cv::FileNode n = fs[key];
+            return n.empty() ? def : static_cast<float>(n);
+        };
+        cv::FileNode st = fs["settings"];
+        auto st_int = [&](const char *key, int def) {
+            if (st.empty())
+                return def;
+            cv::FileNode n = st[key];
+            return n.empty() ? def : static_cast<int>(n);
+        };
+        auto st_flt = [&](const char *key, float def) {
+            if (st.empty())
+                return def;
+            cv::FileNode n = st[key];
+            return n.empty() ? def : static_cast<float>(n);
+        };
+
+        std::string class_id, tpl_name, src_name;
+        rd_str("class_id", class_id);
+        rd_str("template", tpl_name);
+        rd_str("source", src_name);
+        if (class_id.empty())
+        {
+            set_error("shm_setup: config needs class_id");
+            return SHM_ERR_INVALID_ARG;
+        }
+        std::filesystem::path dir = std::filesystem::path(config_path).parent_path();
+        auto resolve = [&](const std::string &p) {
+            std::filesystem::path f(p);
+            return f.is_absolute() ? f : dir / f;
+        };
+
+        // ROI (context) training when source+roi are given; tight template otherwise.
+        std::vector<int> roi;
+        cv::FileNode rn = fs["roi"];
+        if (!rn.empty())
+            rn >> roi;
+        const bool use_roi = !src_name.empty();
+        if (use_roi && (roi.size() != 4 || roi[2] <= 0 || roi[3] <= 0))
+        {
+            set_error("shm_setup: roi must be [x, y, w, h] with w,h > 0");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (!use_roi && tpl_name.empty())
+        {
+            set_error("shm_setup: config needs template (or source + roi)");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        // Pre-train settings (order matters: depth and feature knobs must be
+        // set before training).
+        int rc = shm_set_config(handle, st_int("pyramid_depth", 2));
+        if (rc != SHM_OK)
+            return rc;
+        const int autoc = st_int("auto_contrast", 0);
+        if (autoc)
+        {
+            rc = shm_set_auto_contrast(handle, autoc);
+            if (rc != SHM_OK)
+                return rc;
+        }
+        const float feat_strong = st_flt("feature_strong", 0.f);
+        const int feat_nms = st_int("feature_nms", 0);
+        if (feat_strong != 0.f || feat_nms != 0)
+        {
+            rc = shm_set_feature_sensitivity(handle, feat_strong, feat_nms);
+            if (rc != SHM_OK)
+                return rc;
+        }
+
+        const float astart = rd_flt("angle_start", 0.f);
+        const float aextent = rd_flt("angle_extent", 0.f);
+        const float astep = rd_flt("angle_step", 0.f);
+        const float smin = rd_flt("scale_min", 0.f);
+        const float smax = rd_flt("scale_max", 0.f);
+        const float sstep = rd_flt("scale_step", 0.f);
+        const int nfeat = rd_int("num_features", 128);
+
+        if (use_roi)
+        {
+            cv::Mat src = cv::imread(resolve(src_name).string(), cv::IMREAD_GRAYSCALE);
+            if (src.empty())
+            {
+                set_error(std::string("shm_setup: cannot read source image '") + src_name + "'");
+                return SHM_ERR_IO;
+            }
+            if (roi[0] < 0 || roi[1] < 0 || roi[2] > src.cols || roi[3] > src.rows ||
+                roi[0] + roi[2] > src.cols || roi[1] + roi[3] > src.rows)
+            {
+                set_error("shm_setup: roi outside the source image");
+                return SHM_ERR_INVALID_ARG;
+            }
+            const int pad = rd_int("context_pad", 12);
+            rc = shm_add_template_roi(handle, src.data, src.cols, src.rows, static_cast<int>(src.step[0]),
+                                      roi[0], roi[1], roi[2], roi[3], pad,
+                                      astart, aextent, astep, smin, smax, sstep, nfeat,
+                                      class_id.c_str());
+        }
+        else
+        {
+            cv::Mat tpl = cv::imread(resolve(tpl_name).string(), cv::IMREAD_GRAYSCALE);
+            if (tpl.empty())
+            {
+                set_error(std::string("shm_setup: cannot read template image '") + tpl_name + "'");
+                return SHM_ERR_IO;
+            }
+            rc = shm_add_template(handle, tpl.data, tpl.cols, tpl.rows, static_cast<int>(tpl.step[0]),
+                                  nullptr, astart, aextent, astep, smin, smax, sstep, nfeat,
+                                  class_id.c_str());
+        }
+        if (rc != SHM_OK)
+            return rc;
+
+        // Post-train settings (all callable any time; applied for convenience).
+        // refine family: shm_set_subpixel is an alias for refine 1 (and 0
+        // resets refine to 0), so resolve the two keys here rather than
+        // replaying both: an explicit refine wins; subpixel alone means 1.
+        const int refine = st["refine"].empty() ? (st_int("subpixel", 0) ? 1 : 0)
+                                                : static_cast<int>(st["refine"]);
+        if ((rc = shm_set_refine(handle, refine)) != SHM_OK) return rc;
+        if ((rc = shm_set_subpixel_estimator(handle, st_int("subpixel_estimator", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_icp_float_points(handle, st_int("icp_float_points", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_icp_corr(handle, st_int("icp_corr", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_icp_scale(handle, st_int("icp_scale", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_max_deformation(handle, st_flt("max_deformation", 3.f))) != SHM_OK) return rc;
+        if ((rc = shm_set_score_relax(handle, st_flt("score_relax", 1.f))) != SHM_OK) return rc;
+        if ((rc = shm_set_max_candidates(handle, st_int("max_candidates", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_max_candidates_global(handle, st_int("max_candidates_global", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_occlusion(handle, st_int("occlusion", 0))) != SHM_OK) return rc;
+        if ((rc = shm_set_polarity(handle, st_int("polarity", 0))) != SHM_OK) return rc;
+
+        if (out_min_score)
+            *out_min_score = rd_flt("min_score", 0.f);
+        (void)inst; // settings applied through the exported setters (each locks)
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_setup: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }

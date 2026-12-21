@@ -751,6 +751,34 @@ worker 1..4:  shm_find(h, ...)             # same handle, "Run in any thread"
 shutdown VI:  shm_destroy(h)
 ```
 
+### 13.10 Suggested config from example images (setup tuner)
+
+At machine setup you usually have a handful of example frames, not a tuned
+config. `docs/review/tools/tuner.py` sweeps the meaningful knobs on *your*
+images and writes a ready-to-load setup file:
+
+```
+1. make a workdir; copy example frames (part present) into images\pos\,
+   frames without the part (recommended) into images\neg\
+2. python tuner.py <workdir> --crop      # interactive template crop
+3. python tuner.py <workdir>             # sweep + evaluate + suggest
+4. production: shm_create -> shm_setup(handle, "setup_best.yml", &gate)
+               -> shm_find(..., gate, ...)
+```
+
+The tool establishes each positive image's pose with a reference model
+(`gt.json` — edit it if the top match was wrong, then re-run), then trains every
+config in the grid on the same images and reports recall, the lowest score a
+true instance reaches, the highest confuser score, their margin, a suggested
+gate (midpoint), and median find time. Among configs with 100% recall and
+margin ≥ 3 it writes three setup files: **safest** (max margin), **fastest**
+(min time), **best** (max margin within 25% of the fastest time). Without
+`images\neg\` the false-positive risk is measured only against confusers
+inside the positive frames and the report says so. Measured example (F435,
+note 023): context recipe margin 24.1 / gate 78.5 vs tight-crop margin 5.9 —
+the sweep finds the tight-crop ceiling (§ 6.7) by itself. `shm_setup` also
+works with hand-written config files — format in `shm_api.h`.
+
 ---
 
 ## 14. Building the DLL from source
@@ -778,7 +806,7 @@ not depend on a CRT of its own across the LabVIEW boundary.
   `x=263.0 y=239.0 angle=341.0 scale=1.00 score=98.0` and `... 345 ... 80.7`.
 - `shm_stress.exe` — full validation suite (determinism, threads, sub-pixel accuracy,
   edge cases, fuzz, memory, multi-sample, score visualization, auto-depth, auto
-  contrast). Ends with `==== STRESS PASSED: 140/140 checks passed, 0 failures ====`.
+  contrast, setup). Ends with `==== STRESS PASSED: 396/396 checks passed, 0 failures ====`.
   Takes ~15–20 minutes.
 
 If the acceptance numbers move, the build is not equivalent — do not deploy it.
@@ -795,6 +823,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_add_template_roi(h, src, …, roi, context_pad, …, class_id)` | train from a ROI in a larger source image, giving every feature real scene context (recommended when the template is a crop — see § 6.7) |
 | `shm_train_from_samples(h, N, stack, …, min_support, class_id)` | train one model from N aligned crops, pruning unstable features |
 | `shm_save(h, path)` / `shm_load(h, path)` | persist / restore all models (YAML) |
+| `shm_setup(h, path, &gate)` | one-call bring-up from a setup file: settings + train + calibrated threshold (see § 13.10) |
 | `shm_clear(h)` | drop all models from the handle |
 | `shm_num_templates(h, class_id)` | how many templates a class has (NULL = total) |
 | `shm_find(h, img, …)` | locate models in a scene — the hot, concurrent call |

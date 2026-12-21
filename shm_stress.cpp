@@ -2447,6 +2447,116 @@ static void test_train_report(const cv::Mat &templ)
     shm_destroy(h);
 }
 
+// ---------------------------------------------------------------------------
+// shm_setup: one-call station bring-up from a YAML setup file (tuner output)
+// ---------------------------------------------------------------------------
+static void test_setup(const cv::Mat &scene, const cv::Mat &templ, const std::string &prefix)
+{
+    printf("\n[setup] shm_setup one-call bring-up from YAML\n");
+    double ms = -1;
+    CHECK(shm_setup(nullptr, "x", &ms) == SHM_ERR_INVALID_HANDLE,
+          "setup: null handle -> INVALID_HANDLE");
+    ShmHandle h0 = shm_create();
+    CHECK(shm_setup(h0, nullptr, &ms) == SHM_ERR_INVALID_ARG, "setup: null path -> INVALID_ARG");
+    CHECK(shm_setup(h0, "no_such_file_xyz.yml", &ms) == SHM_ERR_IO, "setup: missing file -> IO");
+
+    // Tight-crop setup: template + calibrated gate + refine 2 with subpixel: 0.
+    // Regression: shm_set_subpixel(0) resets refine to 0, so shm_setup must
+    // resolve the alias pair instead of replaying both setters.
+    cv::imwrite("shm_stress_setup_tpl.png", templ);
+    {
+        std::ofstream f("shm_stress_setup_tight.yml");
+        f << "class_id: setup_tight\n"
+          << "template: shm_stress_setup_tpl.png\n"
+          << "angle_start: 0\nangle_extent: 360\nangle_step: 15\n"
+          << "num_features: 128\nmin_score: 77.5\n"
+          << "settings:\n  refine: 2\n  subpixel: 0\n";
+    }
+    ShmHandle hs = shm_create();
+    CHECK(shm_setup(hs, "shm_stress_setup_tight.yml", &ms) == SHM_OK, "setup: tight config trains");
+    CHECK(ms == 77.5, "setup: calibrated min_score returned");
+    int32_t exp_n = -1, got_n = -1;
+    CHECK(shm_get_train_report(hs, "setup_tight", &exp_n, &got_n) == SHM_OK && got_n == exp_n && got_n == 24,
+          "setup: 24 angle variants trained (0..360 step 15, endpoint deduped)");
+    ShmHandle hnull = shm_create();
+    CHECK(shm_setup(hnull, "shm_stress_setup_tight.yml", nullptr) == SHM_OK,
+          "setup: null out_min_score accepted");
+
+    // The trained model must be bit-identical to the manual sequence
+    // (add_template with the same params + shm_set_refine(2)).
+    ShmHandle hd = shm_create();
+    shm_add_template(hd, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                     0.f, 360.f, 15.f, 0.f, 0.f, 0.f, 128, "setup_tight");
+    shm_set_refine(hd, 2);
+    FindResult a = do_find(hs, scene, "setup_tight", 0.f, 8, 0.5f);
+    FindResult b = do_find(hd, scene, "setup_tight", 0.f, 8, 0.5f);
+    CHECK(a.rc == SHM_OK && a.count > 0, "setup: setup-trained model finds the object");
+    CHECK(same_result(a, b), "setup: results bit-identical to direct add_template + setters");
+    // refine 2 must be active despite subpixel: 0 in the file. Prove it by
+    // behaviour: switching the same handle to refine 0 must change results
+    // (the scene contains matches whose refined pose is non-integer).
+    shm_set_refine(hs, 0);
+    FindResult a0 = do_find(hs, scene, "setup_tight", 0.f, 8, 0.5f);
+    CHECK(a.count > 0 && !same_result(a, a0),
+          "setup: refine 2 active (subpixel: 0 did not reset it)");
+
+    // Context setup: source + roi (the tuner's context recipe). Pose must be
+    // reported at the ROI centre, i.e. same convention as the tight crop.
+    {
+        std::ofstream f("shm_stress_setup_ctx.yml");
+        f << "class_id: setup_ctx\n"
+          << "source: " << prefix << "case1/train.png\n"
+          << "roi: [130, 110, 270, 270]\ncontext_pad: 12\n"
+          << "angle_start: 0\nangle_extent: 360\nangle_step: 15\n"
+          << "num_features: 128\nmin_score: 70\n";
+    }
+    ShmHandle hc = shm_create();
+    CHECK(shm_setup(hc, "shm_stress_setup_ctx.yml", &ms) == SHM_OK, "setup: context config trains");
+    CHECK(ms == 70.0, "setup: context min_score returned");
+    FindResult c = do_find(hc, scene, "setup_ctx", 0.f, 8, 0.5f);
+    CHECK(c.rc == SHM_OK && c.count > 0, "setup: context-trained model finds the object");
+    // Same physical instance as the tight crop (ROI-centre convention). The
+    // tolerance is loose on purpose: context vs tight extract different
+    // feature sets, so the refined pose may differ by a few px; the check
+    // guards against the context model locking onto a different instance.
+    CHECK(c.count > 0 && b.count > 0 && std::fabs(c.x[0] - b.x[0]) <= 8.0 &&
+              std::fabs(c.y[0] - b.y[0]) <= 8.0,
+          "setup: context model finds the same instance as the tight crop");
+
+    // Error paths.
+    ShmHandle he = shm_create();
+    { std::ofstream f("shm_stress_setup_bad1.yml"); f << "template: shm_stress_setup_tpl.png\n"; }
+    CHECK(shm_setup(he, "shm_stress_setup_bad1.yml", &ms) == SHM_ERR_INVALID_ARG,
+          "setup: missing class_id -> INVALID_ARG");
+    {
+        std::ofstream f("shm_stress_setup_bad2.yml");
+        f << "class_id: x\nsource: " << prefix << "case1/train.png\nroi: [-5, 0, 10, 10]\n";
+    }
+    CHECK(shm_setup(he, "shm_stress_setup_bad2.yml", &ms) == SHM_ERR_INVALID_ARG,
+          "setup: roi outside source -> INVALID_ARG");
+    { std::ofstream f("shm_stress_setup_bad3.yml"); f << "class_id: x\ntemplate: no_such_template.png\n"; }
+    CHECK(shm_setup(he, "shm_stress_setup_bad3.yml", &ms) == SHM_ERR_IO,
+          "setup: unreadable template -> IO");
+    {
+        std::ofstream f("shm_stress_setup_bad4.yml");
+        f << "class_id: x\nsource: " << prefix << "case1/train.png\nroi: [130, 110, 0, 270]\n";
+    }
+    CHECK(shm_setup(he, "shm_stress_setup_bad4.yml", &ms) == SHM_ERR_INVALID_ARG,
+          "setup: roi with w <= 0 -> INVALID_ARG");
+    {
+        std::ofstream f("shm_stress_setup_bad5.yml");
+        f << "class_id: x\ntemplate: shm_stress_setup_tpl.png\nsettings:\n  pyramid_depth: 5\n";
+    }
+    CHECK(shm_setup(he, "shm_stress_setup_bad5.yml", &ms) == SHM_ERR_INVALID_ARG,
+          "setup: bad pyramid depth propagates INVALID_ARG");
+
+    shm_destroy(h0); shm_destroy(hnull); shm_destroy(hs); shm_destroy(hd); shm_destroy(hc); shm_destroy(he);
+    std::remove("shm_stress_setup_tpl.png"); std::remove("shm_stress_setup_tight.yml");
+    std::remove("shm_stress_setup_ctx.yml"); std::remove("shm_stress_setup_bad1.yml");
+    std::remove("shm_stress_setup_bad2.yml"); std::remove("shm_stress_setup_bad3.yml");
+    std::remove("shm_stress_setup_bad4.yml"); std::remove("shm_stress_setup_bad5.yml");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2504,6 +2614,7 @@ int main(int argc, char **argv)
     test_measure_clutter(templ);
     test_roi_template(templ);
     test_train_report(templ);
+    test_setup(scene, templ, prefix);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

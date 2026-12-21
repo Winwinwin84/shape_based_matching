@@ -165,6 +165,55 @@ SHM_EXPORT int SHM_CALL shm_load(ShmHandle handle, const char* path);
 /* Remove all trained models. */
 SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle);
 
+/*
+ * One-call station bring-up from a setup file (YAML, written by
+ * docs/review/tools/tuner.py or by hand). Applies the production settings,
+ * trains the template, and returns the calibrated threshold - so production
+ * is: shm_create -> shm_setup -> shm_find(min_score from the return).
+ *
+ * Format (relative image paths resolve against the config file's folder):
+ *
+ *   class_id: part_a
+ *   template: part_a.png            # tight-crop training
+ *   source:   frame.png             # OR context training from the full frame...
+ *   roi:      [x, y, w, h]          # ...object rect in the source
+ *   context_pad: 12                 # with source+roi
+ *   angle_start: 0
+ *   angle_extent: 360               # 0 = single angle (start)
+ *   angle_step: 1
+ *   scale_min: 0                    # 0 = single scale 1.0
+ *   scale_max: 0
+ *   scale_step: 0
+ *   num_features: 128
+ *   min_score: 78.5                 # calibrated gate, returned via out_min_score
+ *   settings:                       # all optional; defaults = library defaults
+ *     pyramid_depth: 2
+ *     refine: 2
+ *     subpixel: 0                   # alias for refine 1; ignored when refine is given
+ *     subpixel_estimator: 0
+ *     icp_float_points: 1
+ *     icp_corr: 1
+ *     icp_scale: 0
+ *     max_deformation: 3.0
+ *     score_relax: 1.0
+ *     max_candidates: 16
+ *     max_candidates_global: 0
+ *     occlusion: 0
+ *     auto_contrast: 0
+ *     feature_strong: 0
+ *     feature_nms: 0
+ *     polarity: 0
+ *
+ * Order: pre-train settings -> train -> post-train settings; every step runs
+ * through the normal exported functions, so their validation and error
+ * messages apply. out_min_score may be NULL. Returns SHM_ERR_IO if the config
+ * or an image cannot be read, SHM_ERR_INVALID_ARG for missing keys or a bad
+ * ROI, or the training error (e.g. SHM_ERR_TRAIN_FAILED). Not stored anywhere
+ * by the DLL - the file IS the station configuration.
+ */
+SHM_EXPORT int SHM_CALL shm_setup(ShmHandle handle, const char* config_path,
+                                  double* out_min_score /* nullable */);
+
 /* Number of templates trained for a class (empty/NULL class_id = total).
  * Returns a negative error code on bad arguments. */
 SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char* class_id /* nullable */);

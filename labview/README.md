@@ -423,6 +423,26 @@ shm_load (handle, path C string) -> I32   (replaces all models)
 Typical production startup: `shm_create` → `shm_load("models.yml")` →
 spawn workers → each worker runs `shm_find` per frame.
 
+## shm_setup (one-call bring-up from a setup file)
+
+```
+shm_setup (handle, path C string, out_min_score Double* ) -> I32
+```
+
+`out_min_score` is a **Double** passed by reference (a 1-element Double control
+wired as a pointer, like `shm_find`'s `out_count`); read it after the call and
+feed it to `shm_find`'s `min_score`. Pass a NULL pointer to ignore it.
+
+Reads a YAML setup file (written by `docs/review/tools/tuner.py` or by hand),
+applies the production settings, trains the template, and returns the
+calibrated threshold — so a tuned station's whole startup is
+`shm_create` → `shm_setup("setup_best.yml", &gate)` → workers run
+`shm_find(..., gate, ...)`. Relative image paths in the file resolve against
+the file's folder, so keep `setup_best.yml` next to its `template.png` /
+`source.png`. It replaces any models on the handle (call before spawning
+workers). Errors: -4 file/image unreadable, -2 missing key or bad ROI, -3
+training failed. See USER_MANUAL § 13.10 for the tuner workflow.
+
 ## Error handling
 
 Any negative return is an error; wire `shm_last_error() -> C string` to a

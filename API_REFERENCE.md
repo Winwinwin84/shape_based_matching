@@ -253,6 +253,35 @@ int shm_clear(ShmHandle handle);
 Remove all trained models. Settings behave as documented per setter (most are
 re-applied automatically; the search ROI is untouched).
 
+#### `shm_setup`
+
+```c
+int shm_setup(ShmHandle handle, const char* config_path,
+              double* out_min_score /* nullable */);
+```
+
+One-call station bring-up from a **setup file** (YAML — the format written by
+`docs/review/tools/tuner.py`, or by hand). The file carries the template image
+(or a source image + ROI for the context recipe), the training parameters, the
+production settings, and the calibrated `min_score`. Fixed order of
+operations: pre-train settings (pyramid depth, auto_contrast, feature
+sensitivity) → train → post-train settings (refine family, candidate caps,
+occlusion, polarity). Every step runs through the normal exported functions,
+so their validation and error messages apply unchanged. Relative image paths
+resolve against the config file's directory. `out_min_score` (nullable)
+receives the calibrated threshold to pass to `shm_find`.
+
+Production sequence becomes: `shm_create → shm_setup → shm_find(min_score)`.
+Full key list in `shm_api.h`. Notes: plain hand-written YAML is accepted (the
+`%YAML:1.0` directive is added automatically when missing); the `subpixel` key
+is an alias for `refine: 1` and is ignored when `refine` is present. Returns
+`SHM_ERR_IO` (config/image unreadable), `SHM_ERR_INVALID_ARG` (missing keys,
+bad ROI), or the training error code. Takes an exclusive lock like training —
+call at startup, not per frame. See USER_MANUAL §13.10 for the tuner workflow
+that produces the file.
+
+---
+
 #### `shm_num_templates`
 
 ```c
@@ -840,6 +869,17 @@ xs[16], ys[16], an[16], sc[16], sco[16]; int n
 rc = shm_find(h, gray, W, H, 0, "part_a", 70.0, 16, 0.5,
               xs, ys, an, sc, sco, &n)
 if (rc < 0) msg = shm_last_error()
+```
+
+**One-call alternative to the two sequences above** (when the station was tuned
+with `tuner.py` or a setup file was hand-written):
+
+```
+h = shm_create()
+shm_set_num_threads(1)
+double gate
+shm_setup(h, "setup_best.yml", &gate)     // settings + train + calibrated gate
+... shm_find(h, ..., gate, ...) per frame
 ```
 
 ---
