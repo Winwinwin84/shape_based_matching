@@ -21,8 +21,10 @@ PHASES = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)]
 SCALES = [round(0.90 + 0.0125 * i, 4) for i in range(17)]
 
 os.makedirs(os.path.join(DST, 'images'), exist_ok=True)
+os.makedirs(os.path.join(DST, 'Template'), exist_ok=True)
+os.makedirs(os.path.join(DST, 'result'), exist_ok=True)
 shutil.copy2(os.path.join(SRC, 'Template', 'Template_F435.png'),
-             os.path.join(DST, 'Template_F435.png'))
+             os.path.join(DST, 'Template', 'Template_F435.png'))
 
 truth = next(r for r in csv.DictReader(open(os.path.join(SRC, 'truth.csv')))
              if r['scene'] == SCENE)

@@ -25,6 +25,9 @@ behaviour**. Every improvement is measured before it is claimed.
    `docs/review/experiments/NNN_<name>.md`.
 6. Each new feature adds a `[block]` to `shm_stress` (target stays 100% pass;
    current 252/252 only grows) and updates `USER_MANUAL.md` + `labview/README.md`.
+7. Test datasets follow [docs/review/TEST_RULES.md](docs/review/TEST_RULES.md):
+   `Template\` + `result\` (overlays only) + root-level `results.csv` naming its
+   training recipe; runners in `docs/review/tools/` write exactly those paths.
 
 ## Loop for every change
 1. State a **falsifiable hypothesis** with an expected number

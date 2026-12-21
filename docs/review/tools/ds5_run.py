@@ -15,6 +15,10 @@ confound rotation capability with instance variation.
 Outputs, both in DS5\\results\\: results.csv (one row per image) and
 visual-check overlays as .jpg (quality 90) - red detected box + angle arrow +
 angle label, green expected box.
+
+NOTE: superseded by ds5_run_v3.py; kept as the v2 record. Its output layout
+predates docs/review/TEST_RULES.md (result\\ + root-level results.csv) - do not
+re-run this script; re-running writes the old-style folder back.
 """
 import ctypes, csv, os, time, math
 import numpy as np, cv2

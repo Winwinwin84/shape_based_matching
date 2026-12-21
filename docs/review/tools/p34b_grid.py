@@ -29,7 +29,7 @@ for fn, args in [('shm_set_config', [ctypes.c_void_p, ctypes.c_int32]),
 shm.shm_last_error.restype = ctypes.c_char_p
 def arr(m): return m.ctypes.data_as(u8p)
 
-tpl = cv2.imread(os.path.join(DST, 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
+tpl = cv2.imread(os.path.join(DST, 'Template', 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
 rows = list(csv.DictReader(open(os.path.join(DST, 'manifest.csv'))))
 imgs = {r['image']: cv2.imread(os.path.join(DST, 'images', r['image']), cv2.IMREAD_GRAYSCALE) for r in rows}
 

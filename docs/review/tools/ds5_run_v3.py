@@ -13,10 +13,9 @@ Changes vs v2 (ds5_run.py, kept as the record of the tight-recipe run):
 - results.csv gains train_recipe / min_score columns (round-2 rule: every
   number names its recipe).
 
-Outputs, both in DS5\\results\\ (replaces the v2 files): results.csv (one row
-per image) and overlays as .jpg (quality 90) - red detected box + angle arrow
-+ label, green expected box (4-px colored + 1-px black core, true-direction
-arrows).
+Outputs per docs/review/TEST_RULES.md: overlays (red detected box + angle arrow
++ label, green expected box; 4-px colored + 1-px black core, .jpg quality 90)
+in DS5\\result\\; results.csv (one row per image) at the DS5 root.
 """
 import ctypes, csv, os, time, math
 import numpy as np, cv2
@@ -24,7 +23,7 @@ import numpy as np, cv2
 DLL = r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
 SRC = r'D:\OpenCode\Projects\BitmapAI\Image\F435'
 DST = r'D:\OpenCode\Projects\BitmapAI\Image\DS5'
-VIS = r'D:\OpenCode\Projects\BitmapAI\Image\DS5\results'
+VIS = r'D:\OpenCode\Projects\BitmapAI\Image\DS5\result'
 POS_TOL, ANG_TOL = 15.0, 10.0
 GATE = 75.0
 ROI = (256, 215, 287, 228)  # x, y, w, h in the source image (note 014 audit)
@@ -147,7 +146,7 @@ for r in rows:
     cv2.imwrite(os.path.join(VIS, os.path.splitext(r['image'])[0] + '.jpg'), vis,
                 [cv2.IMWRITE_JPEG_QUALITY, 90])
 
-with open(os.path.join(VIS, 'results.csv'), 'w', newline='') as f:
+with open(os.path.join(DST, 'results.csv'), 'w', newline='') as f:
     wtr = csv.DictWriter(f, fieldnames=list(out[0].keys()))
     wtr.writeheader(); wtr.writerows(out)
 

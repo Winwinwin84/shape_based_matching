@@ -31,7 +31,7 @@ def candiff(a):
     a = a % 360.0
     return min(a, 360.0 - a)
 
-tpl = cv2.imread(os.path.join(DST, 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
+tpl = cv2.imread(os.path.join(DST, 'Template', 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
 rows = list(csv.DictReader(open(os.path.join(DST, 'manifest.csv'))))
 imgs = {r['image']: cv2.imread(os.path.join(DST, 'images', r['image']), cv2.IMREAD_GRAYSCALE) for r in rows}
 

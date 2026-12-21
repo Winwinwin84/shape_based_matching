@@ -40,7 +40,7 @@ def find(shm, h, img, cls, thr=50.0):
 
 # ---------------- DS7: scale set ----------------
 DST = r'D:\OpenCode\Projects\BitmapAI\Image\DS7'
-tpl = cv2.imread(os.path.join(DST, 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
+tpl = cv2.imread(os.path.join(DST, 'Template', 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
 rows = list(csv.DictReader(open(os.path.join(DST, 'manifest.csv'))))
 imgs = {r['image']: cv2.imread(os.path.join(DST, 'images', r['image']), cv2.IMREAD_GRAYSCALE) for r in rows}
 
@@ -73,7 +73,7 @@ for step, name in ((0.05, 'fine grid 0.05 (9 scales)'), (0.1, 'coarse grid 0.1 (
 
 # ---------------- DS6: rotation set, scale must stay 1 ----------------
 D6 = r'D:\OpenCode\Projects\BitmapAI\Image\DS6'
-tpl6 = cv2.imread(os.path.join(D6, 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
+tpl6 = cv2.imread(os.path.join(D6, 'Template', 'Template_F435.png'), cv2.IMREAD_GRAYSCALE)
 rows6 = list(csv.DictReader(open(os.path.join(D6, 'manifest.csv'))))
 imgs6 = {r['image']: cv2.imread(os.path.join(D6, 'images', r['image']), cv2.IMREAD_GRAYSCALE) for r in rows6}
 
