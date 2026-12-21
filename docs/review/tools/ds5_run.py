@@ -50,10 +50,14 @@ def draw_pose(img, x, y, ang, tw, th, color, label, scale=1.0, arrow_len=90.0):
     """Rotated template box + angle arrow pointing ALONG the true orientation.
     The expected box is drawn slightly larger with a longer arrow so both stay
     visible when they coincide (arrows must never be reversed: a flipped
-    ground-truth arrow reads as a 180-deg truth error)."""
+    ground-truth arrow reads as a 180-deg truth error).
+    Boxes get a 4-px colored line with a 1-px black core: some viewers render
+    thin pure-color lines as black, and the black core keeps the box visible
+    there while the colored halo keeps the red/green meaning everywhere else."""
     ov = cv2.RotatedRect((float(x), float(y)), (float(tw) * scale, float(th) * scale), float(-ang))
     v = cv2.boxPoints(ov).astype(np.int32)
-    cv2.polylines(img, [v], True, color, 2)
+    cv2.polylines(img, [v], True, color, 4)
+    cv2.polylines(img, [v], True, (0, 0, 0), 1)
     d = ov.points()
     e = d[1] - d[0]
     n = math.hypot(e[0], e[1]) or 1.0
