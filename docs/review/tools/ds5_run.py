@@ -46,17 +46,18 @@ def candiff(a):
     a = a % 360.0
     return min(a, 360.0 - a)
 
-def draw_pose(img, x, y, ang, tw, th, color, label, scale=1.0, arrow_back=False):
-    """Rotated template box + angle arrow (arrow along the box's first edge).
-    The expected box is drawn slightly larger with a reversed arrow so it stays
-    visible when it coincides with the detected box."""
+def draw_pose(img, x, y, ang, tw, th, color, label, scale=1.0, arrow_len=90.0):
+    """Rotated template box + angle arrow pointing ALONG the true orientation.
+    The expected box is drawn slightly larger with a longer arrow so both stay
+    visible when they coincide (arrows must never be reversed: a flipped
+    ground-truth arrow reads as a 180-deg truth error)."""
     ov = cv2.RotatedRect((float(x), float(y)), (float(tw) * scale, float(th) * scale), float(-ang))
     v = cv2.boxPoints(ov).astype(np.int32)
     cv2.polylines(img, [v], True, color, 2)
     d = ov.points()
-    e = (d[0] - d[1]) if arrow_back else (d[1] - d[0])
+    e = d[1] - d[0]
     n = math.hypot(e[0], e[1]) or 1.0
-    tip = (float(x) + e[0] / n * 90.0, float(y) + e[1] / n * 90.0)
+    tip = (float(x) + e[0] / n * arrow_len, float(y) + e[1] / n * arrow_len)
     cv2.arrowedLine(img, (int(x), int(y)), (int(tip[0]), int(tip[1])), color, 2, tipLength=0.25)
     cv2.putText(img, label, (int(x) - 40, int(y) - int(th * scale) // 2 - 8),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
@@ -126,7 +127,7 @@ for r in rows:
 
     vis = cv2.cvtColor(img, cv2.IMREAD_GRAYSCALE)
     draw_pose(vis, tx, ty, exp_ang, tpl.shape[1], tpl.shape[0], (0, 200, 0), 'expected',
-              scale=1.08, arrow_back=True)
+              scale=1.08, arrow_len=125.0)
     if dets:
         draw_pose(vis, dx, dy, da, tpl.shape[1], tpl.shape[0], (0, 0, 255), f'det {da:.1f}deg')
     cv2.imwrite(os.path.join(VIS, r['image']), vis)
