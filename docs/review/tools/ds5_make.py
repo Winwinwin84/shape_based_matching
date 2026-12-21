@@ -81,7 +81,7 @@ are all scene 19_142 (weakest instance) scoring 63.3-65.0, i.e. just below
 the threshold - the poses are found at thr 63.
 
 Runner: `docs/review/tools/ds5_run.py` -> `results.csv` + red-box overlays
-with angle marker, both in `results\\`.
+with angle marker (.jpg, quality 90), both in `results\\`.
 
 The first DS5 (2026-12 review cycle) was withdrawn: its images came from the
 wrong source folder; this v2 replaces it.

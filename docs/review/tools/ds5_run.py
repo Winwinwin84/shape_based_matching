@@ -13,8 +13,8 @@ interpolation; confusers <= 62), so the same-instance gate of 70 would
 confound rotation capability with instance variation.
 
 Outputs, both in DS5\\results\\: results.csv (one row per image) and
-visual-check overlays - red detected box + angle arrow + angle label, green
-expected box.
+visual-check overlays as .jpg (quality 90) - red detected box + angle arrow +
+angle label, green expected box.
 """
 import ctypes, csv, os, time, math
 import numpy as np, cv2
@@ -129,12 +129,16 @@ for r in rows:
                     pos_err_px=f'{perr:.2f}' if dets else '', ang_err_deg=f'{aerr:.2f}' if dets else '',
                     hit=int(hit), n_detections=len(dets), fp=nfp, time_ms=f'{dt:.1f}'))
 
-    vis = cv2.cvtColor(img, cv2.IMREAD_GRAYSCALE)
+    # proper 3-channel clone: cv2.cvtColor(img, cv2.IMREAD_GRAYSCALE) is a
+    # constant misuse (code 0 = BGR2BGRA) and yields 4-channel BGRA whose
+    # alpha stays 0 -> viewers composite the overlay as BLACK (owner found).
+    vis = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     draw_pose(vis, tx, ty, exp_ang, tpl.shape[1], tpl.shape[0], (0, 200, 0), 'expected',
               scale=1.08, arrow_len=125.0)
     if dets:
         draw_pose(vis, dx, dy, da, tpl.shape[1], tpl.shape[0], (0, 0, 255), f'det {da:.1f}deg')
-    cv2.imwrite(os.path.join(VIS, r['image']), vis)
+    cv2.imwrite(os.path.join(VIS, os.path.splitext(r['image'])[0] + '.jpg'), vis,
+                [cv2.IMWRITE_JPEG_QUALITY, 90])
 
 with open(os.path.join(VIS, 'results.csv'), 'w', newline='') as f:
     wtr = csv.DictWriter(f, fieldnames=list(out[0].keys()))
