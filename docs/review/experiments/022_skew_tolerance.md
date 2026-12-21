@@ -65,3 +65,11 @@ pays above ~10° skew).
 
 Dataset: `BitmapAI\Image\DS8` (README documents the GT convention).
 Scripts: `ds8_make.py`, `ds8_run.py`. Overlays in `DS8\result\`.
+
+Addendum (owner catch, same day): the first overlay pass drew the green
+expected arrow along the ROI x-edge; OpenCV 5 boxPoints orders the red
+RotatedRect so its arrow edge (d1-d0) is the HEIGHT direction - the engine's
+angle-0 reference is the crop's -y. Green now draws along the transformed
+-y edge (c3->c0), matching the red box's physical direction. Numbers
+unaffected (truth_angle was engine-verified: zero-skew 0.0 vs 0.0, hits
+<=4.2 deg); overlays regenerated.

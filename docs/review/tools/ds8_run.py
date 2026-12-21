@@ -86,7 +86,11 @@ def draw_quad(img, pts, color, label):
     v = np.array(pts, dtype=np.int32)
     cv2.polylines(img, [v], True, color, 4)
     cv2.polylines(img, [v], True, (0, 0, 0), 1)
-    e = v[1] - v[0]
+    # Arrow along the ROI's -y edge (c3 -> c0): OpenCV 5 boxPoints orders the
+    # red RotatedRect so its arrow edge (d1-d0) is the HEIGHT direction, i.e.
+    # the engine's angle-0 reference is the crop's -y. Drawing green along the
+    # x edge (c0->c1) reads as a +90-deg truth offset (owner catch, 2026-12-21).
+    e = v[0] - v[3]
     n = math.hypot(e[0], e[1]) or 1.0
     c = v.mean(axis=0)
     tip = (c[0] + e[0] / n * 125.0, c[1] + e[1] / n * 125.0)
