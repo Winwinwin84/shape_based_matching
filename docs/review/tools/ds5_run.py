@@ -12,16 +12,16 @@ instances of similar cells (cross-instance scores 66-73 after rotation
 interpolation; confusers <= 62), so the same-instance gate of 70 would
 confound rotation capability with instance variation.
 
-Outputs: DS5\\results.csv (one row per image) and visual-check overlays -
-red detected box + angle arrow + angle label, green expected box - into
-F435\\Result\\ (owner's requested location).
+Outputs, both in DS5\\images\\Results\\: results.csv (one row per image) and
+visual-check overlays - red detected box + angle arrow + angle label, green
+expected box.
 """
 import ctypes, csv, os, time, math
 import numpy as np, cv2
 
 DLL = r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
 DST = r'D:\OpenCode\Projects\BitmapAI\Image\DS5'
-VIS = r'D:\OpenCode\Projects\BitmapAI\Image\F435\Result'
+VIS = r'D:\OpenCode\Projects\BitmapAI\Image\DS5\images\Results'
 POS_TOL, ANG_TOL = 15.0, 10.0
 os.makedirs(VIS, exist_ok=True)
 
@@ -131,7 +131,7 @@ for r in rows:
         draw_pose(vis, dx, dy, da, tpl.shape[1], tpl.shape[0], (0, 0, 255), f'det {da:.1f}deg')
     cv2.imwrite(os.path.join(VIS, r['image']), vis)
 
-with open(os.path.join(DST, 'results.csv'), 'w', newline='') as f:
+with open(os.path.join(VIS, 'results.csv'), 'w', newline='') as f:
     wtr = csv.DictWriter(f, fieldnames=list(out[0].keys()))
     wtr.writeheader(); wtr.writerows(out)
 
