@@ -242,8 +242,13 @@ Training quality is decided here, not by tuning later.
   edges fails with `SHM_ERR_TRAIN_FAILED`. In practice, below about 32 px on a side
   there are too few edges for a dependable model.
 
-The DLL pads the crop internally so rotated variants never clip, so you do **not**
-need to add margin yourself.
+The DLL pads the crop internally so rotated variants never clip — but that padding
+is *synthetic*, not real pixels. Edges that run right up to the crop border are
+learned from a replicated gradient that does not exist in the scene, and they can
+never match again in the field: a byte-exact copy of the crop then scores ~70
+instead of ~100. If any important edge touches or nearly touches the crop border,
+train with **`shm_add_template_roi` (§ 6.7)** instead — it gives every feature its
+real scene context — or exclude the border strip with a mask (§ 6.3).
 
 ### 6.2 Parameters
 
@@ -303,6 +308,36 @@ real contour survives.
 - In LabVIEW, stack the crops back-to-back into one 1D byte array and pass its
   pointer.
 - `num_samples = 1` is exactly `shm_add_template`.
+
+### 6.7 Training directly from a source image (`shm_add_template_roi`)
+
+When your template is a rectangle cut out of a captured image (the usual case),
+prefer this over cropping the pixels out yourself:
+
+```
+shm_add_template_roi(handle, gray, W, H, 0, roi_x, roi_y, roi_w, roi_h,
+                     context_pad, angle_start, angle_extent, angle_step,
+                     scale_min, scale_max, scale_step, num_features, class_id)
+```
+
+You pass the **full source image** and the object rectangle; the library keeps
+`context_pad` pixels of the real surroundings around the ROI as gradient context
+and masks training to the ROI itself. Every feature — including ones at the ROI
+border — is then extracted from the same pixels it will see in the field.
+
+- `context_pad`: use **12** (the minimum that fully works is ~6; the support
+  radius of the internal blur + gradient + vote is ~5 px).
+- The reported pose is the ROI centre `(roi_x + roi_w/2, roi_y + roi_h/2)` —
+  identical to `shm_add_template` on the tight crop, so it is a drop-in change
+  that only improves scores, never positions.
+- If the ROI sits closer to the image edge than `context_pad`, the missing side
+  is zero-filled (those features degrade like a tight crop — position the ROI
+  with margin when you can).
+- **Score scale shifts**: models trained this way score ~90–100 on true instances
+  instead of the ~70 ceiling a tight crop produces. Recalibrate any threshold you
+  calibrated on tight-crop scores (self-match audit: a byte-exact source must
+  score ~100 at its own pose — if it doesn't, fix the training, don't lower the
+  gate).
 
 ---
 
@@ -738,6 +773,7 @@ If the acceptance numbers move, the build is not equivalent — do not deploy it
 | `shm_create()` | new instance (returns handle, NULL on failure) |
 | `shm_destroy(h)` | free it (safe with in-flight finds) |
 | `shm_add_template(h, img, …, class_id)` | train one model from one crop |
+| `shm_add_template_roi(h, src, …, roi, context_pad, …, class_id)` | train from a ROI in a larger source image, giving every feature real scene context (recommended when the template is a crop — see § 6.7) |
 | `shm_train_from_samples(h, N, stack, …, min_support, class_id)` | train one model from N aligned crops, pruning unstable features |
 | `shm_save(h, path)` / `shm_load(h, path)` | persist / restore all models (YAML) |
 | `shm_clear(h)` | drop all models from the handle |

@@ -2327,6 +2327,77 @@ static void test_measure_clutter(const cv::Mat & /*templ*/)
     shm_destroy(h);
 }
 
+static void test_roi_template(const cv::Mat &templ)
+{
+    printf("\n[roitemplate] shm_add_template_roi\n");
+    // composite() pastes the template byte-exactly at integer (120,100) on a
+    // replicated-border scene. The tight-crop model degrades on this fixture
+    // (coarse ~55, see [subpixel]); the ROI model trains with the real border
+    // pixels as context and must not. Note 014's claim, pinned on synthetic data.
+    const int S = 640, rx = 120, ry = 100;
+    const double pcx = rx + templ.cols / 2.0, pcy = ry + templ.rows / 2.0;
+    cv::Mat scene = composite(templ, pcx, pcy, S);
+
+    CHECK(shm_add_template_roi(nullptr, scene.data, S, S, scene.step,
+                               rx, ry, templ.cols, templ.rows, 12,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "roi") == SHM_ERR_INVALID_HANDLE,
+          "roitemplate: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_add_template_roi(h, scene.data, S, S, scene.step,
+                               -4, ry, templ.cols, templ.rows, 12,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "roi") == SHM_ERR_INVALID_ARG,
+          "roitemplate: ROI off-image -> INVALID_ARG");
+    CHECK(shm_add_template_roi(h, scene.data, S, S, scene.step,
+                               rx, ry, 2, templ.rows, 12,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "roi") == SHM_ERR_INVALID_ARG,
+          "roitemplate: ROI too small -> INVALID_ARG");
+    CHECK(shm_add_template_roi(h, scene.data, S, S, scene.step,
+                               rx, ry, templ.cols, templ.rows, -1,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "roi") == SHM_ERR_INVALID_ARG,
+          "roitemplate: negative pad -> INVALID_ARG");
+    CHECK(shm_add_template_roi(h, scene.data, S, S, scene.step,
+                               0, 0, 120, 120, 12,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 64, "roiedge") == SHM_OK,
+          "roitemplate: ROI at image edge trains (zero-filled context)");
+    shm_destroy(h);
+
+    ShmHandle hr = shm_create(), ht = shm_create();
+    CHECK(shm_add_template_roi(hr, scene.data, S, S, scene.step,
+                               rx, ry, templ.cols, templ.rows, 12,
+                               0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "roi") == SHM_OK,
+          "roitemplate: train context model");
+    CHECK(shm_add_template(ht, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 128, "tight") == SHM_OK,
+          "roitemplate: train tight-crop model");
+
+    auto best_of = [](const FindResult &r) {
+        int b = 0;
+        for (int i = 1; i < r.count; ++i) if (r.score[i] > r.score[b]) b = i;
+        return b;
+    };
+    FindResult r1 = do_find(hr, scene, "roi", 40.f, 4, 0.5f);
+    FindResult r2 = do_find(hr, scene, "roi", 40.f, 4, 0.5f);
+    FindResult rt = do_find(ht, scene, "tight", 40.f, 4, 0.5f);
+    CHECK(r1.rc == SHM_OK && r1.count >= 1, "roitemplate: context model finds instance");
+    CHECK(rt.rc == SHM_OK && rt.count >= 1, "roitemplate: tight model finds instance");
+    CHECK(same_result(r1, r2), "roitemplate: two finds bit-identical");
+    if (r1.count >= 1 && rt.count >= 1)
+    {
+        const int b = best_of(r1), bt = best_of(rt);
+        printf("  context %.1f @ (%.1f,%.1f) vs tight %.1f @ (%.1f,%.1f), paste centre (%.0f,%.0f)\n",
+               r1.score[b], r1.x[b], r1.y[b], rt.score[bt], rt.x[bt], rt.y[bt], pcx, pcy);
+        CHECK(std::abs(r1.x[b] - pcx) <= 2.0 && std::abs(r1.y[b] - pcy) <= 2.0,
+              "roitemplate: pose == ROI centre (+-2 px)");
+        CHECK(std::abs(r1.x[b] - rt.x[bt]) <= 4.0 && std::abs(r1.y[b] - rt.y[bt]) <= 4.0,
+              "roitemplate: context pose == tight pose (+-1 coarse lattice cell; a canvas-vs-ROI-centre "
+              "bug would shift by the full 12 px pad)");
+        CHECK(r1.score[b] >= 85.0, "roitemplate: byte-exact instance with real context scores >= 85");
+        CHECK(r1.score[b] > rt.score[bt], "roitemplate: context training beats tight (note 014)");
+    }
+    shm_destroy(hr);
+    shm_destroy(ht);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2382,6 +2453,7 @@ int main(int argc, char **argv)
     test_null_score(templ);
     test_icp_corr(templ);
     test_measure_clutter(templ);
+    test_roi_template(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

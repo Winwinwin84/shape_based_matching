@@ -204,6 +204,39 @@ shm_add_template(
 For IMAQ images: `IMAQ GetImagePixelPtr` (U8) + `IMAQ GetImageSize` (cols/rows)
 — zero copy into the DLL.
 
+## shm_add_template_roi (training from a ROI in a larger image — recommended when the template is a crop)
+
+Same role as `shm_add_template`, but you pass the **whole source image** plus the
+object rectangle; the DLL keeps `context_pad` px of real surroundings as gradient
+context and masks training to the ROI. This removes the ~70 self-match ceiling a
+tight crop hits (features at the crop border can never match in the field) — true
+instances score ~90–100 instead. Reported pose is the ROI centre, identical to a
+tight-crop model, so it is a drop-in.
+
+```
+shm_add_template_roi(
+  handle            Pointer
+  gray              Pointer  <- the FULL source image (U8 2D array / IMAQ ptr)
+  width  height     I32      <- source cols, rows
+  step              I32      <- 0 = packed
+  roi_x roi_y       I32      <- object rectangle top-left in the source
+  roi_w roi_h       I32      <- object rectangle size
+  context_pad       I32      <- 12 recommended (min ~6)
+  angle_start       Single   e.g. 0
+  angle_extent      Single   e.g. 360 (0 = no rotation invariance)
+  angle_step        Single   e.g. 1  (<=0 -> 15)
+  scale_min         Single   0 = single scale 1.0
+  scale_max         Single   0
+  scale_step        Single   0
+  num_features      I32      0 = default; 128 recommended
+  class_id          C string "part_a"
+) -> I32 error (0 = OK)
+```
+
+For IMAQ: pass the full image's pixel pointer + size, and wire the ROI rectangle
+as four I32s. If the ROI is nearer an image edge than `context_pad`, that side is
+zero-filled (features there degrade like a tight crop) — keep margin where you can.
+
 ## shm_train_from_samples (multi-sample training — optional, replaces shm_add_template for a class)
 
 Trains one class from several **pre-aligned** crops of the same object and keeps only

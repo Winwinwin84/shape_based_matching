@@ -11,7 +11,7 @@ Read in order:
 | [01_PROJECT_OVERVIEW.md](01_PROJECT_OVERVIEW.md) | what shm.dll is, hard constraints, architecture, API surface, how to build & test, datasets, competitive position |
 | [02_WHAT_WE_BUILT.md](02_WHAT_WE_BUILT.md) | the work done so far, every feature with its measured numbers, the acceptance gates |
 | [03_BOTTLENECKS_AND_LIMITATIONS.md](03_BOTTLENECKS_AND_LIMITATIONS.md) | honest measured limitations + the specific questions we want advice on |
-| `experiments/` | one note per change/investigation (001–014): hypothesis, before/after numbers, verdict — including negative results |
+| `experiments/` | one note per change/investigation (001–016): hypothesis, before/after numbers, verdict — including negative results |
 | [../claude/ROUND2_REVIEW.md](../claude/ROUND2_REVIEW.md) | reviewer round-2: finding F1 — the ~70 self-match ceiling is a training artifact; **confirmed on F435 by note 014** |
 | `tools/` | dataset builders + runners (DS5 real-instance rotation set, DS6/DS7 exact-GT sets) and the per-experiment harness scripts |
 

@@ -141,8 +141,11 @@ future parallelization of the coarse scan.
 
 ## B8 — Integration friction (not algorithmic)
 
-- Windows x64 MSVC is the shipped target; the CMake also builds on GCC/Clang
-  (OpenMP path) but production validation is Windows-only.
+- Windows x64 MSVC is the shipped target. The GCC/Clang (OpenMP) path in CMake
+  does **not** currently build: MSVC-specific intrinsics and casts need
+  [../claude/patches/gcc_linux_portability.patch](../claude/patches/gcc_linux_portability.patch)
+  (reviewer-supplied, filed but **not applied** — no Linux production target,
+  so it is unvalidated here). Production validation is Windows-only either way.
 - Test *images* are production data and are not in this repo — reviewers can
   rerun `shm_test`/`shm_stress` (self-contained, they synthesize their own
   fixtures) but not the F435/HSSM/Pattern03/DS6 gates.
@@ -207,10 +210,10 @@ but erodes the confuser margin (needs FP re-check on real scenes).
 |---|---|---|---|
 | B1 | occlusion search 5–50× cost, geometric pruning exhausted | knob-governed (thr/cap/ROI), documented | high |
 | B2 | pair gate × occlusion flood > 13 min | forbidden combination, documented | medium |
-| B3 | thin cross-instance score margin | root cause found: ~70 self-match ceiling is a training artifact (note 014); re-baseline pending | medium |
+| B3 | thin cross-instance score margin | root cause: ~70 self-match ceiling was a training artifact (note 014); re-baselined with context recipe (note 015): margin 8→25–31 pts; `shm_add_template_roi` export shipped (note 016) | medium |
 | B4 | no scale refinement, scale grid multiplies variants | grid only | medium |
 | B5 | variant count ∝ 360/angle_step | 12.4 ms at 360 variants (fine), seconds with scale | low-med |
 | B6 | polarity scene-4, affine scene-2, deformable | documented limits | low (rare) |
 | B7 | determinism constrains parallel design | acceptable today | low |
-| B8 | Windows-only validation, data not in repo | documented | low |
-| B9 | weak-instance score tail 1–3 pts above confuser band | explained by B3 ceiling artifact (note 014): tail gone (min 88.7) with context+mask training; re-baseline pending | medium |
+| B8 | Windows-only validation, GCC path needs reviewer patch, data not in repo | documented | low |
+| B9 | weak-instance score tail 1–3 pts above confuser band | resolved by context training (notes 014/015): tail gone (min 88.7, margin 25–31 pts); `shm_add_template_roi` export shipped | medium |

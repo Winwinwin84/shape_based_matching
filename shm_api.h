@@ -89,6 +89,41 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
                                          int32_t num_features, const char* class_id);
 
 /*
+ * Train one model from a ROI cut out of a larger source image, automatically
+ * giving every template feature its real scene context. This is the
+ * recommended training path when the template is a crop of a scene: a tight
+ * crop has no pixels beyond its border, so features within ~5 px of the crop
+ * edge are extracted from a BORDER_REPLICATE gradient that does not exist in
+ * the scene and can never match - capping the self-match score near 70 instead
+ * of ~100 (see docs/review/experiments/014_border_ceiling_audit.md).
+ *
+ * gray, step   : the FULL source image (width x height), not the crop.
+ * roi_x, roi_y, roi_w, roi_h : the object rectangle inside that image.
+ * context_pad  : how many pixels of real scene around the ROI to keep as
+ *                gradient context. Use >= 6 (quantization support radius:
+ *                blur 7x7 + Sobel + 3x3 vote); 12 is safe. The ROI should be
+ *                at least context_pad from the source edge for full benefit;
+ *                where it is not, the missing side is zero-filled (features
+ *                there degrade as in a tight crop).
+ * The trained template is the ROI expanded by context_pad, masked to the ROI
+ * (so features come only from the object, but their gradients see the real
+ * surroundings). angle/scale/num_features/class_id: as shm_add_template.
+ *
+ * Pose convention: shm_find reports the ROI center (roi_x + roi_w/2,
+ * roi_y + roi_h/2) - identical to shm_add_template on the tight crop, so this
+ * is a drop-in that only improves score quality, never the reported position.
+ *
+ * Returns SHM_OK, or SHM_ERR_INVALID_ARG (bad ROI / args), or SHM_ERR_TRAIN_FAILED.
+ */
+SHM_EXPORT int SHM_CALL shm_add_template_roi(ShmHandle handle,
+                                             const uint8_t* gray, int32_t width, int32_t height, int32_t step,
+                                             int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+                                             int32_t context_pad,
+                                             float angle_start, float angle_extent, float angle_step,
+                                             float scale_min, float scale_max, float scale_step,
+                                             int32_t num_features, const char* class_id);
+
+/*
  * Train one model from several aligned samples of the same object, keeping only
  * the edge features that recur across the samples (automatic contour pruning).
  * Reflections, shadows and noise that hit the object in only some samples drive

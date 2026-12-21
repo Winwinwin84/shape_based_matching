@@ -1840,6 +1840,73 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
     }
 }
 
+SHM_EXPORT int SHM_CALL shm_add_template_roi(ShmHandle handle,
+                                             const uint8_t *gray, int32_t width, int32_t height, int32_t step,
+                                             int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+                                             int32_t context_pad,
+                                             float angle_start, float angle_extent, float angle_step,
+                                             float scale_min, float scale_max, float scale_step,
+                                             int32_t num_features, const char *class_id)
+{
+    try
+    {
+        if (!gray || !class_id || !class_id[0])
+        {
+            set_error("shm_add_template_roi: null image/class");
+            return SHM_ERR_INVALID_ARG;
+        }
+        if (roi_w < 4 || roi_h < 4 || context_pad < 0 ||
+            roi_x < 0 || roi_y < 0 || roi_x + roi_w > width || roi_y + roi_h > height)
+        {
+            set_error("shm_add_template_roi: ROI out of image or too small");
+            return SHM_ERR_INVALID_ARG;
+        }
+
+        // Build the context-padded template: ROI expanded by context_pad, filled
+        // with the real scene pixels where they exist (zero elsewhere), and a
+        // mask that is non-zero only inside the ROI. Features are then extracted
+        // only from the object, but their gradient support (blur+Sobel+vote)
+        // reads real surrounding pixels instead of BORDER_REPLICATE padding -
+        // which is what caps a tight-crop self-match near 70 (note 014).
+        const int pad = context_pad;
+        const int W = roi_w + 2 * pad;
+        const int H = roi_h + 2 * pad;
+        cv::Mat src = wrap(gray, width, height, step);
+        cv::Mat canvas = cv::Mat::zeros(H, W, CV_8UC1);
+
+        const int sx0 = roi_x - pad, sy0 = roi_y - pad; // scene coord of canvas (0,0)
+        const int ix0 = std::max(0, sx0), iy0 = std::max(0, sy0);
+        const int ix1 = std::min(width, sx0 + W), iy1 = std::min(height, sy0 + H);
+        if (ix1 > ix0 && iy1 > iy0)
+            src(cv::Rect(ix0, iy0, ix1 - ix0, iy1 - iy0))
+                .copyTo(canvas(cv::Rect(ix0 - sx0, iy0 - sy0, ix1 - ix0, iy1 - iy0)));
+
+        cv::Mat mask = cv::Mat::zeros(H, W, CV_8UC1);
+        mask(cv::Rect(pad, pad, roi_w, roi_h)).setTo(255);
+
+        // Delegate: the canvas center == ROI center, so the reported pose is the
+        // ROI center, identical to shm_add_template on the tight crop.
+        return shm_add_template(handle, canvas.data, W, H, static_cast<int32_t>(canvas.step), mask.data,
+                                angle_start, angle_extent, angle_step,
+                                scale_min, scale_max, scale_step, num_features, class_id);
+    }
+    catch (const cv::Exception &e)
+    {
+        set_error(std::string("shm_add_template_roi: OpenCV: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (const std::exception &e)
+    {
+        set_error(std::string("shm_add_template_roi: ") + e.what());
+        return SHM_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        set_error("shm_add_template_roi: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
 SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_samples,
                                                const uint8_t *gray_stack, int32_t width, int32_t height, int32_t step,
                                                const uint8_t *mask_stack,
