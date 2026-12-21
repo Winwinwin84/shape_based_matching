@@ -12,7 +12,7 @@ instances of similar cells (cross-instance scores 66-73 after rotation
 interpolation; confusers <= 62), so the same-instance gate of 70 would
 confound rotation capability with instance variation.
 
-Outputs, both in DS5\\images\\Results\\: results.csv (one row per image) and
+Outputs, both in DS5\\results\\: results.csv (one row per image) and
 visual-check overlays - red detected box + angle arrow + angle label, green
 expected box.
 """
@@ -21,7 +21,7 @@ import numpy as np, cv2
 
 DLL = r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
 DST = r'D:\OpenCode\Projects\BitmapAI\Image\DS5'
-VIS = r'D:\OpenCode\Projects\BitmapAI\Image\DS5\images\Results'
+VIS = r'D:\OpenCode\Projects\BitmapAI\Image\DS5\results'
 POS_TOL, ANG_TOL = 15.0, 10.0
 os.makedirs(VIS, exist_ok=True)
 

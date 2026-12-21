@@ -80,7 +80,7 @@ failure (the pose is found at thr 63). pos err med **0.77 px** / p95 2.68 /
 max 2.99, ang err med **0.25°** / p95 1.60 / max 2.13°, find med 12.1 ms with
 360 variants. DS6 remains the exact-GT engine-error evidence (0.67 px); DS5 v2
 adds real-instance variation on top (0.77 px). Overlays + results.csv:
-`DS5\images\Results\`.
+`DS5\results\`.
 
 Scripts: `tools/ds5_make.py`, `tools/ds5_run.py`, `tools/ds6_make.py`,
 `tools/ds6_run.py` (paths at top).
