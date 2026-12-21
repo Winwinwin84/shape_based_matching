@@ -1,0 +1,69 @@
+--- a/line2Dup.cpp	2026-12-21 06:34:26.536106544 +0000
++++ b/line2Dup.cpp	2026-12-21 06:37:30.558129512 +0000
+@@ -19,7 +19,10 @@
+ #include <condition_variable>
+ #include <memory>
+ #include <vector>
+-#include <immintrin.h>   // spread() uses AVX2 byte-OR when the build sets /arch:AVX2
++#include <immintrin.h>
++#ifndef _MSC_VER
++static inline void _BitScanForward(unsigned long *i, unsigned m){ *i = (unsigned long)__builtin_ctz(m); }
++#endif   // spread() uses AVX2 byte-OR when the build sets /arch:AVX2
+ 
+ static std::atomic<int> g_parallelism{4};
+ 
+@@ -2105,8 +2108,8 @@
+         ry1 = std::min(ry1, source.rows);
+ 
+         const bool aligned_ok = (source.cols % 16 == 0) && (source.rows % 16 == 0);
+-        const long long region_area = long long(rx1 - rx0) * long long(ry1 - ry0);
+-        const long long full_area = long long(source.cols) * long long(source.rows);
++        const long long region_area = (long long)(rx1 - rx0) * (long long)(ry1 - ry0);
++        const long long full_area = (long long)(source.cols) * (long long)(source.rows);
+ 
+         if (aligned_ok && region_area * 2 <= full_area)
+         {
+@@ -2206,7 +2209,7 @@
+                     j.y0 &= ~15;
+                     j.x1 = std::min((j.x1 + 15) & ~15, source.cols);
+                     j.y1 = std::min((j.y1 + 15) & ~15, source.rows);
+-                    patch_area += long long(j.x1 - j.x0) * long long(j.y1 - j.y0);
++                    patch_area += (long long)(j.x1 - j.x0) * (long long)(j.y1 - j.y0);
+                 }
+                 if (patch_area * 2 <= full_area)
+                 {
+--- a/icp_refine.cpp	2026-12-21 06:34:26.536106544 +0000
++++ b/icp_refine.cpp	2026-12-21 06:37:35.038674752 +0000
+@@ -38,6 +38,10 @@
+  * (first pixel in row-major order wins). No shared mutable state.
+  */
+ 
++#ifndef _MSC_VER
++#include <cstdint>
++static inline void _BitScanForward(unsigned long *i, unsigned m){ *i = (unsigned long)__builtin_ctz(m); }
++#endif
+ #include "icp_refine.h"
+ #include "shm_prof.h" // no-op unless SHM_PROFILE is defined
+ 
+--- a/shm_prof.h	2026-12-21 06:34:26.539548201 +0000
++++ b/shm_prof.h	2026-12-21 06:39:15.527192320 +0000
+@@ -18,7 +18,7 @@
+ #define PROF(obj, name)
+ #define PROF_COUNT(name)
+ #define PROF_ADD(name, v)
+-#define PROF_DUMP(phase, x, y, tid, score)
++#define PROF_DUMP(...)
+ 
+ #else
+ #include <atomic>
+--- a/CMakeLists.txt	2026-12-21 06:34:26.516044708 +0000
++++ b/CMakeLists.txt	2026-12-21 06:37:30.552606372 +0000
+@@ -12,7 +12,7 @@
+     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+ else()
+     # Original unix flags (GCC/Clang): real OpenMP reduction support there.
+-    add_compile_options(-O3 -march=native -fopenmp -Wall -Wno-sign-compare)
++    add_compile_options(-O3 -mavx2 -mfma -fopenmp -Wall -Wno-sign-compare)
+ endif()
+ 
+ find_package(OpenCV 4 REQUIRED)

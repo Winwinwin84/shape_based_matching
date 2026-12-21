@@ -160,6 +160,17 @@ future parallelization of the coarse scan.
 
 ## B9 — Weak-instance score tail vs the confuser band (DS5 v2, note 013)
 
+> **Update (note 014, reviewer round 2): root cause found.** The ~70 ceiling
+> that made this margin thin is a **training artifact**, not an algorithm
+> limit: a byte-exact self-match scores 70.3 tight but **100.0** with a guard
+> mask or real-context+mask training (audit on F435, both pyramid depths).
+> Re-measured with context+mask training, all 150 DS5 rotations score ≥ 88.7
+> (former 7 misses: 88.7–95.4) — the tail disappears. The gate analysis below
+> was measured against the handicapped ceiling and must be re-baselined with
+> the fixed recipe (confuser band re-measured first) before any gate change.
+> The analysis stands as the record of what was measured and why it looked
+> structural.
+
 DS5 v2 (150 synthetic rotations of the five F435 scenes, gate 65): 143/150,
 0 FP; all 7 misses are the weakest-contrast instance (`19_142`), scoring
 63.3–65.0. Decomposition (note 013, probe `tools/p13_score_drop.py`) shows
@@ -196,10 +207,10 @@ but erodes the confuser margin (needs FP re-check on real scenes).
 |---|---|---|---|
 | B1 | occlusion search 5–50× cost, geometric pruning exhausted | knob-governed (thr/cap/ROI), documented | high |
 | B2 | pair gate × occlusion flood > 13 min | forbidden combination, documented | medium |
-| B3 | thin cross-instance score margin | per-dataset threshold calibration | medium |
+| B3 | thin cross-instance score margin | root cause found: ~70 self-match ceiling is a training artifact (note 014); re-baseline pending | medium |
 | B4 | no scale refinement, scale grid multiplies variants | grid only | medium |
 | B5 | variant count ∝ 360/angle_step | 12.4 ms at 360 variants (fine), seconds with scale | low-med |
 | B6 | polarity scene-4, affine scene-2, deformable | documented limits | low (rare) |
 | B7 | determinism constrains parallel design | acceptable today | low |
 | B8 | Windows-only validation, data not in repo | documented | low |
-| B9 | weak-instance score tail 1–3 pts above confuser band | gate trade-off documented (note 013), three open levers (Q9) | medium |
+| B9 | weak-instance score tail 1–3 pts above confuser band | explained by B3 ceiling artifact (note 014): tail gone (min 88.7) with context+mask training; re-baseline pending | medium |

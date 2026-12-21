@@ -61,3 +61,12 @@ If they are missing, say so and use synthetic fixtures; never fabricate numbers.
 2. Bit-identical micro-optimisations of `localSimilarity16` (register blocking) and `Match` (no std::string in hot vectors).
 3. Accuracy: float model points for ICP, similarity-ICP (scale), self-rotation test to separate algorithm error from instance variation.
 4. Calibration: clutter/contrast as a *separate* output, not folded into score.
+
+## Round-2 additions (reviewer round 2, after note 014)
+- Before calibrating thresholds or claiming a "structural" score ceiling, run the self-match audit:
+  a byte-exact source must score ~100 at its own pose. A lower ceiling is a bug until proven otherwise.
+- Train templates with real context + mask (or a guard band >= quantization support radius);
+  never train from a tight crop that has no scene pixels beyond its border (see docs/claude/ROUND2_REVIEW.md F1, confirmed in note 014).
+- Every gate/threshold/margin number must name the training recipe it was measured with (tight / guard / context).
+- Prefer algorithmic-count hypotheses (candidates per phase) over micro-architecture hypotheses; the latter need a same-session A/B before any code is kept.
+- Silent degradation is a bug: any variant/scale/feature that fails to train must be reported to the caller.
