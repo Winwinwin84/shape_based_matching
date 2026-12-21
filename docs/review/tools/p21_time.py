@@ -43,7 +43,7 @@ def timed(h, img, thr, mm, cls):
 
 def report(tag, times):
     t = np.array(times)
-    print(f'{tag}: n={len(t)} med={np.median(t):.2f} ms  p95={np.percentile(t, 95):.2f} ms  '
+    print(f'{tag}: n={len(t)} avg={t.mean():.2f} ms  med={np.median(t):.2f} ms  p95={np.percentile(t, 95):.2f} ms  '
           f'min={t.min():.2f} max={t.max():.2f}')
 
 if MODE == 'f435':
