@@ -86,3 +86,13 @@ Shipped. The sweep reproduces hand-calibrated numbers within noise and exposes
 the tight-crop ceiling automatically. Next candidates: add auto_contrast and
 feature_sensitivity to the grid (low-contrast parts), `--grid full` on the
 reflective sets, and a LabVIEW front panel wrapping the same flow (owner-side).
+
+**Addendum (same day):** owner asked for a UI — added `tuner_gui.py`, a tkinter
+front end for the same engine (tuner.py refactored to expose `run_tuning()`;
+CLI output unchanged, re-verified on the F435 workdir). Workflow: add images,
+drag thumbnails between All/Positives/Negatives (right-click menu as fallback),
+double-click to preview + rubber-band crop, Tune runs the sweep in a worker
+thread with the report streamed to a log pane and the config table showing the
+three picks highlighted; grouping syncs to `images\pos|neg` so the workdir
+stays CLI-compatible. End-to-end smoke (construct, move, crop, threaded tune,
+tree + setup files) passed.

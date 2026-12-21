@@ -755,7 +755,10 @@ shutdown VI:  shm_destroy(h)
 
 At machine setup you usually have a handful of example frames, not a tuned
 config. `docs/review/tools/tuner.py` sweeps the meaningful knobs on *your*
-images and writes a ready-to-load setup file:
+images and writes a ready-to-load setup file. A graphical front end
+(`docs/review/tools/tuner_gui.py`, plain tkinter — run `python tuner_gui.py
+[workdir]`) does the same with drag-and-drop image grouping, a crop tool and
+a results table instead of the console. CLI flow:
 
 ```
 1. make a workdir; copy example frames (part present) into images\pos\,

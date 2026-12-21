@@ -11,6 +11,8 @@ Owner workflow (machine setup):
   4. Production: shm_create -> shm_setup(handle, "setup_best.yml", &min_score)
      -> shm_find(..., min_score, ...)
 
+A graphical front end for the same engine lives in tuner_gui.py (tkinter).
+
 What it does (this is a labeled parameter sweep + threshold calibration, not a
 decision tree): a reference model establishes each positive image's pose
 (pseudo-GT, saved to gt.json - edit if the top match was wrong), then every
@@ -65,6 +67,9 @@ def candiff(a):
     a = a % 360.0
     return min(a, 360.0 - a)
 
+class SetupError(RuntimeError):
+    """User-fixable setup problem (missing template, no images, bad crop)."""
+
 M = 16
 def find(h, img, cls):
     xs = (ctypes.c_double * M)(); ys = (ctypes.c_double * M)(); an = (ctypes.c_double * M)()
@@ -101,11 +106,15 @@ def crop_flow(wd):
     x, y, w, h = (int(v) for v in r)
     if w < 16 or h < 16:
         sys.exit('crop too small')
+    save_crop(wd, img, x, y, w, h, os.path.basename(pos[0]))
+    print(f'saved template.png + source.png + roi.txt (context recipe available). Now run: tuner.py {wd}')
+
+def save_crop(wd, img, x, y, w, h, source_name):
+    """Persist a crop: tight template + the source frame + roi (context recipe)."""
     cv2.imwrite(os.path.join(wd, 'template.png'), img[y:y + h, x:x + w])
-    json.dump({'source': os.path.basename(pos[0]), 'roi': [x, y, w, h]},
+    json.dump({'source': source_name, 'roi': [x, y, w, h]},
               open(os.path.join(wd, 'roi.txt'), 'w'))
     cv2.imwrite(os.path.join(wd, 'source.png'), img)
-    print(f'saved template.png + source.png + roi.txt (context recipe available). Now run: tuner.py {wd}')
 
 def glob_images(d):
     if not os.path.isdir(d):
@@ -113,22 +122,14 @@ def glob_images(d):
     return sorted(os.path.join(d, f) for f in os.listdir(d)
                   if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')))
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('workdir')
-    ap.add_argument('--crop', action='store_true', help='interactive template crop from the first positive image')
-    ap.add_argument('--grid', choices=['quick', 'full'], default='quick')
-    ap.add_argument('--class', dest='cls', default=None, help='class_id for the setup files (default: workdir name)')
-    a = ap.parse_args()
-    wd = os.path.abspath(a.workdir)
-
-    if a.crop:
-        crop_flow(wd)
-        return
-
+def run_tuning(wd, grid='quick', cls=None, log=print):
+    """Full sweep + evaluation + setup files. log(str) receives every report
+    line (CLI: print; GUI: queue). Returns (rows, picks); picks is None when
+    no config qualified. Raises SetupError for user-fixable problems."""
+    wd = os.path.abspath(wd)
     tpl_p = os.path.join(wd, 'template.png')
     if not os.path.exists(tpl_p):
-        sys.exit('no template.png - run: tuner.py <workdir> --crop')
+        raise SetupError('no template.png - crop the template first')
     tpl = cv2.imread(tpl_p, cv2.IMREAD_GRAYSCALE)
     src, roi = None, None
     rp = os.path.join(wd, 'roi.txt')
@@ -138,11 +139,11 @@ def main():
 
     pos_f, neg_f = glob_images(os.path.join(wd, 'images', 'pos')), glob_images(os.path.join(wd, 'images', 'neg'))
     if not pos_f:
-        sys.exit('no positive images in images\\pos')
+        raise SetupError('no positive images in images\\pos')
     pos = [(os.path.basename(p), cv2.imread(p, cv2.IMREAD_GRAYSCALE)) for p in pos_f]
     neg = [(os.path.basename(p), cv2.imread(p, cv2.IMREAD_GRAYSCALE)) for p in neg_f]
-    print(f'positives={len(pos)} negatives={len(neg)} template={tpl.shape[1]}x{tpl.shape[0]} '
-          f'context={"yes" if src is not None else "no"}')
+    log(f'positives={len(pos)} negatives={len(neg)} template={tpl.shape[1]}x{tpl.shape[0]} '
+        f'context={"yes" if src is not None else "no"}')
 
     # ---- pseudo-GT: reference model, top match per positive (gt.json editable) --
     gt_p = os.path.join(wd, 'gt.json')
@@ -157,25 +158,25 @@ def main():
             if dets:
                 gt[name] = [round(dets[0][0], 2), round(dets[0][1], 2), round(dets[0][2], 2), round(dets[0][3], 1)]
                 if dets[0][3] < 60:
-                    print(f'  WARNING {name}: reference top score {dets[0][3]:.1f} < 60 - check the crop')
+                    log(f'  WARNING {name}: reference top score {dets[0][3]:.1f} < 60 - check the crop')
             else:
-                print(f'  WARNING {name}: reference found NOTHING - excluded from GT, will count as miss')
+                log(f'  WARNING {name}: reference found NOTHING - excluded from GT, will count as miss')
         shm.shm_destroy(h)
         json.dump(gt, open(gt_p, 'w'), indent=1)
-        print(f'wrote gt.json from the reference model - EDIT IT if a top match was wrong, then re-run')
-    print(f'GT for {len(gt)}/{len(pos)} positives')
+        log('wrote gt.json from the reference model - EDIT IT if a top match was wrong, then re-run')
+    log(f'GT for {len(gt)}/{len(pos)} positives')
 
     # ---- sweep ---------------------------------------------------------------
-    grid = []
+    grid_cfg = []
     recipes = ['context', 'tight'] if src is not None else ['tight']
-    feats = [128] if a.grid == 'quick' else [64, 128, 192]
+    feats = [128] if grid == 'quick' else [64, 128, 192]
     for recipe in recipes:
         for step in (1, 2):
             for depth in (2, 3):
                 for nf in feats:
-                    grid.append({'recipe': recipe, 'step': step, 'depth': depth, 'features': nf})
+                    grid_cfg.append({'recipe': recipe, 'step': step, 'depth': depth, 'features': nf})
     rows = []
-    for cfg in grid:
+    for cfg in grid_cfg:
         h = shm.shm_create(); train(h, cfg, tpl, src, roi)
         pos_scores, times, recall = [], [], 0
         for name, img in pos:
@@ -210,31 +211,31 @@ def main():
                      'time_ms_med': round(statistics.median(times), 1)})
         shm.shm_destroy(h)
         r = rows[-1]
-        print(f"  {r['recipe']:8s} step{r['step']} d{r['depth']} f{r['features']:3d}: recall {r['recall']}%  "
-              f"min_pos {r['min_pos']:5.1f}  confuser {r['max_confuser']:5.1f}  margin {r['margin']:5.1f}  "
-              f"gate {r['gate']:5.1f}  {r['time_ms_med']:6.1f} ms")
+        log(f"  {r['recipe']:8s} step{r['step']} d{r['depth']} f{r['features']:3d}: recall {r['recall']}%  "
+            f"min_pos {r['min_pos']:5.1f}  confuser {r['max_confuser']:5.1f}  margin {r['margin']:5.1f}  "
+            f"gate {r['gate']:5.1f}  {r['time_ms_med']:6.1f} ms")
 
     with open(os.path.join(wd, 'report.csv'), 'w', newline='') as f:
         wtr = csv.DictWriter(f, fieldnames=list(rows[0].keys())); wtr.writeheader(); wtr.writerows(rows)
 
     qual = [r for r in rows if r['n_found'] == r['n_pos'] and r['margin'] >= 3]
     if not qual:
-        print('\nNO config reached 100% recall with margin >= 3. See report.csv. Typical causes: '
-              'crop includes non-part edges, part deforms between frames, negatives contain look-alikes. '
-              'Widen --grid full, check gt.json, or re-crop with a cleaner region.')
-        return
+        log('NO config reached 100% recall with margin >= 3. See report.csv. Typical causes: '
+            'crop includes non-part edges, part deforms between frames, negatives contain look-alikes. '
+            'Widen the grid, check gt.json, or re-crop with a cleaner region.')
+        return rows, None
     safest = max(qual, key=lambda r: r['margin'])
     fastest = min(qual, key=lambda r: r['time_ms_med'])
     best = max((r for r in qual if r['time_ms_med'] <= 1.25 * fastest['time_ms_med']), key=lambda r: r['margin'])
     picks = {'safest': safest, 'fastest': fastest, 'best': best}
-    cls = a.cls or os.path.basename(wd)
-    print()
+    cls = cls or os.path.basename(wd)
     for tag, r in picks.items():
         p = write_setup(wd, cls, tag, r, src is not None)
-        print(f'{tag:8s} -> {os.path.basename(p)}   [{r["recipe"]} step{r["step"]} d{r["depth"]} f{r["features"]}, '
-              f'gate {r["gate"]}, margin {r["margin"]}, {r["time_ms_med"]} ms]')
-    print(f'\nconfuser source: {conf_note}')
-    print('production: shm_create -> shm_setup(handle, setup_best.yml, &min_score) -> shm_find(min_score)')
+        log(f'{tag:8s} -> {os.path.basename(p)}   [{r["recipe"]} step{r["step"]} d{r["depth"]} f{r["features"]}, '
+            f'gate {r["gate"]}, margin {r["margin"]}, {r["time_ms_med"]} ms]')
+    log(f'confuser source: {conf_note}')
+    log('production: shm_create -> shm_setup(handle, setup_best.yml, &min_score) -> shm_find(min_score)')
+    return rows, picks
 
 def write_setup(wd, cls, tag, r, use_ctx):
     lines = [f'class_id: {cls}']
@@ -252,6 +253,23 @@ def write_setup(wd, cls, tag, r, use_ctx):
     with open(out, 'w') as f:
         f.write('\n'.join(lines) + '\n')
     return out
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('workdir')
+    ap.add_argument('--crop', action='store_true', help='interactive template crop from the first positive image')
+    ap.add_argument('--grid', choices=['quick', 'full'], default='quick')
+    ap.add_argument('--class', dest='cls', default=None, help='class_id for the setup files (default: workdir name)')
+    a = ap.parse_args()
+    wd = os.path.abspath(a.workdir)
+
+    if a.crop:
+        crop_flow(wd)
+        return
+    try:
+        _, picks = run_tuning(wd, a.grid, a.cls)
+    except SetupError as e:
+        sys.exit(str(e))
 
 if __name__ == '__main__':
     main()
