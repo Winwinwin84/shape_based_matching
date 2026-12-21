@@ -122,7 +122,11 @@ error is bounded by the grid step.
   credit without interior semantics.
 - **Affine/perspective drift** (Pattern03 scene 2): the true pose is off the
   rigid model beyond tolerance; only a homography stage (L11, "L" effort,
-  high risk) would close it. Not started.
+  high risk) would close it. Not started. Quantified in note 022 (DS8,
+  synthetic exact-GT shear): score ~100→90 at 6° shear, gate-75 crossing at
+  ~11–12°, part below gate from ~15°; no confuser side effect, no extra
+  penalty from part rotation. A homography stage only pays if real parts
+  skew beyond ~10°.
 - **Deformable parts** (L12): out of scope until L11.
 - **Grid confusers**: ring-shaped neighbours are rejected only by the
   radial/shape gates; without gates they pass at ≤ 62 on F435-class data.
