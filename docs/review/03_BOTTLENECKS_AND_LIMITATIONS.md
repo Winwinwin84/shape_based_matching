@@ -158,6 +158,38 @@ future parallelization of the coarse scan.
 > be sampled from the scene at the candidate pose (more adaptive, but couples
 > scoring to local clutter)? Opinions welcome before we build it.
 
+## B9 — Weak-instance score tail vs the confuser band (DS5 v2, note 013)
+
+DS5 v2 (150 synthetic rotations of the five F435 scenes, gate 65): 143/150,
+0 FP; all 7 misses are the weakest-contrast instance (`19_142`), scoring
+63.3–65.0. Decomposition (note 013, probe `tools/p13_score_drop.py`) shows
+**rotation itself costs ~0**: the template's own source scene scores 70.6
+unrotated and med 71.0 across 30 random rotations, and NEAREST/LINEAR/CUBIC
+rendering differ by ≤1.5 pts. The gap is two stacked penalties:
+
+- **cross-instance penalty ~2–4 pts**, present already at 0° and tracking edge
+  strength (mean |Sobel| over the part: 42.7 for the miss scene vs 68.7 for
+  the template source);
+- **1° grid residual ~2–4 pts, weak edges only**: re-rendering the misses at
+  exact integer angles recovers +2.6…+4.0 on 6/7 (±1.0 on strong instances);
+  retraining at 0.5° lifts 4/7 over the gate at ~2× find time.
+
+The structural problem: confusers score ≤ 62 on this data, so the margin
+between weak true poses (63.3–65.0) and confusers is **1–3 pts** — score alone
+cannot widen it (consistent with note 010: score separation is
+dataset-dependent). Operating points today: gate 65 → 143/150; gate 63 → 150/150
+but erodes the confuser margin (needs FP re-check on real scenes).
+
+> **Q9.** Where to attack the weak-instance tail: (a) **contrast-normalized
+> per-feature credit** — weight direction-match credit by template gradient
+> magnitude so weak edges stop losing points wholesale; (b) **angle-interpolated
+> similarity maps** to kill the grid residual without doubling variants
+> (same mechanism Q6 asks about, now with a measured payoff: 2–4 pts on weak
+> instances); (c) **clutter/contrast as a second gate axis**
+> (`shm_measure_clutter`, note 011) so the score gate can drop to 63 and
+> recover the tail without FP risk. All three are cheap to measure on DS5 v2
+> (builder/runner in `tools/`).
+
 ## Summary table
 
 | # | bottleneck | current state | severity |
@@ -170,3 +202,4 @@ future parallelization of the coarse scan.
 | B6 | polarity scene-4, affine scene-2, deformable | documented limits | low (rare) |
 | B7 | determinism constrains parallel design | acceptable today | low |
 | B8 | Windows-only validation, data not in repo | documented | low |
+| B9 | weak-instance score tail 1–3 pts above confuser band | gate trade-off documented (note 013), three open levers (Q9) | medium |
