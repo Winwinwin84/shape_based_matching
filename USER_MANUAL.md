@@ -5,9 +5,10 @@ x64 process that can load a `__stdcall` C DLL).
 
 * **Audience:** the engineer wiring the DLL into a production vision VI, and the
   engineer maintaining the models. No C++ required.
-* **API reference:** `shm_api.h` (authoritative, with full parameter docs) and
-  [labview/README.md](labview/README.md) (per-function LabVIEW wiring). This manual
-  is the task-oriented guide; the two others are the detail reference.
+* **API reference:** [API_REFERENCE.md](API_REFERENCE.md) (complete per-function
+  reference: arguments, outputs, defaults, persistence, LabVIEW wiring) and
+  `shm_api.h` (authoritative source). [labview/README.md](labview/README.md)
+  has per-function CLFN wiring. This manual is the task-oriented guide.
 * **Build / source:** see § 14. Repo: `Winwinwin84/shape_based_matching`,
   branch `feature/shm-dll-api`.
 
