@@ -73,13 +73,14 @@ was withdrawn the same day — its images had been generated from the wrong
 source folder — and **rebuilt as v2** from the owner's five F435 scenes
 (19_142, 28_120, 81_163, 112_46, 209_150; 30 random rotations each = 150
 images, truth = F435 pose through the same affine). v2 result with the current
-engine (float points + subpixel corr, `shm_set_icp_scale 1`,
-`shm_set_icp_corr 1`): **149/150 hits** (the miss is the known scene-4
-polarity confuser), pos err med **1.44 px** / p95 2.65 / max 3.46, ang err med
-**0.71°** / p95 1.92 / max 2.30°, find med 12.4 ms with 360 variants. DS6
-remains the exact-GT engine-error evidence; DS5 v2 is the real-instance set —
-the gap between them (1.44 vs 0.67 px) is instance variation, not engine error.
-Overlays with angle markers: `F435\Result\`.
+engine (refine 2 + `shm_set_icp_float_points 1` + `shm_set_icp_corr 1`,
+min_score 65): **143/150 hits, 0 FP** — the 7 misses are all the weakest
+instance (19_142) scoring 63.3–65.0, i.e. below threshold, not a rotation-search
+failure (the pose is found at thr 63). pos err med **0.77 px** / p95 2.68 /
+max 2.99, ang err med **0.25°** / p95 1.60 / max 2.13°, find med 12.1 ms with
+360 variants. DS6 remains the exact-GT engine-error evidence (0.67 px); DS5 v2
+adds real-instance variation on top (0.77 px). Overlays with angle markers:
+`F435\Result\`.
 
 Scripts: `tools/ds5_make.py`, `tools/ds5_run.py`, `tools/ds6_make.py`,
 `tools/ds6_run.py` (paths at top).

@@ -76,8 +76,9 @@ byte-exact source); the other four scenes carry VDM-reference poses (~1 px
 approx). truth_angle = base_angle + applied_angle (sign verified by ds5_run).
 
 Test template: `Template\\Template_F435.png`. Train 0..359 deg step 1 (360
-variants), min_score 65: cross-instance true scores measured 66-73, confusers
-<= 62, so 65 separates them on this part.
+variants), min_score 65. Measured (v2 run): 143/150 hits, 0 FP; the 7 misses
+are all scene 19_142 (weakest instance) scoring 63.3-65.0, i.e. just below
+the threshold - the poses are found at thr 63.
 
 Runner: `docs/review/tools/ds5_run.py` -> `results.csv` + red-box overlays
 with angle marker in `F435\\Result\\`.
