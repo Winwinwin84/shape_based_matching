@@ -18,7 +18,7 @@
 #define PROF(obj, name)
 #define PROF_COUNT(name)
 #define PROF_ADD(name, v)
-#define PROF_DUMP(phase, x, y, tid, score)
+#define PROF_DUMP(...)
 
 #else
 #include <atomic>

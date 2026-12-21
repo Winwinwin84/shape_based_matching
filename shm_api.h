@@ -170,6 +170,25 @@ SHM_EXPORT int SHM_CALL shm_clear(ShmHandle handle);
 SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char* class_id /* nullable */);
 
 /*
+ * Training completeness report (silent degradation is a bug - CLAUDE.md).
+ *
+ * shm_add_template()/shm_train_from_samples() return SHM_OK if at least one
+ * (angle, scale) variant trained; a variant whose feature extraction fails is
+ * skipped (e.g. a scale that shrinks the part below the feature floor). This
+ * query reports how many variants were REQUESTED vs actually TRAINED so the
+ * caller can detect that partial coverage: out_trained < out_expected means
+ * degraded angular/scale coverage even though training returned SHM_OK.
+ *
+ * class_id must name a trained class. For a model restored by shm_load the
+ * requested count is not stored, so both outputs report the loaded variant
+ * count (no degradation claim either way). Read-only; safe concurrently with
+ * shm_find. Returns SHM_ERR_NOT_TRAINED for an unknown class,
+ * SHM_ERR_INVALID_ARG for NULL outputs.
+ */
+SHM_EXPORT int SHM_CALL shm_get_train_report(ShmHandle handle, const char* class_id,
+                                             int32_t* out_expected, int32_t* out_trained);
+
+/*
  * Export the level-0 features of one trained template - the edge points the
  * scorer actually uses - for visualization and debugging (the equivalent of
  * HALCON's get_shape_model_contours: draw each feature as a short tick along

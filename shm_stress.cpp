@@ -2398,6 +2398,55 @@ static void test_roi_template(const cv::Mat &templ)
     shm_destroy(ht);
 }
 
+static void test_train_report(const cv::Mat &templ)
+{
+    printf("\n[trainreport] shm_get_train_report\n");
+    int32_t exp_n = -1, got_n = -1;
+    CHECK(shm_get_train_report(nullptr, "x", &exp_n, &got_n) == SHM_ERR_INVALID_HANDLE,
+          "trainreport: null handle -> INVALID_HANDLE");
+    ShmHandle h = shm_create();
+    CHECK(shm_get_train_report(h, "nope", &exp_n, &got_n) == SHM_ERR_NOT_TRAINED,
+          "trainreport: unknown class -> NOT_TRAINED");
+    CHECK(shm_get_train_report(h, "nope", nullptr, &got_n) == SHM_ERR_INVALID_ARG,
+          "trainreport: null output -> INVALID_ARG");
+
+    // Full coverage: 3 angles x 1 scale.
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           10.f, 20.f, 10.f, 0.f, 0.f, 0.f, 128, "full") == SHM_OK,
+          "trainreport: train 3 angles");
+    CHECK(shm_get_train_report(h, "full", &exp_n, &got_n) == SHM_OK, "trainreport: full query OK");
+    printf("  full: expected %d trained %d\n", exp_n, got_n);
+    CHECK(exp_n == 3 && got_n == 3, "trainreport: full coverage reported");
+
+    // Wrap extent 0..360 step 120: the 360 endpoint duplicates 0 and is
+    // dropped (note 021) -> expected 3 (0/120/240), not 4.
+    CHECK(shm_add_template(h, templ.data, templ.cols, templ.rows, templ.step, nullptr,
+                           0.f, 360.f, 120.f, 0.f, 0.f, 0.f, 128, "wrap") == SHM_OK,
+          "trainreport: train wrap");
+    CHECK(shm_get_train_report(h, "wrap", &exp_n, &got_n) == SHM_OK, "trainreport: wrap query OK");
+    printf("  wrap: expected %d trained %d\n", exp_n, got_n);
+    CHECK(exp_n == 3 && got_n == 3, "trainreport: wrap endpoint deduped (360 == 0)");
+
+    // Partial coverage (the silent-degradation case the reviewer flagged):
+    // synthetic square, scales 0.05..1.0 step 0.95. Scale 0.05 shrinks the
+    // 60x60 square to ~3 px -> no features -> variant skipped; scale 1.0
+    // trains. SHM_OK, but trained < expected must be visible to the caller.
+    cv::Mat sq = cv::Mat::zeros(200, 200, CV_8UC1);
+    cv::rectangle(sq, cv::Rect(60, 60, 60, 60), cv::Scalar(255), -1);
+    CHECK(shm_add_template(h, sq.data, sq.cols, sq.rows, sq.step, nullptr,
+                           0.f, 0.f, 1.f, 0.05f, 1.0f, 0.95f, 128, "partial") == SHM_OK,
+          "trainreport: partial train returns OK");
+    CHECK(shm_get_train_report(h, "partial", &exp_n, &got_n) == SHM_OK, "trainreport: partial query OK");
+    printf("  partial: expected %d trained %d\n", exp_n, got_n);
+    CHECK(exp_n == 2 && got_n == 1, "trainreport: degraded scale reported to caller");
+
+    // Repeat queries bit-identical.
+    int32_t e2, g2;
+    CHECK(shm_get_train_report(h, "partial", &e2, &g2) == SHM_OK && e2 == exp_n && g2 == got_n,
+          "trainreport: repeat identical");
+    shm_destroy(h);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0); // unbuffered so progress survives a crash
@@ -2454,6 +2503,7 @@ int main(int argc, char **argv)
     test_icp_corr(templ);
     test_measure_clutter(templ);
     test_roi_template(templ);
+    test_train_report(templ);
 
     printf("\n==== %s: %d/%d checks passed, %d failures ====\n",
            g_failures ? "STRESS FAILED" : "STRESS PASSED", g_checks - g_failures, g_checks, g_failures);

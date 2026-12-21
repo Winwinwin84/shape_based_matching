@@ -624,6 +624,23 @@ shm_set_refine(h, 2)            # whatever your station needs
      absolute values across different parts. See
      `docs/review/experiments/011_clutter_contrast_second_axis.md`.
 
+6. **`shm_get_train_report`** — did the model actually train everything you
+   asked for? `shm_add_template` returns `SHM_OK` when *at least one*
+   (angle, scale) variant trained; a variant whose feature extraction fails
+   (e.g. a scale that shrinks the part below the feature floor) is skipped
+   silently. This query reports requested vs trained:
+
+   ```
+   int32_t expected, trained;
+   shm_get_train_report(h, "part_a", &expected, &trained);  // trained < expected = degraded coverage
+   ```
+
+   Call it right after training (and after `shm_load`, where both values report
+   the loaded variant count — requested counts are not stored in model files).
+   A scale grid like `0.05..1.0` silently trains only the 1.0 variant; the
+   report makes that visible instead of leaving a model that "works except at
+   small scale". See `docs/review/experiments/021_housekeeping_train_report.md`.
+
 ### 12.2 Symptom table
 
 | Symptom | Likely cause | What to do |
@@ -631,6 +648,7 @@ shm_set_refine(h, 2)            # whatever your station needs
 | CLFN "cannot load the library" although the file exists | **bitness mismatch** (32-bit LabVIEW vs x64 DLL), or `opencv_world4140.dll` missing from the folder | Check LabVIEW bitness; put both DLLs in one folder |
 | `SHM_ERR_TRAIN_FAILED` (-3) | crop too small, too little edge content, or mask excludes everything | Bigger/tighter-but-complete crop; check the mask polarity (non-zero = part); try `shm_set_auto_contrast(1)` |
 | Trains fine, never finds anything | wrong `step`/stride, colour image passed as gray, template trained from a different working distance, or `min_score` too high | Verify stride = 0 for packed; lower `min_score` to 0 to see what it does find; check the crop scale matches the scene |
+| Works at some angles/scales but silently not at others, although training returned `SHM_OK` | some (angle, scale) variants failed feature extraction and were skipped | `shm_get_train_report(h, class, &expected, &trained)` — `trained < expected` names the coverage gap; narrow the scale range or check the crop's edge content |
 | Finds the object at a low `min_score` but not at the one you want | the coarse pass rejects it before full-resolution refinement | `shm_set_score_relax(h, 0.7)` |
 | One object reported several times | duplicate suppression off | `max_overlap = 0.5` |
 | Score stuck around 80–90 on good parts | model learned edges that are not always there (reflection, neighbour, background) | `shm_score_visualization` to see which features fail; re-crop tighter, or train with `shm_train_from_samples` from 3+ samples to prune them |

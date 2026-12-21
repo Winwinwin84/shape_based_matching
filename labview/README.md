@@ -393,6 +393,26 @@ confusers at zero true-instance cost vs 26.7% for score alone. Cost ~7-13 ms
 per batch of 1-32 poses (one quantize pass dominates). Read-only: thread-safe
 alongside `shm_find`.
 
+## shm_get_train_report (did every variant actually train?)
+
+```
+shm_get_train_report(
+  handle          Pointer
+  class_id        C string    <- trained class (required, not nullable)
+  out_expected    I32*        <- (angle, scale) variants requested at train time
+  out_trained     I32*        <- variants actually trained
+) -> I32 error
+```
+
+`shm_add_template` returns SHM_OK when at least one variant trained - a variant
+whose feature extraction fails (e.g. a scale that shrinks the part below the
+feature floor) is skipped silently. Call this right after training:
+`out_trained < out_expected` means degraded angular/scale coverage despite
+SHM_OK (e.g. scale grid 0.05..1.0 trains only the 1.0 variant: expected 2,
+trained 1). After `shm_load` the requested count is not stored in the model
+file, so both outputs report the loaded variant count. Read-only; thread-safe
+alongside `shm_find`. See `docs/review/experiments/021_housekeeping_train_report.md`.
+
 ## shm_save / shm_load
 
 ```

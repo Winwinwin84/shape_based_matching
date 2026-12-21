@@ -46,6 +46,10 @@ struct ClassData
     cv::Mat tpl_img;   // padded training image (CV_8U) for NCC verification; empty = unavailable
     cv::Mat tpl_valid; // CV_8U mask over tpl_img: 255 where the template is valid (ROI & user mask)
     cv::Rect tpl_roi;  // bounding box of tpl_valid (the original template rectangle)
+    // Training completeness (shm_get_train_report): variants requested at
+    // train time vs actually trained. -1 = unknown (model loaded from file).
+    int32_t expected_variants = -1;
+    int32_t trained_variants = -1;
 };
 
 struct Instance
@@ -127,7 +131,13 @@ cv::Mat wrap(const uint8_t *data, int width, int height, int step)
                    step > 0 ? static_cast<size_t>(step) : static_cast<size_t>(width));
 }
 
-/* angle_start .. angle_start+angle_extent, endpoints inclusive, signed extent */
+/* angle_start .. angle_start+angle_extent, endpoints inclusive, signed extent.
+ * A full-circle extent (multiple of 360) repeats the start angle at the
+ * endpoint: 0..360 step 1 would train 361 variants where 360 deg is a
+ * byte-identical duplicate of 0 deg (same features, same score, same pose
+ * modulo the label). The duplicate is dropped - it costs a full variant of
+ * training and search time and cannot affect any result (note 021: DS5 v3
+ * re-run bit-identical; no detection in any gate ever reported >= 359 deg). */
 std::vector<float> make_angles(float start, float extent, float step)
 {
     std::vector<float> out;
@@ -143,6 +153,13 @@ std::vector<float> make_angles(float start, float extent, float step)
     const float end = start + extent;
     for (float a = start; (sign > 0.f) ? (a <= end + eps) : (a >= end - eps); a += sign * step)
         out.push_back(a);
+    if (out.size() > 1)
+    {
+        const double span = std::fabs(static_cast<double>(out.back()) - static_cast<double>(out.front()));
+        const double rem = std::fmod(span, 360.0);
+        if (rem < 1e-3 || 360.0 - rem < 1e-3)
+            out.pop_back();
+    }
     return out;
 }
 
@@ -1815,6 +1832,8 @@ SHM_EXPORT int SHM_CALL shm_add_template(ShmHandle handle,
             }
         }
 
+        cd.expected_variants = static_cast<int32_t>(angles.size() * scales.size());
+        cd.trained_variants = trained;
         if (trained == 0)
         {
             inst->classes.erase(class_id);
@@ -2062,6 +2081,8 @@ SHM_EXPORT int SHM_CALL shm_train_from_samples(ShmHandle handle, int32_t num_sam
             }
         }
 
+        cd.expected_variants = static_cast<int32_t>(angles.size() * scales.size());
+        cd.trained_variants = trained;
         if (trained == 0)
         {
             inst->classes.erase(class_id);
@@ -2362,6 +2383,53 @@ SHM_EXPORT int SHM_CALL shm_num_templates(ShmHandle handle, const char *class_id
     catch (...)
     {
         set_error("shm_num_templates: unknown error");
+        return SHM_ERR_INTERNAL;
+    }
+}
+
+SHM_EXPORT int SHM_CALL shm_get_train_report(ShmHandle handle, const char *class_id,
+                                             int32_t *out_expected, int32_t *out_trained)
+{
+    try
+    {
+        auto sp = lookup(handle);
+        if (!sp)
+        {
+            set_error("shm_get_train_report: invalid handle");
+            return SHM_ERR_INVALID_HANDLE;
+        }
+        if (!class_id || !class_id[0] || !out_expected || !out_trained)
+        {
+            set_error("shm_get_train_report: class_id and both outputs required");
+            return SHM_ERR_INVALID_ARG;
+        }
+        Instance *inst = sp.get();
+        std::shared_lock<std::shared_mutex> lk(inst->mtx);
+        auto it = inst->classes.find(class_id);
+        if (it == inst->classes.end())
+        {
+            set_error(std::string("shm_get_train_report: class '") + class_id + "' not trained");
+            return SHM_ERR_NOT_TRAINED;
+        }
+        const ClassData &cd = it->second;
+        if (cd.expected_variants < 0)
+        {
+            // Model loaded from file: per-variant provenance is not stored, so
+            // report the loaded variant count for both (no degradation claim).
+            int32_t n = inst->det.numTemplates(class_id);
+            *out_expected = n;
+            *out_trained = n;
+        }
+        else
+        {
+            *out_expected = cd.expected_variants;
+            *out_trained = cd.trained_variants;
+        }
+        return SHM_OK;
+    }
+    catch (...)
+    {
+        set_error("shm_get_train_report: unknown error");
         return SHM_ERR_INTERNAL;
     }
 }
@@ -3048,6 +3116,14 @@ static int resolve_pose_template(Instance *inst, const char *class_id,
 // pixel-aligned with the one the scorer used, then quantize it (CV_8U, one
 // orientation bit per pixel, 0 = no edge). The modality carries the gradient
 // thresholds shm_find used (incl. shm_set_auto_contrast's estimates).
+//
+// C4190 suppression: this helper is `static` (internal linkage - no C caller
+// can exist), but it sits inside the file-wide extern "C" block, so MSVC warns
+// that it returns cv::Mat "with C linkage". The warning is spurious here.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4190)
+#endif
 static cv::Mat quantize_scene(Instance *inst, const cv::Mat &img, int width, int height)
 {
     cv::Mat scene = img;
@@ -3069,6 +3145,9 @@ static cv::Mat quantize_scene(Instance *inst, const cv::Mat &img, int width, int
     qp->quantize(quantized);
     return quantized;
 }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 // Per-feature credit of the level-0 template at one pose, against a scene
 // quantized by quantize_scene(). The scorer's per-feature response

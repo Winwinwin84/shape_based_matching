@@ -178,7 +178,8 @@ void scale_test(string mode = "test"){
         int m = test_img.cols/stride;
         Rect roi(0, 0, stride*m , stride*n);
         Mat img = test_img(roi).clone();
-        assert(img.isContinuous());
+        // clone() always yields a continuous Mat (the detector requires it),
+        // so no continuity check is needed here (was a dead assert).
 
         Timer timer;
         // match, img, min socre, ids
@@ -312,7 +313,8 @@ void angle_test(string mode = "test", bool use_rot = true){
         int m = padded_img.cols/stride;
         Rect roi(0, 0, stride*m , stride*n);
         Mat img = padded_img(roi).clone();
-        assert(img.isContinuous());
+        // clone() always yields a continuous Mat (the detector requires it),
+        // so no continuity check is needed here (was a dead assert).
 
 //        cvtColor(img, img, CV_BGR2GRAY);
 
