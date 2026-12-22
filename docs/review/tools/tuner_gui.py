@@ -405,6 +405,8 @@ class CropDialog(tk.Toplevel):
         self.rw = self.rh = 0.0        # size along its own axes
         self.ang = 0.0                 # degrees, counter-clockwise on screen
         self.drag = None
+        self._pend = None              # newest queued drag position (coalesced)
+        self._pend_job = None
         self.preview = None            # rubber-band rect while creating a new one
         self.hover_hit = None
         self.ov_ids = {}
@@ -507,16 +509,42 @@ class CropDialog(tk.Toplevel):
         return None
 
     # -- drawing --------------------------------------------------------------
-    def _draw_shade(self, corners):
-        """Dim outside the (rotated) rectangle: one stipple half-plane per edge.
+    @staticmethod
+    def _clip_halfplane(poly, p0, n):
+        """Sutherland-Hodgman: keep the part of `poly` on the side of the line
+        through p0 with normal n where dot(q - p0, n) >= 0."""
+        ax, ay = p0
+        nx, ny = n
+        out = []
+        for i in range(len(poly)):
+            cx, cy = poly[i]
+            dx, dy = poly[(i + 1) % len(poly)]
+            fc = (cx - ax) * nx + (cy - ay) * ny
+            fd = (dx - ax) * nx + (dy - ay) * ny
+            if fc >= 0:
+                out.append((cx, cy))
+            if (fc >= 0) != (fd >= 0):
+                t = fc / (fc - fd)
+                out.append((cx + t * (dx - cx), cy + t * (dy - cy)))
+        return out
 
-        The stipple is window-aligned, so the overlapping half-planes never
-        darken each other - visible darkening is exactly one gray50 layer."""
+    def _draw_shade(self, corners):
+        """Dim outside the (rotated) rectangle: one stipple polygon per edge,
+        each clipped to the canvas.
+
+        The stipple is window-aligned, so the overlapping regions never darken
+        each other - visible darkening is exactly one gray50 layer. Clipping is
+        not cosmetic: Tk fills a stippled polygon across the item's bounding
+        box, so unclipped half-planes (bbox ~3x the canvas) cost ~480 ms per
+        repaint where the clipped ones cost ~0.1 ms - that difference is what
+        made dragging the handles feel laggy."""
         cv = self.canvas
         cc = [self._canvas_pt(p) for p in corners]
         cmx = sum(p[0] for p in cc) / 4.0
         cmy = sum(p[1] for p in cc) / 4.0
-        big = (self.cw + self.ch) * 3.0 + 400.0
+        W = float(self.cw + 2 * self.PAD)
+        H = float(self.ch + 2 * self.PAD)
+        frame = [(0.0, 0.0), (W, 0.0), (W, H), (0.0, H)]
         for i in range(4):
             ax, ay = cc[i]
             bx, by = cc[(i + 1) % 4]
@@ -528,11 +556,10 @@ class CropDialog(tk.Toplevel):
             nx, ny = -dy, dx
             if nx * ((ax + bx) / 2.0 - cmx) + ny * ((ay + by) / 2.0 - cmy) < 0:
                 nx, ny = -nx, -ny
-            cv.create_polygon(ax - dx * big, ay - dy * big,
-                              bx + dx * big, by + dy * big,
-                              bx + dx * big + nx * big, by + dy * big + ny * big,
-                              ax - dx * big + nx * big, ay - dy * big + ny * big,
-                              fill='#000', stipple='gray50', outline='', tags='shade')
+            poly = self._clip_halfplane(frame, (ax, ay), (nx, ny))
+            if len(poly) >= 3:
+                cv.create_polygon([v for p in poly for v in p], fill='#000',
+                                  stipple='gray50', outline='', tags='shade')
 
     def _apply_highlight(self):
         if not self.ov_ids:
@@ -611,6 +638,10 @@ class CropDialog(tk.Toplevel):
         self._set_hover(self._hit(*self._coord(ev)))
 
     def _press(self, ev):
+        if self._pend_job is not None:
+            self.after_cancel(self._pend_job)
+            self._pend_job = None
+        self._pend = None
         x, y = self._coord(ev)
         hit = self._hit(x, y)
         if hit is None:
@@ -636,11 +667,37 @@ class CropDialog(tk.Toplevel):
         self._apply_highlight()
 
     def _motion(self, ev):
+        if self.drag is None:
+            return
+        # a fast mouse queues hundreds of events per second: keep only the
+        # newest position and apply one drag step per frame
+        x, y = self._coord(ev)
+        self._pend = (x, y, getattr(ev, 'state', 0))
+        if self._pend_job is None:
+            self._pend_job = self.after(8, self._apply_drag)
+
+    def _apply_drag(self):
+        self._pend_job = None
+        if self.drag is None or self._pend is None:
+            return
+        x, y, state = self._pend
+        self._pend = None
+        self._drag_step(x, y, state)
+
+    def _flush(self):
+        """Apply the newest queued motion position right now."""
+        if self._pend_job is not None:
+            self.after_cancel(self._pend_job)
+            self._pend_job = None
+        if self.drag is not None and self._pend is not None:
+            x, y, state = self._pend
+            self._pend = None
+            self._drag_step(x, y, state)
+
+    def _drag_step(self, x, y, state):
         d = self.drag
         if not d:
             return
-        x, y = self._coord(ev)
-        state = getattr(ev, 'state', 0)
         if d['kind'] == 'new':
             x, y = self._clamp_img(x, y)
             xa, xb = sorted((d['x0'], x))
@@ -683,10 +740,16 @@ class CropDialog(tk.Toplevel):
         if not d:
             return
         if d['kind'] != 'new':
-            self._motion(ev)
+            rx, ry = self._coord(ev)
+            self._pend = (rx, ry, getattr(ev, 'state', 0))
+            self._flush()
             self.drag = None
             self._set_hover(self._hit(*self._coord(ev)))
             return
+        if self._pend_job is not None:
+            self.after_cancel(self._pend_job)
+            self._pend_job = None
+        self._pend = None
         self.drag = None
         x, y = self._clamp_img(*self._coord(ev))
         w, h = abs(x - d['x0']), abs(y - d['y0'])

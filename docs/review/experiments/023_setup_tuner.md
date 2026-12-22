@@ -205,6 +205,32 @@ fastest (tight) 26.2 -> 14.5 ms.
 
 GUI/crop screenshots reviewed on the smoke and rotated workdirs (axis and
 +18 deg rectangles, rotated template page with the de-rotated source frame).
+
+**Addendum 5 (same day): crop-dialog drag was laggy — two fixes, ~30x faster
+repaint.** Owner reported resizing the crop rectangle felt very laggy. Two
+independent causes, both measured:
+
+1. **Unclipped stipple half-planes.** Tk fills a stippled polygon across the
+   item's *bounding box*, and the shade half-planes extended ~3x the canvas, so
+   every repaint stippled ~9x the canvas area: **477-500 ms per drag frame**
+   (measured; the same frame with no shade at all is 16.4 ms). Fix: each
+   half-plane is now Sutherland-Hodgman clipped to the canvas rect before
+   `create_polygon` -> **15.7-16.2 ms per frame**, visually identical (the
+   clipped-away part was off-screen anyway; screenshot reviewed).
+2. **Every mouse-motion event redrew.** A fast mouse delivers hundreds of
+   motion events/s, each doing a full redraw. `_motion` now only stores the
+   newest position and applies one drag step per ~8 ms frame (coalescing);
+   `_release` flushes the newest position first so the final size is exact.
+   Measured: 240 synthetic resize events handled at ~12k events/s, final width
+   delta exact.
+
+Regression after the fix (temporary script): modal axis crop still reproduces
+ROI [256,215,287,228]; rotated crop through the event path (knob rotate +20 deg
+with 10 coalesced motions, east-handle resize +25, move +12/-6) lands exactly;
+tiny click keeps the rect, new band replaces; tune + auto-verify unchanged
+(best gate 68.5, 24.5 ms thr 0 / 10.4 ms at gate). One bug the regression
+caught: `_release` queued raw event coords while `_motion` queues PAD-subtracted
+source coords — fixed before commit.
 Next candidates: rotated crop in the CLI `--crop` path (OpenCV ROI selector is
 axis-aligned), optional angle slider in the dialog, and remembering the last
 crop rectangle per workdir.
