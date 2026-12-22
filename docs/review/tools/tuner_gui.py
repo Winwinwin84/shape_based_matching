@@ -8,7 +8,8 @@ same tuner.py engine (one sweep implementation, CLI unchanged).
 Workflow
   1. pick a workdir, class name, grid
   2. Add images, drag thumbnails between All / Positives / Negatives
-  3. double-click a positive -> rubber-band crop (dimmed surroundings)
+  3. double-click a positive -> rubber-band crop with move / resize / rotate
+     handles (a rotated crop is de-rotated into an upright template)
   4. Tune -> the sweep runs in a worker thread; the results page shows the
      config table with margin bars and the SAFEST / FASTEST / BEST cards
   5. the best config is verified automatically on every example image:
@@ -296,6 +297,9 @@ class ThumbGrid(tk.Frame):
 
     # -- interaction --------------------------------------------------------
     def path_at(self, x, y):
+        # event coordinates are viewport-relative; items live in canvas coords
+        x = self.canvas.canvasx(x)
+        y = self.canvas.canvasy(y)
         for item in self.canvas.find_overlapping(x, y, x, y):
             for t in self.canvas.gettags(item):
                 p = self.tagmap.get(t)
@@ -362,8 +366,23 @@ class ThumbGrid(tk.Frame):
         self.canvas.yview_scroll(int(-ev.delta / 120), 'units')
 
 
+def _wrap180(a):
+    a = ((a + 180.0) % 360.0) - 180.0
+    return 180.0 if a == -180.0 else a
+
+
 class CropDialog(tk.Toplevel):
-    """Rubber-band crop with dimmed surroundings and a live size readout."""
+    """Template crop: rubber-band, then move / resize / rotate the rectangle.
+
+    The rectangle is stored in display pixels as centre + size + angle
+    (degrees, counter-clockwise on screen). The outside shading is drawn as
+    four vector stipple half-planes, so dragging stays fluid at any size and
+    angle. The caller receives the rectangle in source pixels and
+    tuner.save_rotated_crop() de-rotates the frame into an upright template."""
+
+    PAD = 42          # canvas margin around the photo (room for handles/knob)
+    KNOB_OFF = 28     # rotation knob distance above the top edge
+    MIN_SRC = 16      # smallest crop side in source pixels
 
     def __init__(self, master, mat, title):
         super().__init__(master)
@@ -371,92 +390,336 @@ class CropDialog(tk.Toplevel):
         self.title(title)
         self.mat = mat
         h, w = mat.shape[:2]
-        maxdim = int(min(1040, max(360, self.winfo_screenheight() * 0.78)))
+        maxdim = int(min(1040, max(360, self.winfo_screenheight() * 0.80 - 2 * self.PAD)))
         self.photo = png_photo(mat, maxdim)
-        self.scale = self.photo.width() / float(w)
-        cw, ch = self.photo.width(), self.photo.height()
-        self.canvas = tk.Canvas(self, width=cw, height=ch, bg='#000', highlightthickness=0, cursor='crosshair')
+        self.cw, self.ch = self.photo.width(), self.photo.height()
+        self.scale = self.cw / float(w)
+        self.minw = self.minh = self.MIN_SRC * self.scale
+        pad = self.PAD
+        self.canvas = tk.Canvas(self, width=self.cw + 2 * pad, height=self.ch + 2 * pad,
+                                bg='#0b1016', highlightthickness=0, cursor='crosshair')
         self.canvas.pack(padx=12, pady=(12, 6))
-        self.canvas.create_image(0, 0, image=self.photo, anchor='nw')
-        self.rect = None
-        self.x0 = self.y0 = None
-        self.x1 = self.y1 = None
+        self.canvas.create_image(pad, pad, image=self.photo, anchor='nw')
+        self.canvas.image = self.photo
+        self.cx = self.cy = None       # rectangle centre (display px, image coords)
+        self.rw = self.rh = 0.0        # size along its own axes
+        self.ang = 0.0                 # degrees, counter-clockwise on screen
+        self.drag = None
+        self.preview = None            # rubber-band rect while creating a new one
+        self.hover_hit = None
+        self.ov_ids = {}
         self.canvas.bind('<ButtonPress-1>', self._press)
         self.canvas.bind('<B1-Motion>', self._motion)
         self.canvas.bind('<ButtonRelease-1>', self._release)
+        self.canvas.bind('<Motion>', self._hover)
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill='x', padx=12, pady=(0, 12))
-        self.size_lbl = tk.Label(bar, text='drag a rectangle around the object', bg=BG, fg=MUTED, font=FONT_SM)
-        self.size_lbl.pack(side='left')
+        info = tk.Frame(bar, bg=BG)
+        info.pack(side='left')
+        self.size_lbl = tk.Label(info, text='drag a rectangle around the object', bg=BG, fg=MUTED,
+                                 font=FONT_SM)
+        self.size_lbl.pack(anchor='w')
+        tk.Label(info, text='drag outside = new crop  ·  inside = move  ·  handles = resize  ·  '
+                            'knob / ← → = rotate (Shift snaps 15°)',
+                 bg=BG, fg=DIM, font=('Segoe UI', 8)).pack(anchor='w', pady=(2, 0))
         ttk.Button(bar, text='Use this crop', style='Accent.TButton', command=self._ok).pack(side='right')
         ttk.Button(bar, text='Cancel', command=self.destroy).pack(side='right', padx=8)
         self.result = None
         self.bind('<Escape>', lambda e: self.destroy())
         self.bind('<Return>', lambda e: self._ok())
+        self.bind('<Left>', lambda e: self._key_rotate(1.0, e))
+        self.bind('<Right>', lambda e: self._key_rotate(-1.0, e))
         self.transient(master)
         self.grab_set()
+        self.canvas.focus_set()
 
-    def _shade(self):
-        """Darken everything outside the selection."""
-        for t in self.canvas.find_withtag('shade'):
-            self.canvas.delete(t)
-        if not (self.x0 is not None and self.x1 is not None):
+    # -- geometry -------------------------------------------------------------
+    @staticmethod
+    def _handle_defs():
+        return (('nw', -1, -1), ('ne', 1, -1), ('se', 1, 1), ('sw', -1, 1),
+                ('n', 0, -1), ('e', 1, 0), ('s', 0, 1), ('w', -1, 0))
+
+    @staticmethod
+    def _pt(cx, cy, ang, lx, ly):
+        """Local -> world: rotate (lx, ly) counter-clockwise on screen."""
+        r = math.radians(ang)
+        c, s = math.cos(r), math.sin(r)
+        return (cx + lx * c + ly * s, cy - lx * s + ly * c)
+
+    def _rect(self):
+        if self.preview is not None:
+            return self.preview
+        if self.cx is None:
+            return None
+        return (self.cx, self.cy, self.rw, self.rh, self.ang)
+
+    def _corners(self, rect):
+        cx, cy, w, h, ang = rect
+        return [self._pt(cx, cy, ang, sx * w / 2.0, sy * h / 2.0)
+                for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+
+    def _handle_pts(self, rect):
+        cx, cy, w, h, ang = rect
+        return [(name,) + self._pt(cx, cy, ang, sx * w / 2.0, sy * h / 2.0)
+                for name, sx, sy in self._handle_defs()]
+
+    def _knob_pt(self, rect):
+        cx, cy, w, h, ang = rect
+        return self._pt(cx, cy, ang, 0.0, -(h / 2.0 + self.KNOB_OFF))
+
+    def _top_mid(self, rect):
+        cx, cy, w, h, ang = rect
+        return self._pt(cx, cy, ang, 0.0, -h / 2.0)
+
+    def _canvas_pt(self, p):
+        return (p[0] + self.PAD, p[1] + self.PAD)
+
+    def _coord(self, ev):
+        return ev.x - self.PAD, ev.y - self.PAD
+
+    def _clamp_img(self, x, y):
+        return min(max(x, 0.0), float(self.cw)), min(max(y, 0.0), float(self.ch))
+
+    def _hit(self, x, y):
+        rect = self._rect()
+        if rect is None or self.preview is not None:
+            return None
+        cx, cy, w, h, ang = rect
+        kx, ky = self._knob_pt(rect)
+        if math.hypot(x - kx, y - ky) <= 12:
+            return ('rotate', None)
+        tx, ty = self._top_mid(rect)                 # the stick grabs too
+        vx, vy = kx - tx, ky - ty
+        L2 = vx * vx + vy * vy
+        if L2 > 0:
+            t = max(0.0, min(1.0, ((x - tx) * vx + (y - ty) * vy) / L2))
+            if math.hypot(x - (tx + t * vx), y - (ty + t * vy)) <= 6:
+                return ('rotate', None)
+        for name, hx, hy in self._handle_pts(rect):
+            if abs(x - hx) <= 8 and abs(y - hy) <= 8:
+                return ('resize', name)
+        r = math.radians(ang)
+        c, s = math.cos(r), math.sin(r)
+        dx, dy = x - cx, y - cy
+        lx, ly = dx * c - dy * s, dx * s + dy * c
+        if abs(lx) <= w / 2.0 and abs(ly) <= h / 2.0:
+            return ('move', None)
+        return None
+
+    # -- drawing --------------------------------------------------------------
+    def _draw_shade(self, corners):
+        """Dim outside the (rotated) rectangle: one stipple half-plane per edge.
+
+        The stipple is window-aligned, so the overlapping half-planes never
+        darken each other - visible darkening is exactly one gray50 layer."""
+        cv = self.canvas
+        cc = [self._canvas_pt(p) for p in corners]
+        cmx = sum(p[0] for p in cc) / 4.0
+        cmy = sum(p[1] for p in cc) / 4.0
+        big = (self.cw + self.ch) * 3.0 + 400.0
+        for i in range(4):
+            ax, ay = cc[i]
+            bx, by = cc[(i + 1) % 4]
+            ex, ey = bx - ax, by - ay
+            L = math.hypot(ex, ey)
+            if L < 1e-6:
+                continue
+            dx, dy = ex / L, ey / L
+            nx, ny = -dy, dx
+            if nx * ((ax + bx) / 2.0 - cmx) + ny * ((ay + by) / 2.0 - cmy) < 0:
+                nx, ny = -nx, -ny
+            cv.create_polygon(ax - dx * big, ay - dy * big,
+                              bx + dx * big, by + dy * big,
+                              bx + dx * big + nx * big, by + dy * big + ny * big,
+                              ax - dx * big + nx * big, ay - dy * big + ny * big,
+                              fill='#000', stipple='gray50', outline='', tags='shade')
+
+    def _apply_highlight(self):
+        if not self.ov_ids:
             return
-        x0, x1 = sorted((self.x0, self.x1))
-        y0, y1 = sorted((self.y0, self.y1))
-        w, h = self.photo.width(), self.photo.height()
-        for xa, ya, xb, yb in ((0, 0, w, y0), (0, y1, w, h), (0, y0, x0, y1), (x1, y0, w, y1)):
-            if xb > xa and yb > ya:
-                self.canvas.create_rectangle(xa, ya, xb, yb, fill='#000', stipple='gray50',
-                                             outline='', tags='shade')
-        self.canvas.tag_raise('sel')
+        key = None
+        d = self.drag
+        if d and d['kind'] == 'rotate':
+            key = ('rotate', None)
+        elif d and d['kind'] == 'resize':
+            key = ('resize', d['name'])
+        elif self.hover_hit:
+            key = self.hover_hit
+        for name, item in self.ov_ids.items():
+            on = (key == ('rotate', None)) if name == 'knob' else (key == ('resize', name))
+            self.canvas.itemconfigure(item, fill=ACCENT if on else '#f2f7ff')
 
-    def _press(self, ev):
-        self.x0, self.y0 = ev.x, ev.y
-        self.x1 = self.y1 = None
-        if self.rect:
-            self.canvas.delete(self.rect)
-        self.rect = self.canvas.create_rectangle(ev.x, ev.y, ev.x, ev.y, outline=ACCENT, width=2,
-                                                 dash=(5, 3), tags='sel')
-        self._shade()
-
-    def _motion(self, ev):
-        if self.rect:
-            self.x1, self.y1 = ev.x, ev.y
-            self.canvas.coords(self.rect, self.x0, self.y0, ev.x, ev.y)
-            self._shade()
+    def _redraw(self):
+        cv = self.canvas
+        cv.delete('shade')
+        cv.delete('ov')
+        self.ov_ids = {}
+        rect = self._rect()
+        if rect is None:
             self._label()
-
-    def _release(self, ev):
-        self.x1, self.y1 = ev.x, ev.y
-        if self.rect:
-            self.canvas.coords(self.rect, self.x0, self.y0, ev.x, ev.y)
-            self._shade()
+            return
+        corners = self._corners(rect)
+        self._draw_shade(corners)
+        pts = [v for p in corners for v in self._canvas_pt(p)]
+        if self.preview is not None:
+            cv.create_polygon(pts, fill='', outline=ACCENT, width=2, dash=(5, 3), tags='ov')
             self._label()
+            return
+        cv.create_polygon(pts, fill='', outline='#05080c', width=4, tags='ov')
+        cv.create_polygon(pts, fill='', outline=ACCENT, width=2, tags='ov')
+        cxy = self._canvas_pt((rect[0], rect[1]))
+        cv.create_line(cxy[0] - 6, cxy[1], cxy[0] + 6, cxy[1], fill=ACCENT, width=1, tags='ov')
+        cv.create_line(cxy[0], cxy[1] - 6, cxy[0], cxy[1] + 6, fill=ACCENT, width=1, tags='ov')
+        T = self._canvas_pt(self._top_mid(rect))
+        K = self._canvas_pt(self._knob_pt(rect))
+        cv.create_line(T[0], T[1], K[0], K[1], fill=ACCENT, width=2, tags='ov')
+        self.ov_ids['knob'] = cv.create_oval(K[0] - 7, K[1] - 7, K[0] + 7, K[1] + 7,
+                                             fill='#f2f7ff', outline=ACCENT, width=3,
+                                             tags=('ov', 'knob'))
+        for name, hx, hy in self._handle_pts(rect):
+            X, Y = self._canvas_pt((hx, hy))
+            self.ov_ids[name] = cv.create_rectangle(X - 5, Y - 5, X + 5, Y + 5,
+                                                    fill='#f2f7ff', outline='#05080c', width=1,
+                                                    tags=('ov', 'h_' + name))
+        self._apply_highlight()
+        self._label()
 
     def _label(self):
-        if self.x0 is None or self.x1 is None:
+        rect = self._rect()
+        if rect is None:
+            self.size_lbl.config(text='drag a rectangle around the object', fg=MUTED)
             return
+        _, _, w, h, ang = rect
         s = self.scale
-        w = abs(self.x1 - self.x0) / s
-        h = abs(self.y1 - self.y0) / s
-        self.size_lbl.config(text=f'{int(w)} x {int(h)} px  (in the source image)', fg=TEXT)
+        txt = f'{int(round(w / s))} x {int(round(h / s))} px'
+        if self.preview is None:
+            txt += '  ·  rotation 0.0°' if abs(ang) < 0.05 else f'  ·  rotation {ang:+.1f}°'
+        txt += '  (in the source image)'
+        self.size_lbl.config(text=txt, fg=TEXT)
+
+    # -- interaction ----------------------------------------------------------
+    def _set_hover(self, hit):
+        self.hover_hit = hit
+        kind = hit[0] if hit else None
+        self.canvas.config(cursor={'rotate': 'exchange', 'move': 'fleur',
+                                   'resize': 'sizing'}.get(kind, 'crosshair'))
+        self._apply_highlight()
+
+    def _hover(self, ev):
+        if self.drag is not None:
+            return
+        self._set_hover(self._hit(*self._coord(ev)))
+
+    def _press(self, ev):
+        x, y = self._coord(ev)
+        hit = self._hit(x, y)
+        if hit is None:
+            self.drag = {'kind': 'new', 'x0': x, 'y0': y,
+                         'old': (self.cx, self.cy, self.rw, self.rh, self.ang)}
+            self.preview = None
+            self._set_hover(None)
+            self._redraw()
+            return
+        kind, arg = hit
+        if kind == 'rotate':
+            self.drag = {'kind': 'rotate', 'name': None, 'ang0': self.ang,
+                         'phi0': math.atan2(y - self.cy, x - self.cx)}
+        elif kind == 'move':
+            self.drag = {'kind': 'move', 'name': None,
+                         'dx': x - self.cx, 'dy': y - self.cy}
+        else:
+            sx, sy = next((a, b) for n, a, b in self._handle_defs() if n == arg)
+            ax, ay = self._pt(self.cx, self.cy, self.ang,
+                              -sx * self.rw / 2.0, -sy * self.rh / 2.0)
+            self.drag = {'kind': 'resize', 'name': arg, 'sx': sx, 'sy': sy,
+                         'ax': ax, 'ay': ay}
+        self._apply_highlight()
+
+    def _motion(self, ev):
+        d = self.drag
+        if not d:
+            return
+        x, y = self._coord(ev)
+        state = getattr(ev, 'state', 0)
+        if d['kind'] == 'new':
+            x, y = self._clamp_img(x, y)
+            xa, xb = sorted((d['x0'], x))
+            ya, yb = sorted((d['y0'], y))
+            self.preview = ((xa + xb) / 2.0, (ya + yb) / 2.0, xb - xa, yb - ya, 0.0)
+            self._redraw()
+        elif d['kind'] == 'move':
+            self.cx = min(max(x - d['dx'], 0.0), float(self.cw))
+            self.cy = min(max(y - d['dy'], 0.0), float(self.ch))
+            self._redraw()
+        elif d['kind'] == 'rotate':
+            phi = math.atan2(y - self.cy, x - self.cx)
+            dphi = phi - d['phi0']
+            while dphi > math.pi:
+                dphi -= 2.0 * math.pi
+            while dphi < -math.pi:
+                dphi += 2.0 * math.pi
+            ang = d['ang0'] - math.degrees(dphi)
+            if state & 0x0001:
+                ang = round(ang / 15.0) * 15.0
+            self.ang = _wrap180(ang)
+            self._redraw()
+        elif d['kind'] == 'resize':
+            x, y = self._clamp_img(x, y)
+            r = math.radians(self.ang)
+            c, s = math.cos(r), math.sin(r)
+            vx, vy = x - d['ax'], y - d['ay']
+            lx, ly = vx * c - vy * s, vx * s + vy * c
+            sx, sy = d['sx'], d['sy']
+            nw = self.rw if sx == 0 else max(self.minw, sx * lx)
+            nh = self.rh if sy == 0 else max(self.minh, sy * ly)
+            ox, oy = sx * nw / 2.0, sy * nh / 2.0
+            self.cx = d['ax'] + ox * c + oy * s
+            self.cy = d['ay'] - ox * s + oy * c
+            self.rw, self.rh = nw, nh
+            self._redraw()
+
+    def _release(self, ev):
+        d = self.drag
+        if not d:
+            return
+        if d['kind'] != 'new':
+            self._motion(ev)
+            self.drag = None
+            self._set_hover(self._hit(*self._coord(ev)))
+            return
+        self.drag = None
+        x, y = self._clamp_img(*self._coord(ev))
+        w, h = abs(x - d['x0']), abs(y - d['y0'])
+        self.preview = None
+        if w >= 6.0 and h >= 6.0:
+            self.cx, self.cy = (d['x0'] + x) / 2.0, (d['y0'] + y) / 2.0
+            self.rw, self.rh, self.ang = max(w, self.minw), max(h, self.minh), 0.0
+        else:
+            self.cx, self.cy, self.rw, self.rh, self.ang = d['old']
+        self._redraw()
+        self._set_hover(self._hit(*self._coord(ev)))
+
+    def _key_rotate(self, d, ev):
+        if self.cx is None or self.preview is not None:
+            return
+        step = 15.0 if (getattr(ev, 'state', 0) & 0x0001) else 1.0
+        self.ang = _wrap180(self.ang + d * step)
+        self._redraw()
 
     def _ok(self):
-        if self.x0 is None or self.x1 is None:
+        rect = self._rect()
+        if rect is None or self.preview is not None:
             messagebox.showwarning('Crop', 'drag a rectangle first', parent=self)
             return
+        cx, cy, w, h, ang = rect
         s = self.scale
-        x0, x1 = sorted((self.x0, self.x1))
-        y0, y1 = sorted((self.y0, self.y1))
-        x, y = int(round(x0 / s)), int(round(y0 / s))
-        w, h = int(round((x1 - x0) / s)), int(round((y1 - y0) / s))
-        w = min(w, self.mat.shape[1] - x)
-        h = min(h, self.mat.shape[0] - y)
-        if w < 16 or h < 16:
+        ws, hs = w / s, h / s
+        if int(round(ws)) < self.MIN_SRC or int(round(hs)) < self.MIN_SRC:
             messagebox.showwarning('Crop', 'crop too small (min 16x16)', parent=self)
             return
-        self.result = (x, y, w, h)
+        if abs(ang) < 0.05:
+            ang = 0.0
+        self.result = (cx / s, cy / s, ws, hs, ang)
         self.destroy()
 
 
@@ -606,6 +869,7 @@ class TunerApp:
         self.src = None
         self.roi = None
         self.src_name = None
+        self.crop_angle = 0.0
         self.rows = []
         self.picks = None
         self.verify_pos = []
@@ -939,6 +1203,7 @@ class TunerApp:
         self.tpl = self.src = None
         self.roi = None
         self.src_name = None
+        self.crop_angle = 0.0
         tp = os.path.join(wd, 'template.png') if wd else ''
         if tp and os.path.exists(tp):
             self.tpl = cv2.imread(tp, cv2.IMREAD_GRAYSCALE)
@@ -952,6 +1217,7 @@ class TunerApp:
                     meta = json.load(open(rp))
                     self.roi = meta.get('roi')
                     self.src_name = meta.get('source')
+                    self.crop_angle = float(meta.get('crop_angle') or 0.0)
                 except Exception:
                     self.roi = None
                 if self.roi is None:
@@ -1092,14 +1358,34 @@ class TunerApp:
         dlg = CropDialog(self.root, self.mats[path], f'crop template — {os.path.basename(path)}')
         self.root.wait_window(dlg)
         if dlg.result:
-            x, y, w, h = dlg.result
+            cx, cy, w, h, ang = dlg.result
             try:
-                tuner.save_crop(wd, self.mats[path], x, y, w, h, os.path.basename(path))
+                roi = tuner.save_rotated_crop(wd, self.mats[path], cx, cy, w, h, ang,
+                                              os.path.basename(path))
             except Exception as e:
                 messagebox.showerror('Tuner', f'could not save the crop: {e}')
                 return
+            # gt.json poses were measured with the previous template: drop them
+            gt_cleared = False
+            gp = os.path.join(wd, 'gt.json')
+            if os.path.exists(gp):
+                try:
+                    os.remove(gp)
+                    gt_cleared = True
+                except OSError:
+                    pass
+            if gt_cleared:
+                self.load_gt()
+                for panel in (self.g_all, self.g_pos, self.g_neg):
+                    panel.refresh_badges(self.gt)
+            self.reset_results()
             self.load_template()
-            self.set_status(f'template {w}x{h} cropped from {os.path.basename(path)}', 'ok')
+            msg = f'template {roi[2]}x{roi[3]} cropped from {os.path.basename(path)}'
+            if abs(ang) >= 0.05:
+                msg += f' · rotated {ang:+.1f}°'
+            if gt_cleared:
+                msg += ' · gt.json cleared (poses belonged to the previous template)'
+            self.set_status(msg, 'ok')
             self.show_page('template')
 
     def refresh_template_page(self):
@@ -1114,12 +1400,13 @@ class TunerApp:
             return
         th, tw = self.tpl.shape
         src_txt = self.src_name or ('yes' if self.src is not None else 'no')
-        self.tpl_info.config(
-            text=f'template {tw} x {th} px\n'
-                 f'source: {src_txt}\n'
-                 f'roi: {self.roi if self.roi else "—"}\n'
-                 f'context pad: {tuner.CTX_PAD} px\n'
-                 f'recipe: {"context (recommended)" if self.src is not None else "tight only"}')
+        info = [f'template {tw} x {th} px', f'source: {src_txt}']
+        if abs(self.crop_angle) >= 0.05:
+            info.append(f'crop rotation: {self.crop_angle:+g}°  (source frame de-rotated, ROI upright)')
+        info += [f'roi: {self.roi if self.roi else "—"}',
+                 f'context pad: {tuner.CTX_PAD} px',
+                 f'recipe: {"context (recommended)" if self.src is not None else "tight only"}']
+        self.tpl_info.config(text='\n'.join(info))
         # template preview
         ph = png_photo(self.tpl, 270)
         self.tpl_canvas.config(width=ph.width(), height=ph.height())

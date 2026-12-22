@@ -133,3 +133,40 @@ auto-verify 5/5 pos + 1 neg -> verify another pick -> overlay viewer ->
 empty-workdir reset -> reload -> Del) passed; every page and dialog was
 reviewed visually on the F435 demo workdir (with a Pattern03 frame as a
 negative: max 51.9, 0 above gate 71.0).
+
+**Addendum 3 (same day): rotated-rectangle crop.** Owner asked to be able to
+rotate the crop rectangle. New engine helper
+`tuner.save_rotated_crop(wd, img, cx, cy, w, h, angle_deg, source)`:
+de-rotates the frame around the rectangle centre by the rectangle's angle
+(degrees, counter-clockwise on screen; pixel-index centre at -0.5) so the
+drawn rectangle becomes axis-aligned. `template.png` is the crop of the
+de-rotated frame (upright template), `source.png` the de-rotated frame (so the
+context ROI + 12 px band recipe is unchanged) and `roi.txt` gains
+`crop_angle`. At angle ~ 0 it delegates to `save_crop()` byte-identically.
+
+`CropDialog` is now a centre/size/angle rectangle: drag a rectangle, drag
+inside to move, 8 handles to resize (opposite edge/corner anchored), round
+knob + stick (or Left/Right, Shift snaps 15 deg) to rotate, hover cursors and
+handle highlight; drag outside for a new rectangle (a tiny click keeps the
+current one). Shading is four vector stipple half-planes — window-aligned
+stipples do not double-darken where they overlap, and no image is re-encoded
+while dragging. A new crop clears `gt.json` and stale results (GT poses belong
+to the previous template). ThumbGrid hit-testing now converts scrolled event
+coordinates (`canvasx/canvasy`). The template page shows `crop rotation` when
+`roi.txt` has a non-zero `crop_angle`.
+
+Verification (same machine; temporary scripts, not committed):
+
+| check | result |
+|---|---|
+| unit, synthetic 120x80 crop at +25 / -40 / +90 / +130 deg | recovered template corr vs upright crop 0.9993 / 0.9975 / 1.0000 / 0.9949; angle 0 byte-identical to save_crop |
+| end-to-end, 5 F435 positives rotated +28 deg (1485x1485), rotated crop from frame 1 | template vs upright template corr 0.9879; quick sweep 8 configs 3.8 s, all 100% recall; safest context s1 d2 gate 72.5 margin 38.1, best context s2 d3 gate 71.5 margin 36.2 |
+| verification of all three picks on the rotated set | 5/5 each; best: max dpos 1.23 px, max dangle 1.0 deg, 0 extras; Pattern03 negative max 53.4, 0 above gate 71.5; GT angles 27.0-28.0 deg (expected 28) |
+| production path | shm_setup(setup_best.yml) gate 71.5 -> shm_find: 1 detection, score 100.0 |
+| GUI smoke (real modal crop) | axis crop reproduces ROI [256,215,287,228] / 287x228; gt.json cleared + badges removed; knob/stick rotate, Shift snap, arrow keys, move, east/ne resize with opposite edge/corner fixed, tiny click keeps rect, new band replaces; rotated result saves crop_angle 35 -> template page shows `crop rotation: +35`; tune regenerates GT, auto-verify 5/5, 0 extras, negative 51.9 / 0 above gate 71.0 |
+
+GUI/crop screenshots reviewed on the smoke and rotated workdirs (axis and
++18 deg rectangles, rotated template page with the de-rotated source frame).
+Next candidates: rotated crop in the CLI `--crop` path (OpenCV ROI selector is
+axis-aligned), optional angle slider in the dialog, and remembering the last
+crop rectangle per workdir.

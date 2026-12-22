@@ -11,7 +11,10 @@ Owner workflow (machine setup):
   4. Production: shm_create -> shm_setup(handle, "setup_best.yml", &min_score)
      -> shm_find(..., min_score, ...)
 
-A graphical front end for the same engine lives in tuner_gui.py (tkinter).
+A graphical front end for the same engine lives in tuner_gui.py (tkinter). Its
+crop dialog can also rotate the rectangle: save_rotated_crop() below
+de-rotates the frame so a part sitting at an angle still yields an upright
+template (roi.txt then carries crop_angle as well).
 
 What it does (this is a labeled parameter sweep + threshold calibration, not a
 decision tree): a reference model establishes each positive image's pose
@@ -115,6 +118,51 @@ def save_crop(wd, img, x, y, w, h, source_name):
     json.dump({'source': source_name, 'roi': [x, y, w, h]},
               open(os.path.join(wd, 'roi.txt'), 'w'))
     cv2.imwrite(os.path.join(wd, 'source.png'), img)
+
+def save_rotated_crop(wd, img, cx, cy, w, h, angle_deg, source_name):
+    """Persist a crop from a (possibly rotated) rectangle.
+
+    (cx, cy) is the rectangle centre in source pixels, (w, h) its size along
+    its own axes, angle_deg its rotation (degrees, counter-clockwise on
+    screen). The frame is de-rotated around the rectangle centre so the
+    rectangle becomes axis-aligned: template.png is the crop of that frame,
+    source.png the de-rotated frame (the context recipe stays valid) and
+    roi.txt the axis-aligned ROI plus `crop_angle`. With angle ~ 0 this is
+    exactly save_crop(). Returns the integer ROI written (x, y, w, h)."""
+    H, W = img.shape[:2]
+    ang = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+    if ang <= -180.0:
+        ang += 360.0
+    if not (w >= 1 and h >= 1):
+        raise ValueError('crop is empty')
+    if abs(ang) < 0.05:
+        x0 = int(round(cx - w / 2.0)); x1 = int(round(cx + w / 2.0))
+        y0 = int(round(cy - h / 2.0)); y1 = int(round(cy + h / 2.0))
+        x0 = max(0, min(W - 1, x0)); y0 = max(0, min(H - 1, y0))
+        x1 = max(x0 + 1, min(W, x1)); y1 = max(y0 + 1, min(H, y1))
+        wi, hi = x1 - x0, y1 - y0
+        if wi < 16 or hi < 16:
+            raise ValueError('crop too small (min 16x16)')
+        save_crop(wd, img, x0, y0, wi, hi, source_name)
+        return (x0, y0, wi, hi)
+    x0 = max(0, min(W, int(round(cx - w / 2.0))))
+    x1 = max(0, min(W, int(round(cx + w / 2.0))))
+    y0 = max(0, min(H, int(round(cy - h / 2.0))))
+    y1 = max(0, min(H, int(round(cy + h / 2.0))))
+    wi, hi = x1 - x0, y1 - y0
+    if wi < 16 or hi < 16:
+        raise ValueError('crop too small (min 16x16)')
+    # de-rotate: dst(q) = src(c + R_ccw(ang) * (q - c)), pixel-index coords
+    # (pixel centres sit on integer indices, hence the -0.5 centre).
+    M = cv2.getRotationMatrix2D((cx - 0.5, cy - 0.5), ang, 1.0)
+    derot = cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                           borderMode=cv2.BORDER_REPLICATE)
+    cv2.imwrite(os.path.join(wd, 'template.png'), derot[y0:y1, x0:x1])
+    json.dump({'source': source_name, 'roi': [int(x0), int(y0), int(wi), int(hi)],
+               'crop_angle': round(ang, 2)},
+              open(os.path.join(wd, 'roi.txt'), 'w'))
+    cv2.imwrite(os.path.join(wd, 'source.png'), derot)
+    return (int(x0), int(y0), int(wi), int(hi))
 
 def glob_images(d):
     if not os.path.isdir(d):
