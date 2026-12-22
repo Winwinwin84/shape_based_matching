@@ -791,7 +791,12 @@ gate (midpoint), and median find time. Among configs with 100% recall and
 margin ≥ 3 it writes three setup files: **safest** (max margin), **fastest**
 (min time), **best** (max margin within 25% of the fastest time). Without
 `images\neg\` the false-positive risk is measured only against confusers
-inside the positive frames and the report says so. Measured example (F435,
+inside the positive frames and the report says so — and the sweep takes about
+twice as long, because every config is then run over the positives twice
+(measured: 3.7–4.1 s without negatives vs 2.2 s with one negative on 5 F435
+frames). The `ms` column is the per-image `shm_find` median, not the sweep
+wall time; the sweep itself is find-bound (training all 8 configs costs
+0.08 s). Measured example (F435,
 note 023): context recipe margin 24.1 / gate 78.5 vs tight-crop margin 5.9 —
 the sweep finds the tight-crop ceiling (§ 6.7) by itself. `shm_setup` also
 works with hand-written config files — format in `shm_api.h`.
