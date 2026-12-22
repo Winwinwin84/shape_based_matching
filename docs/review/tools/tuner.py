@@ -45,7 +45,25 @@ x angle_step {1,2} x pyramid_depth {2,3}; refine 2 + float ICP + corr fixed
 import argparse, ctypes, csv, json, math, os, statistics, sys, time
 import numpy as np, cv2
 
-DLL = r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
+def _dll_path():
+    """Locate shm.dll: bundled (frozen exe), SHM_DLL env, next to this script,
+    then the repo build folder (dev default)."""
+    if getattr(sys, 'frozen', False):
+        for base in (getattr(sys, '_MEIPASS', None), os.path.dirname(sys.executable)):
+            if base:
+                p = os.path.join(base, 'shm.dll')
+                if os.path.exists(p):
+                    return p
+    env = os.environ.get('SHM_DLL')
+    if env and os.path.exists(env):
+        return env
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shm.dll')
+    if os.path.exists(here):
+        return here
+    return r'D:\OpenCode\Projects\Bitmap_Vision\build\Release\shm.dll'
+
+
+DLL = _dll_path()
 POS_TOL, ANG_TOL = 15.0, 10.0
 CTX_PAD = 12
 

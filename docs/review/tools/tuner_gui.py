@@ -42,22 +42,46 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tuner
 
 # --------------------------------------------------------------------------- theme
-BG      = '#0f141a'
-PANEL   = '#151c25'
-CARD    = '#1b2431'
-CARD2   = '#222e3d'
-BORDER  = '#2b3849'
-TEXT    = '#e8eef5'
-MUTED   = '#8fa0b3'
-DIM     = '#5d6b7c'
-ACCENT  = '#4da3ff'
-ACCENT2 = '#2f7fe0'
-OK      = '#39d98a'
-WARN    = '#ffb454'
-ERR     = '#ff6b6b'
-POS     = '#39d98a'
-NEG     = '#ff8a5c'
-GOLD    = '#ffd166'
+# Palettes are plain dicts; apply_theme() copies one into the module globals, so
+# every widget built afterwards picks up the new colors. toggle_theme() rebuilds
+# the whole UI to make the switch take effect everywhere at once.
+DARK = dict(BG='#0f141a', PANEL='#151c25', CARD='#1b2431', CARD2='#222e3d',
+            BORDER='#2b3849', TEXT='#e8eef5', MUTED='#8fa0b3', DIM='#5d6b7c',
+            ACCENT='#4da3ff', ACCENT2='#2f7fe0', OK='#39d98a', WARN='#ffb454',
+            ERR='#ff6b6b', POS='#39d98a', NEG='#ff8a5c', GOLD='#ffd166',
+            FIELD='#0b1016', ACCENT_FG='#06121f', ACCENT_HOVER='#77b9ff')
+LIGHT = dict(BG='#eef1f5', PANEL='#e3e9f0', CARD='#ffffff', CARD2='#e7edf4',
+             BORDER='#c0cad6', TEXT='#17212d', MUTED='#54677c', DIM='#8394a6',
+             ACCENT='#1d6fd0', ACCENT2='#1558a8', OK='#0c8a54', WARN='#9c5f00',
+             ERR='#c23131', POS='#0c8a54', NEG='#b04e00', GOLD='#6b5200',
+             FIELD='#ffffff', ACCENT_FG='#ffffff', ACCENT_HOVER='#3d8ce8')
+
+THEME_FILE = os.path.join(os.path.expandvars('%LOCALAPPDATA%'), 'shm_tuner', 'theme.txt')
+
+
+def load_theme():
+    try:
+        with open(THEME_FILE) as f:
+            t = f.read().strip()
+        return t if t in ('dark', 'light') else 'dark'
+    except OSError:
+        return 'dark'
+
+
+def save_theme(name):
+    try:
+        os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
+        with open(THEME_FILE, 'w') as f:
+            f.write(name)
+    except OSError:
+        pass
+
+
+def apply_theme(name):
+    globals().update(DARK if name == 'dark' else LIGHT)
+
+
+apply_theme('dark')
 
 FONT      = ('Segoe UI', 10)
 FONT_SM   = ('Segoe UI', 9)
@@ -250,7 +274,7 @@ class ThumbGrid(tk.Frame):
         it['items'].append(self.canvas.create_text(CELL_W // 2, THUMB + 12, width=CELL_W - 10, text=name,
                                                    anchor='n', font=FONT_SM, fill=TEXT, tags=('thumb', tag, 'name')))
         if gt:
-            bg = self.canvas.create_rectangle(0, 0, 0, 0, fill='#0b1016', outline='', tags=('thumb', tag, 'badge'))
+            bg = self.canvas.create_rectangle(0, 0, 0, 0, fill=FIELD, outline='', tags=('thumb', tag, 'badge'))
             tx = self.canvas.create_text(0, 0, anchor='ne', text=f'GT {gt[3]:.0f}',
                                          font=('Segoe UI', 8), fill=OK, tags=('thumb', tag, 'badge'))
             it['badge'] = (bg, tx)
@@ -327,7 +351,7 @@ class ThumbGrid(tk.Frame):
         if not p:
             return
         m = tk.Menu(self, tearoff=0, bg=CARD2, fg=TEXT, activebackground=ACCENT2,
-                    activeforeground='#06121f', bd=0)
+                    activeforeground=ACCENT_FG, bd=0)
         for name, panel in (('All', self.app.g_all), ('Positives', self.app.g_pos), ('Negatives', self.app.g_neg)):
             if panel is not self:
                 m.add_command(label=f'Move to {name}', command=lambda pn=panel: self.app.move(p, self, pn))
@@ -400,7 +424,7 @@ class CropDialog(tk.Toplevel):
         self.minw = self.minh = self.MIN_SRC * self.scale
         pad = self.PAD
         self.canvas = tk.Canvas(self, width=self.cw + 2 * pad, height=self.ch + 2 * pad,
-                                bg='#0b1016', highlightthickness=0, cursor='crosshair')
+                                bg=FIELD, highlightthickness=0, cursor='crosshair')
         self.canvas.pack(padx=12, pady=(12, 6))
         self.canvas.create_image(pad, pad, image=self.photo, anchor='nw')
         self.canvas.image = self.photo
@@ -893,7 +917,7 @@ class ImagePicker(tk.Toplevel):
         tk.Label(self, text='choose the frame to crop the template from', bg=BG, fg=TEXT,
                  font=FONT_BOLD).pack(anchor='w', padx=12, pady=(12, 4))
         self.lb = tk.Listbox(self, width=70, height=min(14, max(4, len(paths))), bg=CARD, fg=TEXT,
-                             selectbackground=ACCENT2, selectforeground='#06121f', bd=0,
+                             selectbackground=ACCENT2, selectforeground=ACCENT_FG, bd=0,
                              highlightthickness=1, highlightbackground=BORDER, font=FONT_SM)
         self.lb.pack(fill='both', expand=True, padx=12)
         for p in paths:
@@ -952,6 +976,8 @@ class TunerApp:
         self.progress_done = 0
         self.log_open = False
         self.page = 'images'
+        self.theme = load_theme()
+        apply_theme(self.theme)
 
         root.title('SHM Station Tuner')
         root.configure(bg=BG)
@@ -985,17 +1011,60 @@ class TunerApp:
         st.configure('TButton', background=CARD2, foreground=TEXT, bordercolor=BORDER,
                      lightcolor=CARD2, darkcolor=CARD2, relief='flat', padding=(12, 7))
         st.map('TButton', background=[('active', BORDER)], bordercolor=[('active', ACCENT)])
-        st.configure('Accent.TButton', background=ACCENT, foreground='#06121f',
+        st.configure('Accent.TButton', background=ACCENT, foreground=ACCENT_FG,
                      lightcolor=ACCENT, darkcolor=ACCENT, font=FONT_BOLD)
-        st.map('Accent.TButton', background=[('active', '#77b9ff')])
-        st.configure('TEntry', fieldbackground='#0b1016', foreground=TEXT, bordercolor=BORDER,
+        st.map('Accent.TButton', background=[('active', ACCENT_HOVER)])
+        st.configure('TEntry', fieldbackground=FIELD, foreground=TEXT, bordercolor=BORDER,
                      lightcolor=BORDER, darkcolor=BORDER, insertcolor=TEXT, padding=6)
         st.configure('TRadiobutton', background=BG, foreground=TEXT, focuscolor=BG)
         st.map('TRadiobutton', background=[('active', BG)])
+        st.configure('TCheckbutton', background=PANEL, foreground=TEXT, focuscolor=PANEL)
+        st.map('TCheckbutton', background=[('active', PANEL)], foreground=[('active', TEXT)])
         st.configure('TScrollbar', background=CARD2, troughcolor=PANEL, bordercolor=PANEL,
                      lightcolor=CARD2, darkcolor=CARD2, arrowcolor=MUTED, gripcount=0)
         st.configure('TProgressbar', troughcolor=CARD, background=ACCENT, bordercolor=CARD,
                      lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+
+    def toggle_theme(self):
+        """Switch dark <-> light and rebuild the whole UI (colors are baked into
+        every widget at creation time); workdir, results and log are restored."""
+        if self.running or self.verifying:
+            self.set_status('wait for the run to finish before switching theme', 'warn')
+            return
+        self.theme = 'light' if self.theme == 'dark' else 'dark'
+        apply_theme(self.theme)
+        save_theme(self.theme)
+        self.drag_cancel()
+        page, wd = self.page, self.wd()
+        log_txt = self.log_text.get('1.0', 'end').rstrip('\n')
+        keep = (self.rows, self.picks, self.verify_pos, self.verify_neg,
+                self.overlay_entries, getattr(self, 'ver_which', None))
+        self.log_open = False
+        for w in self.root.winfo_children():
+            w.destroy()
+        self._style()
+        self.root.configure(bg=BG)
+        self._topbar()
+        self._body()
+        self._statusbar()
+        if log_txt:
+            self.log_text.config(state='normal')
+            self.log_text.insert('1.0', log_txt + '\n')
+            self.log_text.config(state='disabled')
+        if wd and os.path.isdir(wd):
+            self.set_workdir(wd)
+        (self.rows, self.picks, self.verify_pos, self.verify_neg,
+         self.overlay_entries, self.ver_which) = keep
+        self.fill_cfg_table()
+        for tag, card in self.cards.items():
+            card.set_info(self.picks[tag] if self.picks else None)
+            card.selected = (tag == getattr(self, 'ver_which', None))
+            card.redraw()
+        if self.verify_pos or self.verify_neg:
+            self.fill_ver_table()
+            self.update_ver_summary()
+        self.show_page(page)
+        self.set_status(f'{self.theme} theme', 'info')
 
     def _topbar(self):
         bar = tk.Frame(self.root, bg=PANEL, height=54)
@@ -1014,6 +1083,8 @@ class TunerApp:
         self.grid_var = tk.StringVar(value='quick')
         ttk.Radiobutton(bar, text='quick', variable=self.grid_var, value='quick').pack(side='left', padx=(14, 0))
         ttk.Radiobutton(bar, text='full', variable=self.grid_var, value='full').pack(side='left')
+        ttk.Checkbutton(bar, text=('light theme' if self.theme == 'dark' else 'dark theme'),
+                        command=self.toggle_theme).pack(side='right', padx=(14, 12))
 
     def _body(self):
         body = tk.Frame(self.root, bg=BG)
@@ -1080,7 +1151,7 @@ class TunerApp:
         self.progress.pack(side='right', padx=12)
 
         self.log_frame = tk.Frame(self.root, bg=PANEL)
-        self.log_text = tk.Text(self.log_frame, height=9, bg='#0b1016', fg=TEXT, insertbackground=TEXT,
+        self.log_text = tk.Text(self.log_frame, height=9, bg=FIELD, fg=TEXT, insertbackground=TEXT,
                                 font=FONT_MONO, bd=0, highlightthickness=0, state='disabled')
         self.log_text.pack(fill='both', expand=True, padx=12, pady=(6, 10))
 
@@ -1738,6 +1809,14 @@ class TunerApp:
         self.verifying = False
         self.verify_pos, self.verify_neg, self.overlay_entries = pr, nr, ov
         self.fill_ver_table()
+        self.update_ver_summary()
+        ok_n = sum(1 for v in pr if v['ok'])
+        clean_neg = all(v['n_above'] == 0 for v in nr)
+        self.set_status(f'verified: {ok_n}/{len(pr)} above gate',
+                        'ok' if (ok_n == len(pr) and clean_neg) else 'warn')
+
+    def update_ver_summary(self):
+        pr, nr = self.verify_pos, self.verify_neg
         ok_n = sum(1 for v in pr if v['ok'])
         clean_neg = all(v['n_above'] == 0 for v in nr)
         extras = sum(v['extras'] for v in pr)
@@ -1749,8 +1828,6 @@ class TunerApp:
                      else 'no negatives given (FP risk unmeasured)')
         self.ver_summary.config(text=' · '.join(parts),
                                 fg=OK if ok_n == len(pr) and clean_neg else WARN)
-        self.set_status(f'verified: {ok_n}/{len(pr)} above gate',
-                        'ok' if (ok_n == len(pr) and clean_neg) else 'warn')
 
     def fill_ver_table(self):
         for w in self.ver_rows.winfo_children():

@@ -249,3 +249,26 @@ copies nothing; the selected card (fastest) is honoured; screenshot reviewed
 Next candidates: rotated crop in the CLI `--crop` path (OpenCV ROI selector is
 axis-aligned), optional angle slider in the dialog, and remembering the last
 crop rectangle per workdir.
+
+**Addendum 7 (same day): light/dark theme toggle + standalone exe.** Owner
+asked for a small theme toggle and an exe build. Palettes became dicts
+(`DARK`/`LIGHT`, applied via `apply_theme()` into the module globals; the few
+hardcoded hexes became `FIELD`/`ACCENT_FG`/`ACCENT_HOVER` keys). The topbar
+checkbutton switches themes by rebuilding the whole UI (colors are baked into
+every widget at creation); workdir, images + GT badges, template, config
+table, pick cards, verification table/summary and console log are all
+restored after the rebuild; the choice persists in
+`%LOCALAPPDATA%\shm_tuner\theme.txt`. Guarded against toggling mid-run.
+Verified (temporary script): toggle keeps 5 pos + 1 neg, badges, 98 config
+cells, 50 verify cells, summary text and log equal across the switch; a full
+tune + auto-verify runs in the light theme (3.1 s); crop dialog renders
+correctly light; persistence across restarts checked; screenshots reviewed
+(results, images, crop dialog, light).
+
+Exe: `pyinstaller --onefile --windowed --name SHM_Tuner --add-binary
+"shm.dll;." tuner_gui.py` -> `dist\SHM_Tuner.exe` (95 MB, not committed;
+build/ and the .spec are disposable). `tuner.py` now resolves shm.dll as:
+bundled (`sys._MEIPASS`) -> next to the exe -> `SHM_DLL` env -> next to the
+script -> repo build folder (dev default unchanged, CLI re-verified).
+Verified: exe launched with the F435 workdir, window renders (PrintWindow
+capture), workdir + template load, theme toggle and Save button present.

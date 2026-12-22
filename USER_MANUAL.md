@@ -757,7 +757,10 @@ At machine setup you usually have a handful of example frames, not a tuned
 config. `docs/review/tools/tuner.py` sweeps the meaningful knobs on *your*
 images and writes a ready-to-load setup file. A graphical front end
 (`docs/review/tools/tuner_gui.py`, plain tkinter — run `python tuner_gui.py
-[workdir]`) drives the same engine in three steps: **Images** (add frames,
+[workdir]`; a light/dark theme toggle sits in the top-right and is remembered
+across runs, and a standalone `SHM_Tuner.exe` can be built with
+`pyinstaller --onefile --windowed --name SHM_Tuner --add-binary "shm.dll;."
+tuner_gui.py` — the DLL is bundled, or set `SHM_DLL` to point at another copy) drives the same engine in three steps: **Images** (add frames,
 drag them between All / Positives / Negatives; GT crosshairs + scores appear
 on the thumbnails once `gt.json` exists), **Template** (double-click an image
 for the crop dialog: drag a rectangle, then move it from the inside, resize
