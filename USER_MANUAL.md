@@ -794,9 +794,12 @@ margin ≥ 3 it writes three setup files: **safest** (max margin), **fastest**
 inside the positive frames and the report says so — and the sweep takes about
 twice as long, because every config is then run over the positives twice
 (measured: 3.7–4.1 s without negatives vs 2.2 s with one negative on 5 F435
-frames). The `ms` column is the per-image `shm_find` median, not the sweep
-wall time; the sweep itself is find-bound (training all 8 configs costs
-0.08 s). Measured example (F435,
+frames). Timing has two columns: `ms thr 0` is the per-image `shm_find` median
+with every candidate refined — the worst case, because during the sweep the
+gate is not known yet — while the three picks are additionally timed at their
+own gate (`ms @ gate`), which is the cycle time production actually sees
+(F435: 27.2 ms at thr 0 → 9.6 ms at gate 71). The sweep is find-bound, not
+train-bound (training all 8 configs costs 0.08 s). Measured example (F435,
 note 023): context recipe margin 24.1 / gate 78.5 vs tight-crop margin 5.9 —
 the sweep finds the tight-crop ceiling (§ 6.7) by itself. `shm_setup` also
 works with hand-written config files — format in `shm_api.h`.

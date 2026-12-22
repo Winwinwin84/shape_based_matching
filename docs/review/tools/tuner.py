@@ -27,7 +27,10 @@ config in the grid is trained and measured on the SAME images:
              with no negatives, the best score outside the GT window inside
              the positives is used, and the report says FP risk is unmeasured
   margin   = min_pos - max_neg;  suggested gate = midpoint (the note-017 rule)
-  time     = median shm_find ms over all images (thr 0, worst case)
+  time     = median shm_find ms over all images (thr 0, worst case: the gate is
+             not known yet, so every candidate is refined). The three picks are
+             additionally timed at their own gate -> that is the cycle time
+             production sees (on F435: 28.3 ms at thr 0 vs 9.5 ms at gate 71).
 
 Suggestions among configs with recall == 100% and margin >= 3:
   safest  = max margin
@@ -263,24 +266,44 @@ def run_tuning(wd, grid='quick', cls=None, log=print):
             f"min_pos {r['min_pos']:5.1f}  confuser {r['max_confuser']:5.1f}  margin {r['margin']:5.1f}  "
             f"gate {r['gate']:5.1f}  {r['time_ms_med']:6.1f} ms")
 
+    qual = [r for r in rows if r['n_found'] == r['n_pos'] and r['margin'] >= 3]
+    picks = None
+    if qual:
+        safest = max(qual, key=lambda r: r['margin'])
+        fastest = min(qual, key=lambda r: r['time_ms_med'])
+        best = max((r for r in qual if r['time_ms_med'] <= 1.25 * fastest['time_ms_med']),
+                   key=lambda r: r['margin'])
+        picks = {'safest': safest, 'fastest': fastest, 'best': best}
+    for r in rows:
+        r.setdefault('time_ms_gate', None)
+    if picks:
+        # the sweep times at thr 0 (worst case: the gate is not known yet and
+        # every candidate gets refined). The picks additionally get the median
+        # at their own gate - the cycle time production will actually see.
+        timed = {}
+        for r in picks.values():
+            key = (r['recipe'], r['step'], r['depth'], r['features'])
+            if key not in timed:
+                h = shm.shm_create(); train(h, r, tpl, src, roi)
+                ts = [find(h, img, b'C', r['gate'])[1] for _, img in pos + neg]
+                shm.shm_destroy(h)
+                timed[key] = round(statistics.median(ts), 1)
+            r['time_ms_gate'] = timed[key]
+
     with open(os.path.join(wd, 'report.csv'), 'w', newline='') as f:
         wtr = csv.DictWriter(f, fieldnames=list(rows[0].keys())); wtr.writeheader(); wtr.writerows(rows)
 
-    qual = [r for r in rows if r['n_found'] == r['n_pos'] and r['margin'] >= 3]
-    if not qual:
+    if not picks:
         log('NO config reached 100% recall with margin >= 3. See report.csv. Typical causes: '
             'crop includes non-part edges, part deforms between frames, negatives contain look-alikes. '
             'Widen the grid, check gt.json, or re-crop with a cleaner region.')
         return rows, None
-    safest = max(qual, key=lambda r: r['margin'])
-    fastest = min(qual, key=lambda r: r['time_ms_med'])
-    best = max((r for r in qual if r['time_ms_med'] <= 1.25 * fastest['time_ms_med']), key=lambda r: r['margin'])
-    picks = {'safest': safest, 'fastest': fastest, 'best': best}
     cls = cls or os.path.basename(wd)
     for tag, r in picks.items():
         p = write_setup(wd, cls, tag, r, src is not None)
         log(f'{tag:8s} -> {os.path.basename(p)}   [{r["recipe"]} step{r["step"]} d{r["depth"]} f{r["features"]}, '
-            f'gate {r["gate"]}, margin {r["margin"]}, {r["time_ms_med"]} ms]')
+            f'gate {r["gate"]}, margin {r["margin"]}, {r["time_ms_med"]} ms at thr 0, '
+            f'{r["time_ms_gate"]} ms at gate]')
     log(f'confuser source: {conf_note}')
     log('production: shm_create -> shm_setup(handle, setup_best.yml, &min_score) -> shm_find(min_score)')
     return rows, picks

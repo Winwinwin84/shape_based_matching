@@ -754,7 +754,11 @@ class PickCard(tk.Canvas):
         self.create_text(18, 44, anchor='nw', text=f'{r["gate"]:.1f}', fill=TEXT, font=FONT_BIG)
         self.create_text(90, 52, anchor='nw', text='gate', fill=MUTED, font=FONT_SM)
         self.create_text(18, 84, anchor='nw', text=f'margin {r["margin"]:.1f}', fill=TEXT, font=FONT_SM)
-        self.create_text(150, 84, anchor='nw', text=f'{r["time_ms_med"]:.1f} ms', fill=TEXT, font=FONT_SM)
+        if r.get('time_ms_gate'):
+            ms_txt = f'{r["time_ms_gate"]:.1f} ms @ gate ({r["time_ms_med"]:.1f} worst)'
+        else:
+            ms_txt = f'{r["time_ms_med"]:.1f} ms worst case'
+        self.create_text(150, 84, anchor='nw', text=ms_txt, fill=TEXT, font=FONT_SM)
         self.create_text(18, 104, anchor='nw', fill=MUTED, font=FONT_SM,
                          text=f'{r["recipe"]} · step {r["step"]}° · depth {r["depth"]} · {r["features"]} feat')
         self.create_text(18, 124, anchor='nw', fill=DIM, font=('Segoe UI', 8),
@@ -1528,7 +1532,8 @@ class TunerApp:
             tk.Label(self.cfg_rows, text='no sweep yet — press TUNE (F5)', bg=CARD, fg=DIM,
                      font=FONT_SM, anchor='w').pack(fill='x', padx=6, pady=8)
             return
-        heads = ('recipe', 'step', 'depth', 'feat', 'recall %', 'min true', 'confuser', 'margin', 'gate', 'ms', 'picks')
+        heads = ('recipe', 'step', 'depth', 'feat', 'recall %', 'min true', 'confuser', 'margin', 'gate',
+                 'ms thr 0', 'ms @ gate', 'picks')
         for c, h in enumerate(heads):
             tk.Label(self.cfg_rows, text=h, bg=CARD, fg=MUTED, font=('Segoe UI', 8),
                      anchor='w').grid(row=0, column=c, sticky='w', padx=6, pady=(0, 4))
@@ -1548,7 +1553,7 @@ class TunerApp:
             bgrow = CARD2 if tags else CARD
             vals = (r['recipe'], r['step'], r['depth'], r['features'], f'{r["recall"]} %',
                     f'{r["min_pos"]:.1f}', f'{r["max_confuser"]:.1f}', None, f'{r["gate"]:.1f}',
-                    f'{r["time_ms_med"]:.1f}', None)
+                    f'{r["time_ms_med"]:.1f}', None, None)
             for c in range(len(heads)):
                 if c == 7:
                     cell = tk.Frame(self.cfg_rows, bg=bgrow)
@@ -1563,6 +1568,11 @@ class TunerApp:
                     tk.Label(cell, text=f'{r["margin"]:.1f}', bg=bgrow, fg=TEXT,
                              font=FONT_SM).pack(side='left', padx=(6, 0))
                 elif c == 10:
+                    g = r.get('time_ms_gate')
+                    if g is not None:
+                        tk.Label(self.cfg_rows, text=f'{g:.1f}', bg=bgrow, fg=OK,
+                                 font=FONT_BOLD, anchor='w').grid(row=i, column=c, sticky='w', padx=6, pady=2)
+                elif c == 11:
                     if tags:
                         tcol = GOLD if 'best' in tags else (OK if 'safest' in tags else ACCENT)
                         tk.Label(self.cfg_rows, text=' · '.join(tags), bg=bgrow, fg=tcol,
