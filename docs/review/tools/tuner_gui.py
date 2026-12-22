@@ -209,6 +209,7 @@ class ScrollFrame(tk.Frame):
         super().__init__(master, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         sb = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
+        self.sb = sb
         self.canvas.configure(yscrollcommand=sb.set)
         self.canvas.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
@@ -826,7 +827,15 @@ class PickCard(tk.Canvas):
         self.bind('<Button-1>', lambda e: self.app.verify_pick(self.tag) if self.info else None)
         self.bind('<Enter>', lambda e: self.redraw(hover=True))
         self.bind('<Leave>', lambda e: self.redraw(hover=False))
+        self.cw, self.ch = 308, 150          # actual size, updated by <Configure>
+        self.bind('<Configure>', self._resized)
         self._draw_empty()
+
+    def _resized(self, ev):
+        if (ev.width, ev.height) == (self.cw, self.ch):
+            return
+        self.cw, self.ch = ev.width, ev.height
+        self.redraw()
 
     def set_info(self, r):
         self.info = r
@@ -839,7 +848,7 @@ class PickCard(tk.Canvas):
             return
         r = self.info
         outline = self.color if (self.selected or hover) else BORDER
-        round_rect(self, 1, 1, 306, 148, 14, fill=CARD, outline=outline, width=2)
+        round_rect(self, 1, 1, self.cw - 2, self.ch - 2, 14, fill=CARD, outline=outline, width=2)
         self.create_text(18, 18, anchor='nw', text=self.tag.upper(), fill=self.color, font=FONT_BOLD)
         self.create_text(18, 44, anchor='nw', text=f'{r["gate"]:.1f}', fill=TEXT, font=FONT_BIG)
         self.create_text(90, 52, anchor='nw', text='gate', fill=MUTED, font=FONT_SM)
@@ -848,7 +857,7 @@ class PickCard(tk.Canvas):
             ms_txt = f'{r["time_ms_gate"]:.1f} ms @ gate ({r["time_ms_med"]:.1f} worst)'
         else:
             ms_txt = f'{r["time_ms_med"]:.1f} ms worst case'
-        self.create_text(150, 84, anchor='nw', text=ms_txt, fill=TEXT, font=FONT_SM)
+        self.create_text(self.cw - 18, 84, anchor='ne', text=ms_txt, fill=TEXT, font=FONT_SM)
         self.create_text(18, 104, anchor='nw', fill=MUTED, font=FONT_SM,
                          text=f'{r["recipe"]} · step {r["step"]}° · depth {r["depth"]} · {r["features"]} feat')
         self.create_text(18, 124, anchor='nw', fill=DIM, font=('Segoe UI', 8),
@@ -856,8 +865,8 @@ class PickCard(tk.Canvas):
 
     def _draw_empty(self):
         self.delete('all')
-        round_rect(self, 1, 1, 306, 148, 14, fill=CARD, outline=BORDER, width=1)
-        self.create_text(154, 74, text='—', fill=DIM, font=FONT_BIG)
+        round_rect(self, 1, 1, self.cw - 2, self.ch - 2, 14, fill=CARD, outline=BORDER, width=1)
+        self.create_text(self.cw / 2, self.ch / 2, text='—', fill=DIM, font=FONT_BIG)
 
 
 class OverlayViewer(tk.Toplevel):
@@ -1199,25 +1208,23 @@ class TunerApp:
 
     def _page_results(self):
         page = tk.Frame(self.content, bg=BG)
-        # fixed footer: Save button at the page's bottom right, its right edge
-        # aligned with the BEST card's right edge (3 cards of 308 + 2 gaps of 10)
+        sf = ScrollFrame(page, bg=BG)
+        # fixed footer: Save button at the page's bottom right; the right pad is
+        # the scrollbar width so it lines up with the cards' right edge
         footer = tk.Frame(page, bg=BG)
         footer.pack(side='bottom', fill='x')
-        save_row = tk.Frame(footer, bg=BG, width=3 * 308 + 2 * 10, height=34)
-        save_row.pack(anchor='w', pady=(2, 0))
-        save_row.pack_propagate(False)
-        ttk.Button(save_row, text='Save config as…',
-                   command=self.save_config_as).pack(side='right', anchor='se')
-        sf = ScrollFrame(page, bg=BG)
+        ttk.Button(footer, text='Save config as…',
+                   command=self.save_config_as).pack(side='right', anchor='se',
+                                                     padx=(0, sf.sb.winfo_reqwidth()), pady=(2, 0))
         sf.pack(side='top', fill='both', expand=True)
         page.canvas = sf.canvas          # keep the scroll accessor
         inner = sf.inner
         picks_row = tk.Frame(inner, bg=BG)
         picks_row.pack(fill='x', pady=(0, 10))
         self.cards = {}
-        for tag, color in (('safest', OK), ('fastest', ACCENT), ('best', GOLD)):
+        for i, (tag, color) in enumerate((('safest', OK), ('fastest', ACCENT), ('best', GOLD))):
             c = PickCard(picks_row, self, tag, color)
-            c.pack(side='left', padx=(0, 10))
+            c.pack(side='left', fill='both', expand=True, padx=(0, 10) if i < 2 else 0)
             self.cards[tag] = c
 
         tk.Label(inner, text='CONFIG TABLE', bg=BG, fg=MUTED,
