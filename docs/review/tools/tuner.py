@@ -308,7 +308,7 @@ def run_tuning(wd, grid='quick', cls=None, log=print):
     log('production: shm_create -> shm_setup(handle, setup_best.yml, &min_score) -> shm_find(min_score)')
     return rows, picks
 
-def write_setup(wd, cls, tag, r, use_ctx):
+def write_setup(wd, cls, tag, r, use_ctx, out=None):
     lines = [f'class_id: {cls}']
     if use_ctx:
         lines += ['source: source.png',
@@ -320,7 +320,7 @@ def write_setup(wd, cls, tag, r, use_ctx):
               f'min_score: {r["gate"]}', 'settings:']
     lines += [f'  pyramid_depth: {r["depth"]}', '  refine: 2', '  icp_float_points: 1', '  icp_corr: 1',
               '  max_candidates: 16']
-    out = os.path.join(wd, f'setup_{tag}.yml')
+    out = out or os.path.join(wd, f'setup_{tag}.yml')
     with open(out, 'w') as f:
         f.write('\n'.join(lines) + '\n')
     return out

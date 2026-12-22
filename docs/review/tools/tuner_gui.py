@@ -15,13 +15,16 @@ Workflow
   5. the best config is verified automatically on every example image:
      per-image score, position/angle error vs GT, extra detections, and an
      overlay viewer with the matched boxes drawn on the frames
-  6. setup_*.yml + report.csv land in the workdir (shm_setup format)
+  6. setup_*.yml + report.csv land in the workdir (shm_setup format);
+     "Save config as..." exports the selected pick under your own name,
+     with the pngs it references copied next to it (self-contained folder)
 
 No dependencies beyond Python + OpenCV (thumbnails/overlays go cv2 -> PNG ->
 tk.PhotoImage; no PIL). Grouping is synced to <workdir>\\images\\pos|neg before
 each run, so workdirs stay fully CLI-compatible.
 """
 import base64
+import filecmp
 import json
 import math
 import os
@@ -1134,7 +1137,12 @@ class TunerApp:
             c.pack(side='left', padx=(0, 10))
             self.cards[tag] = c
 
-        tk.Label(inner, text='CONFIG TABLE', bg=BG, fg=MUTED, font=('Segoe UI', 8)).pack(anchor='w', pady=(4, 4))
+        tbl_head = tk.Frame(inner, bg=BG)
+        tbl_head.pack(fill='x', pady=(4, 4))
+        tk.Label(tbl_head, text='CONFIG TABLE', bg=BG, fg=MUTED,
+                 font=('Segoe UI', 8)).pack(side='left')
+        ttk.Button(tbl_head, text='Save config as…',
+                   command=self.save_config_as).pack(side='right')
         self.cfg_table = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         self.cfg_table.pack(fill='x')
         self.cfg_rows = tk.Frame(self.cfg_table, bg=CARD)
@@ -1643,6 +1651,53 @@ class TunerApp:
                 else:
                     tk.Label(self.cfg_rows, text=str(vals[c]), bg=bgrow, fg=TEXT,
                              font=FONT_SM, anchor='w').grid(row=i, column=c, sticky='w', padx=6, pady=2)
+
+    # -- save config as ---------------------------------------------------------
+    def save_config_as(self):
+        """Save the selected pick as a named setup file, self-contained:
+        shm_setup resolves template/source paths relative to the config file,
+        so the pngs it references are copied next to it when saving elsewhere."""
+        if not self.picks:
+            messagebox.showwarning('Tuner', 'run Tune first')
+            return
+        wd = self.wd()
+        tag = next((t for t, c in self.cards.items() if c.selected), 'best')
+        r = self.picks[tag]
+        path = filedialog.asksaveasfilename(
+            title=f'save the {tag} config', defaultextension='.yml',
+            initialfile=f'setup_{tag}.yml', initialdir=wd, parent=self.root,
+            filetypes=[('YAML config', '*.yml'), ('all', '*.*')])
+        if not path:
+            return
+        use_ctx = self.src is not None
+        dstdir = os.path.dirname(os.path.abspath(path))
+        copies = []
+        for n in ['template.png'] + (['source.png'] if use_ctx else []):
+            s, d = os.path.join(wd, n), os.path.join(dstdir, n)
+            if os.path.normpath(s).lower() == os.path.normpath(d).lower():
+                continue
+            if os.path.exists(d) and not filecmp.cmp(s, d, shallow=False):
+                if not messagebox.askyesno('Tuner', f'{d}\nalready exists — overwrite it?',
+                                           parent=self.root):
+                    return
+                copies.append((s, d))
+            elif not os.path.exists(d):
+                copies.append((s, d))
+        try:
+            cls = self.cls_var.get().strip() or os.path.basename(wd)
+            out = tuner.write_setup(wd, cls, tag, r, use_ctx, out=path)
+            for s, d in copies:
+                shutil.copyfile(s, d)
+        except OSError as e:
+            messagebox.showerror('Tuner', f'could not save the config: {e}')
+            return
+        msg = f'saved {out} — {tag} config, gate {r["gate"]}'
+        if copies:
+            msg += ' · ' + ' + '.join(os.path.basename(d) for _, d in copies) + ' copied next to it'
+        self.set_status(msg, 'ok')
+        self.log_line(f'saved {tag} config -> {out}  [gate {r["gate"]}, margin {r["margin"]},'
+                      f' {r["time_ms_gate"]} ms at gate]'
+                      + ('  + copied ' + ', '.join(os.path.basename(d) for _, d in copies) if copies else ''))
 
     # -- verification ---------------------------------------------------------
     def verify_pick(self, tag):

@@ -772,7 +772,10 @@ and the grid table show gate, margin, recall and time; the best config is
 verified automatically on every example image — score, dpos/dangle vs GT,
 extra detections, negative hits — with a full-frame overlay viewer).
 Grouping is written back to `images\pos|neg` before each run, so GUI and CLI
-share workdirs. CLI flow:
+share workdirs. **Save config as…** exports the selected pick under your own name anywhere on
+disk; since `shm_setup` resolves the referenced images relative to the config
+file, the `template.png` (and `source.png` for the context recipe) are copied
+next to it, so the exported folder is self-contained. CLI flow:
 
 ```
 1. make a workdir; copy example frames (part present) into images\pos\,

@@ -231,6 +231,21 @@ tiny click keeps the rect, new band replaces; tune + auto-verify unchanged
 (best gate 68.5, 24.5 ms thr 0 / 10.4 ms at gate). One bug the regression
 caught: `_release` queued raw event coords while `_motion` queues PAD-subtracted
 source coords — fixed before commit.
+
+**Addendum 6 (same day): "Save config as…" button.** Owner asked to export a
+pick under a custom name/location. `tuner.write_setup` gained an optional `out`
+path (default behavior byte-identical, CLI re-verified). The GUI results page
+has a button on the config-table header row; it saves the **selected** card's
+config (the one highlighted by the last verify, default best) via a save
+dialog. Because `shm_setup` resolves `template:`/`source:` relative to the
+config file's folder, saving outside the workdir copies the referenced pngs
+next to the yml (overwrite asks only when the existing file differs), so the
+exported folder is self-contained. Verified (temporary script): exported yml
+byte-equal to `setup_best.yml`; **`shm_setup` loaded the exported folder from a
+different path -> gate 67.5, find 1 det score 97.9**; refused overwrite keeps
+the foreign file, accepted overwrite restores ours; saving inside the workdir
+copies nothing; the selected card (fastest) is honoured; screenshot reviewed
+(first placement clipped at the window edge -> moved to the table header row).
 Next candidates: rotated crop in the CLI `--crop` path (OpenCV ROI selector is
 axis-aligned), optional angle slider in the dialog, and remembering the last
 crop rectangle per workdir.
