@@ -71,12 +71,12 @@ class SetupError(RuntimeError):
     """User-fixable setup problem (missing template, no images, bad crop)."""
 
 M = 16
-def find(h, img, cls):
+def find(h, img, cls, min_score=0.0):
     xs = (ctypes.c_double * M)(); ys = (ctypes.c_double * M)(); an = (ctypes.c_double * M)()
     sc = (ctypes.c_double * M)(); sco = (ctypes.c_double * M)(); n = ctypes.c_int32(0)
     t0 = time.perf_counter()
     rc = shm.shm_find(h, arr(img), img.shape[1], img.shape[0], img.strides[0], cls,
-                      0.0, M, 0.5, xs, ys, an, sc, sco, ctypes.byref(n))
+                      min_score, M, 0.5, xs, ys, an, sc, sco, ctypes.byref(n))
     dt = (time.perf_counter() - t0) * 1000
     if rc != 0:
         raise RuntimeError(shm.shm_last_error().decode())

@@ -96,3 +96,40 @@ thread with the report streamed to a log pane and the config table showing the
 three picks highlighted; grouping syncs to `images\pos|neg` so the workdir
 stays CLI-compatible. End-to-end smoke (construct, move, crop, threaded tune,
 tree + setup files) passed.
+
+**Addendum 2 (same day): GUI rebuilt from scratch.** The first front end was
+discarded and `tuner_gui.py` rewritten around a 3-step sidebar workflow
+(Images -> Template -> Tune & verify) on a dark ttk theme:
+
+- **Images** — three thumbnail columns (All / Positives / Negatives). Each
+  thumbnail carries a GT crosshair + `GT <score>` badge once `gt.json` exists.
+  Drag-and-drop between columns (the ghost appears only after a 6 px move, so
+  a plain click does not), right-click menu as fallback, hover frame and
+  `Del` removes the hovered image. Groups sync to `images\pos|neg` before
+  each run.
+- **Template** — the source frame with everything outside the context band
+  dimmed, the ROI in green and the 12 px context band actually trained into
+  the model in orange, plus template preview and ROI/pad/recipe info.
+  Double-click an image (or use Crop template...) for a rubber-band crop
+  dialog that dims the surroundings live and reads out the crop size in
+  source pixels; saved through the same `tuner.save_crop()` (template +
+  source + roi).
+- **Tune & verify** — sweep in a worker thread with progress bar and report
+  streamed to a collapsible console; SAFEST / FASTEST / BEST cards show gate,
+  margin, time and config; the grid table adds margin bars and pick tags.
+  Clicking a card (the best pick is verified automatically when the sweep
+  finishes) re-trains that config and scores every example image at its
+  gate: score, dpos/dangle vs GT, extra detections, and negatives with scores
+  above the gate, plus an overlay viewer (GT box green with orientation
+  arrow, matches above gate orange, negative hits red) with prev/next.
+
+Engine touch: `tuner.find()` gained an optional `min_score` argument (default
+0.0, existing callers unchanged) so verification can gate; `tuner.py` CLI
+output re-verified identical on the F435 workdir. State guards: workdir
+switch, crop and tune are refused while a worker runs and stale verification
+results are dropped by token. Headless smoke (construct -> load workdir with
+GT badges -> move round-trip -> real modal crop dialog -> threaded tune ->
+auto-verify 5/5 pos + 1 neg -> verify another pick -> overlay viewer ->
+empty-workdir reset -> reload -> Del) passed; every page and dialog was
+reviewed visually on the F435 demo workdir (with a Pattern03 frame as a
+negative: max 51.9, 0 above gate 71.0).

@@ -1,22 +1,28 @@
-"""tuner_gui.py - graphical front end for the setup tuner (tuner.py engine).
+"""tuner_gui.py — SHM Station Tuner: graphical setup tuner for shm.dll.
 
     python tuner_gui.py [workdir]
 
-One window replaces the whole CLI flow:
-  * Add images, drag thumbnails between All / Positives / Negatives
-    (or right-click a thumbnail for move/crop/preview actions)
-  * double-click a thumbnail to preview it full-size and crop the template
-    from it (drag a rectangle; the crop also stores source.png + roi.txt so
-    the context recipe is evaluated)
-  * Tune: runs the exact same sweep as `tuner.py <workdir>` in a background
-    thread, streams the report to the log pane, shows the config table with
-    the safest / fastest / best picks highlighted, and writes the setup_*.yml
-    files into the workdir (shm_setup format).
+Rebuilt from scratch as a guided, dark-themed workstation tool on top of the
+same tuner.py engine (one sweep implementation, CLI unchanged).
 
-The grouping is written to <workdir>\\images\\pos|neg before each run, so the
-workdir stays fully compatible with the CLI tool.
+Workflow
+  1. pick a workdir, class name, grid
+  2. Add images, drag thumbnails between All / Positives / Negatives
+  3. double-click a positive -> rubber-band crop (dimmed surroundings)
+  4. Tune -> the sweep runs in a worker thread; the results page shows the
+     config table with margin bars and the SAFEST / FASTEST / BEST cards
+  5. the best config is verified automatically on every example image:
+     per-image score, position/angle error vs GT, extra detections, and an
+     overlay viewer with the matched boxes drawn on the frames
+  6. setup_*.yml + report.csv land in the workdir (shm_setup format)
+
+No dependencies beyond Python + OpenCV (thumbnails/overlays go cv2 -> PNG ->
+tk.PhotoImage; no PIL). Grouping is synced to <workdir>\\images\\pos|neg before
+each run, so workdirs stay fully CLI-compatible.
 """
 import base64
+import json
+import math
 import os
 import queue
 import shutil
@@ -31,13 +37,38 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tuner
 
+# --------------------------------------------------------------------------- theme
+BG      = '#0f141a'
+PANEL   = '#151c25'
+CARD    = '#1b2431'
+CARD2   = '#222e3d'
+BORDER  = '#2b3849'
+TEXT    = '#e8eef5'
+MUTED   = '#8fa0b3'
+DIM     = '#5d6b7c'
+ACCENT  = '#4da3ff'
+ACCENT2 = '#2f7fe0'
+OK      = '#39d98a'
+WARN    = '#ffb454'
+ERR     = '#ff6b6b'
+POS     = '#39d98a'
+NEG     = '#ff8a5c'
+GOLD    = '#ffd166'
+
+FONT      = ('Segoe UI', 10)
+FONT_SM   = ('Segoe UI', 9)
+FONT_BOLD = ('Segoe UI Semibold', 10)
+FONT_H2   = ('Segoe UI Semibold', 12)
+FONT_TITLE= ('Segoe UI Semibold', 15)
+FONT_BIG  = ('Segoe UI Semibold', 20)
+FONT_MONO = ('Consolas', 9)
+
 IMG_EXT = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
-THUMB = 96          # thumbnail max dimension
-CELL_W, CELL_H = 116, 132
+THUMB = 104
+CELL_W, CELL_H = 120, 150
 
 
-def png_photo(mat, maxdim):
-    """cv2 grayscale mat -> tk.PhotoImage (PNG via base64, no PIL needed)."""
+def png_photo(mat, maxdim=0):
     m = mat
     h, w = mat.shape[:2]
     if maxdim and max(h, w) > maxdim:
@@ -49,141 +80,377 @@ def png_photo(mat, maxdim):
     return tk.PhotoImage(data=base64.encodebytes(buf.tobytes()).decode('ascii'))
 
 
-class GroupPanel(ttk.LabelFrame):
-    """Scrollable thumbnail grid; a drop target for drags started anywhere."""
+def thumb_photo(mat, gt=None, maxdim=THUMB):
+    """Thumbnail with an optional GT crosshair burned in."""
+    h, w = mat.shape[:2]
+    s = min(1.0, maxdim / max(h, w))
+    m = cv2.resize(mat, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA) if s < 1.0 else mat.copy()
+    m = cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)
+    if gt:
+        c = (int(round(gt[0] * s)), int(round(gt[1] * s)))
+        cv2.drawMarker(m, c, (0, 0, 0), cv2.MARKER_CROSS, 13, 3)
+        cv2.drawMarker(m, c, (130, 225, 90), cv2.MARKER_CROSS, 11, 1)
+        cv2.circle(m, c, 8, (130, 225, 90), 1, cv2.LINE_AA)
+    return png_photo(m)
 
-    def __init__(self, master, title, app):
-        super().__init__(master, text=title)
-        self.app = app
-        self.items = {}          # path -> {'photo':.., 'tags': (img_tag, txt_tag)}
-        self.canvas = tk.Canvas(self, width=3 * CELL_W + 8, height=3 * CELL_H + 8,
-                                highlightthickness=0, bg='#fbfbfb')
+
+def round_rect(cv, x0, y0, x1, y1, r, **kw):
+    pts = []
+    for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                       (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+        for i in range(9):
+            a = math.radians(a0 + i * 90 / 8)
+            pts.extend((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return cv.create_polygon(pts, **kw)
+
+
+def draw_pose(img, x, y, ang, tw, th, color, label=None, arrow_len=0.0, thickness=2):
+    """Rotated template box + optional orientation arrow. Same convention as
+    the dataset overlays: RotatedRect(..., -ang), arrow along edge d1-d0."""
+    ov = cv2.RotatedRect((float(x), float(y)), (float(tw), float(th)), float(-ang))
+    v = cv2.boxPoints(ov).astype(np.int32)
+    cv2.polylines(img, [v], True, color, thickness + 2)
+    cv2.polylines(img, [v], True, (0, 0, 0), 1)
+    if arrow_len > 0:
+        d = ov.points()
+        e = d[1] - d[0]
+        n = math.hypot(e[0], e[1]) or 1.0
+        tip = (int(x + e[0] / n * arrow_len), int(y + e[1] / n * arrow_len))
+        cv2.arrowedLine(img, (int(x), int(y)), tip, color, 2, tipLength=0.25)
+    if label:
+        cv2.putText(img, label, (int(x) - 40, int(y) - int(th) // 2 - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+
+# --------------------------------------------------------------------------- engine: verify
+def verify_config(cfg, gate, tpl, src, roi, pos, neg, gt):
+    """Train cfg, score every example image at the calibrated gate.
+    Returns (pos_rows, neg_rows, overlays)."""
+    h = tuner.shm.shm_create()
+    try:
+        tuner.train(h, cfg, tpl, src, roi)
+        tw, th = tpl.shape[1], tpl.shape[0]
+        pos_rows, overlays = [], []
+        for name, gray in pos:
+            dets, dt = tuner.find(h, gray, b'C')          # all candidates
+            above = [d for d in dets if d[3] >= gate]
+            top = above[0] if above else (dets[0] if dets else None)
+            g = gt.get(name)
+            dxy = math.hypot(top[0] - g[0], top[1] - g[1]) if (top and g) else None
+            dang = tuner.candiff(top[2] - g[2]) if (top and g) else None
+            ok = bool(top and above and g and dxy is not None and dxy <= tuner.POS_TOL
+                      and dang is not None and dang <= tuner.ANG_TOL)
+            pos_rows.append({'name': name, 'score': top[3] if top else 0.0, 'dxy': dxy,
+                             'dang': dang, 'extras': max(0, len(above) - 1),
+                             'ok': ok, 'ms': dt})
+            bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            for d in above:
+                draw_pose(bgr, d[0], d[1], d[2], tw, th, (255, 170, 60), f'{d[3]:.1f}')
+            if g:
+                draw_pose(bgr, g[0], g[1], g[2], tw, th, (80, 220, 130), 'GT',
+                          arrow_len=min(90.0, 0.55 * max(tw, th)))
+            cv2.putText(bgr, f'gate {gate:.1f} | {len(above)} above | top {top[3]:.1f}'
+                        if top else f'gate {gate:.1f} | 0 above', (8, 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 245), 1, cv2.LINE_AA)
+            sub = (f'{top[3]:.1f} pts' if top else 'no match') + \
+                  (f' | dpos {dxy:.2f} px | dang {dang:.2f} deg' if dxy is not None else '')
+            overlays.append((name, bgr, sub))
+        neg_rows = []
+        for name, gray in neg:
+            dets, dt = tuner.find(h, gray, b'C')
+            above = [d for d in dets if d[3] >= gate]
+            neg_rows.append({'name': name, 'score': max((d[3] for d in dets), default=0.0),
+                             'n_above': len(above), 'ms': dt})
+            bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            for d in above:
+                draw_pose(bgr, d[0], d[1], d[2], tw, th, (255, 107, 107), f'{d[3]:.1f}')
+            cv2.putText(bgr, f'negative frame | gate {gate:.1f} | {len(above)} above', (8, 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 245), 1, cv2.LINE_AA)
+            overlays.append((name, bgr, f'max {max((d[3] for d in dets), default=0.0):.1f} | '
+                                        f'{len(above)} above gate'))
+        return pos_rows, neg_rows, overlays
+    finally:
+        tuner.shm.shm_destroy(h)
+
+
+# --------------------------------------------------------------------------- widgets
+class ScrollFrame(tk.Frame):
+    """Vertical scrollable frame (dark)."""
+
+    def __init__(self, master, bg=BG):
+        super().__init__(master, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         sb = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
-        self.canvas.grid(row=0, column=0, sticky='nsew')
-        sb.grid(row=0, column=1, sticky='ns')
-        self.rowconfigure(0, weight=1)
-        self.columnconfigure(0, weight=1)
-        self.canvas.bind('<ButtonPress-1>', self._on_press)
-        self.canvas.bind('<Double-1>', self._on_double)
-        self.canvas.bind('<Button-3>', self._on_right)
+        self.canvas.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self._win, width=e.width))
+        self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
+        self.canvas.bind('<Leave>', lambda e: self.canvas.unbind_all('<MouseWheel>'))
 
-    def _on_press(self, ev):
-        p = self.path_at(ev.x, ev.y)
-        if p:
-            self.app._drag_start(self, p, ev)
+    def _wheel(self, ev):
+        self.canvas.yview_scroll(int(-ev.delta / 120), 'units')
 
-    def add(self, path, mat):
+
+class ThumbGrid(tk.Frame):
+    """Thumbnail grid with drag-and-drop between grids, hover, GT badges."""
+
+    def __init__(self, master, title, accent, app, cols=2):
+        super().__init__(master, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        self.app = app
+        self.accent = accent
+        self.cols = cols
+        self.items = {}          # path -> {'photo', 'tag', 'items', 'badge'}
+        self.tagmap = {}         # tag -> path
+        self._seq = 0
+        self.hover = None        # path under the cursor (for Delete key)
+        head = tk.Frame(self, bg=CARD)
+        head.pack(fill='x', padx=10, pady=(8, 4))
+        self.dot = tk.Canvas(head, width=10, height=10, bg=CARD, highlightthickness=0)
+        self.dot.create_oval(1, 1, 9, 9, fill=accent, outline='')
+        self.dot.pack(side='left')
+        self.title_lbl = tk.Label(head, text=title, bg=CARD, fg=TEXT, font=FONT_BOLD)
+        self.title_lbl.pack(side='left', padx=6)
+        self.count = tk.Label(head, text='0', bg=CARD2, fg=MUTED, font=FONT_SM, padx=6)
+        self.count.pack(side='right')
+        self.canvas = tk.Canvas(self, bg=CARD, highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side='left', fill='both', expand=True, padx=(6, 0), pady=(0, 8))
+        sb.pack(side='right', fill='y', pady=(0, 8))
+        self.canvas.bind('<ButtonPress-1>', self._press)
+        self.canvas.bind('<Double-1>', self._double)
+        self.canvas.bind('<Button-3>', self._right)
+        self.canvas.bind('<Motion>', self._hover)
+        self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
+        self.canvas.bind('<Leave>', self._leave)
+        self._hover_tag = None
+
+    # -- content ------------------------------------------------------------
+    def add(self, path, mat, gt=None):
         if path in self.items:
             return
-        photo = png_photo(mat, THUMB)
-        tag = 'p%d' % len(self.items)
-        t = self.canvas.create_image(0, 0, image=photo, anchor='nw', tags=('thumb', tag))
-        txt = self.canvas.create_text(CELL_W // 2, THUMB + 16, width=CELL_W - 8,
-                                      text=os.path.basename(path), anchor='n',
-                                      font=('Segoe UI', 8), tags=('thumb', tag))
-        self.items[path] = {'photo': photo, 'tags': (t, txt)}
+        photo = thumb_photo(mat, gt)
+        self._seq += 1
+        tag = f'p{self._seq}'
+        self.tagmap[tag] = path
+        it = {'photo': photo, 'tag': tag, 'items': [], 'badge': None}
+        # image, hover frame, name, optional GT badge (background rect + text)
+        it['items'].append(self.canvas.create_image(0, 0, image=photo, anchor='nw', tags=('thumb', tag)))
+        it['items'].append(self.canvas.create_rectangle(0, 0, 0, 0, outline='', width=2,
+                                                        state='hidden', tags=('thumb', tag, 'frame')))
+        name = os.path.basename(path)
+        it['items'].append(self.canvas.create_text(CELL_W // 2, THUMB + 12, width=CELL_W - 10, text=name,
+                                                   anchor='n', font=FONT_SM, fill=TEXT, tags=('thumb', tag, 'name')))
+        if gt:
+            bg = self.canvas.create_rectangle(0, 0, 0, 0, fill='#0b1016', outline='', tags=('thumb', tag, 'badge'))
+            tx = self.canvas.create_text(0, 0, anchor='ne', text=f'GT {gt[3]:.0f}',
+                                         font=('Segoe UI', 8), fill=OK, tags=('thumb', tag, 'badge'))
+            it['badge'] = (bg, tx)
+        self.items[path] = it
         self._layout()
 
     def remove(self, path):
         it = self.items.pop(path, None)
         if it:
-            for t in it['tags']:
+            self.tagmap.pop(it['tag'], None)
+            for t in it['items'] + (list(it['badge']) if it['badge'] else []):
                 self.canvas.delete(t)
+            if self.hover == path:
+                self.hover = None
             self._layout()
 
     def paths(self):
         return list(self.items.keys())
 
-    def path_at(self, x, y):
-        for item in self.canvas.find_overlapping(x, y, x, y):
-            tags = self.canvas.gettags(item)
-            if 'thumb' in tags:
-                tag = [t for t in tags if t.startswith('p') and t != 'thumb'][0]
-                for p, it in self.items.items():
-                    if tag in it['tags']:
-                        return p
-        return None
+    def refresh_badges(self, gt):
+        """Rebuild thumbnails so GT crosshairs/scores appear or disappear."""
+        for path in list(self.items):
+            mat = self.app.mats.get(path)
+            if mat is None:
+                continue
+            self.remove(path)
+            self.add(path, mat, gt.get(os.path.basename(path)))
 
     def _layout(self):
         for i, it in enumerate(self.items.values()):
-            r, c = divmod(i, 3)
-            x, y = c * CELL_W + 4, r * CELL_H + 4
-            self.canvas.coords(it['tags'][0], x, y)
-            self.canvas.coords(it['tags'][1], x + CELL_W // 2, y + THUMB + 4)
-        rows = max(1, -(-len(self.items) // 3))
-        self.canvas.configure(scrollregion=(0, 0, 3 * CELL_W + 8, rows * CELL_H + 8))
+            r, c = divmod(i, self.cols)
+            x, y = c * CELL_W + 8, r * CELL_H + 8
+            pw, ph = it['photo'].width(), it['photo'].height()
+            self.canvas.coords(it['items'][0], x, y)                          # image
+            self.canvas.coords(it['items'][1], x - 3, y - 3, x + pw + 3, y + ph + 3)   # hover frame
+            self.canvas.coords(it['items'][2], x + pw // 2, y + ph + 8)       # name
+            self.canvas.itemconfigure(it['items'][2], width=THUMB + 6)
+            if it['badge']:
+                bg, tx = it['badge']
+                self.canvas.coords(tx, x + pw - 4, y + 4)
+                bb = self.canvas.bbox(tx)
+                if bb:
+                    self.canvas.coords(bg, bb[0] - 3, bb[1] - 1, bb[2] + 3, bb[3] + 1)
+        rows = max(1, -(-len(self.items) // self.cols))
+        self.canvas.configure(scrollregion=(0, 0, self.cols * CELL_W + 12, rows * CELL_H + 4))
+        self.count.config(text=str(len(self.items)))
 
-    def _on_double(self, ev):
+    # -- interaction --------------------------------------------------------
+    def path_at(self, x, y):
+        for item in self.canvas.find_overlapping(x, y, x, y):
+            for t in self.canvas.gettags(item):
+                p = self.tagmap.get(t)
+                if p is not None:
+                    return p
+        return None
+
+    def _press(self, ev):
+        self.canvas.focus_set()
         p = self.path_at(ev.x, ev.y)
         if p:
-            self.app.preview(p)
+            self.app.drag_start(self, p, ev)
 
-    def _on_right(self, ev):
+    def _double(self, ev):
+        p = self.path_at(ev.x, ev.y)
+        if p:
+            self.app.drag_cancel()
+            self.app.crop_from(p)
+
+    def _right(self, ev):
         p = self.path_at(ev.x, ev.y)
         if not p:
             return
-        m = tk.Menu(self, tearoff=0)
-        for name, panel in (('All', self.app.all), ('Positives', self.app.pos), ('Negatives', self.app.neg)):
+        m = tk.Menu(self, tearoff=0, bg=CARD2, fg=TEXT, activebackground=ACCENT2,
+                    activeforeground='#06121f', bd=0)
+        for name, panel in (('All', self.app.g_all), ('Positives', self.app.g_pos), ('Negatives', self.app.g_neg)):
             if panel is not self:
                 m.add_command(label=f'Move to {name}', command=lambda pn=panel: self.app.move(p, self, pn))
-        m.add_command(label='Preview / crop template', command=lambda: self.app.preview(p))
-        m.add_command(label='Remove from list', command=lambda: self.remove(p))
+        m.add_command(label='Crop template from this image', command=lambda: self.app.crop_from(p))
+        m.add_command(label='Preview', command=lambda: self.app.preview(p))
+        m.add_separator()
+        m.add_command(label='Remove from list', command=lambda: self.app.drop(p))
         m.tk_popup(ev.x_root, ev.y_root)
+
+    def _hover(self, ev):
+        p = self.path_at(ev.x, ev.y)
+        self.hover = p
+        tag = self.items[p]['tag'] if p else None
+        if tag != self._hover_tag:
+            if self._hover_tag:
+                for t in self.items:
+                    if self.items[t]['tag'] == self._hover_tag:
+                        self.canvas.itemconfigure(self.items[t]['items'][1], state='hidden')
+                        self.canvas.itemconfigure(self.items[t]['items'][2], fill=TEXT)
+                        break
+            if tag:
+                self.canvas.itemconfigure(self.items[p]['items'][1], state='normal',
+                                          outline=ACCENT, width=2)
+                self.canvas.itemconfigure(self.items[p]['items'][2], fill=ACCENT)
+            self._hover_tag = tag
+
+    def _leave(self, ev):
+        self.canvas.unbind_all('<MouseWheel>')
+        self.hover = None
+        if self._hover_tag:
+            for it in self.items.values():
+                if it['tag'] == self._hover_tag:
+                    self.canvas.itemconfigure(it['items'][1], state='hidden')
+                    self.canvas.itemconfigure(it['items'][2], fill=TEXT)
+                    break
+            self._hover_tag = None
+
+    def _wheel(self, ev):
+        self.canvas.yview_scroll(int(-ev.delta / 120), 'units')
 
 
 class CropDialog(tk.Toplevel):
-    """Rubber-band template crop on a full image; returns original-pixel rect."""
+    """Rubber-band crop with dimmed surroundings and a live size readout."""
 
     def __init__(self, master, mat, title):
         super().__init__(master)
+        self.configure(bg=BG)
         self.title(title)
         self.mat = mat
         h, w = mat.shape[:2]
-        self.scale = min(1.0, 900.0 / max(h, w))
-        disp = png_photo(mat, 900)
-        self.disp = disp
-        self.canvas = tk.Canvas(self, width=disp.width(), height=disp.height())
-        self.canvas.pack()
-        self.canvas.create_image(0, 0, image=disp, anchor='nw')
+        maxdim = int(min(1040, max(360, self.winfo_screenheight() * 0.78)))
+        self.photo = png_photo(mat, maxdim)
+        self.scale = self.photo.width() / float(w)
+        cw, ch = self.photo.width(), self.photo.height()
+        self.canvas = tk.Canvas(self, width=cw, height=ch, bg='#000', highlightthickness=0, cursor='crosshair')
+        self.canvas.pack(padx=12, pady=(12, 6))
+        self.canvas.create_image(0, 0, image=self.photo, anchor='nw')
         self.rect = None
         self.x0 = self.y0 = None
-        self.result = None
+        self.x1 = self.y1 = None
         self.canvas.bind('<ButtonPress-1>', self._press)
         self.canvas.bind('<B1-Motion>', self._motion)
         self.canvas.bind('<ButtonRelease-1>', self._release)
-        bar = ttk.Frame(self)
-        bar.pack(fill='x')
-        ttk.Button(bar, text='Use this crop', command=self._ok).pack(side='right', padx=6, pady=6)
-        ttk.Button(bar, text='Cancel', command=self.destroy).pack(side='right')
-        ttk.Label(bar, text='drag a rectangle around the object').pack(side='left', padx=8)
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', padx=12, pady=(0, 12))
+        self.size_lbl = tk.Label(bar, text='drag a rectangle around the object', bg=BG, fg=MUTED, font=FONT_SM)
+        self.size_lbl.pack(side='left')
+        ttk.Button(bar, text='Use this crop', style='Accent.TButton', command=self._ok).pack(side='right')
+        ttk.Button(bar, text='Cancel', command=self.destroy).pack(side='right', padx=8)
+        self.result = None
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.bind('<Return>', lambda e: self._ok())
         self.transient(master)
         self.grab_set()
 
+    def _shade(self):
+        """Darken everything outside the selection."""
+        for t in self.canvas.find_withtag('shade'):
+            self.canvas.delete(t)
+        if not (self.x0 is not None and self.x1 is not None):
+            return
+        x0, x1 = sorted((self.x0, self.x1))
+        y0, y1 = sorted((self.y0, self.y1))
+        w, h = self.photo.width(), self.photo.height()
+        for xa, ya, xb, yb in ((0, 0, w, y0), (0, y1, w, h), (0, y0, x0, y1), (x1, y0, w, y1)):
+            if xb > xa and yb > ya:
+                self.canvas.create_rectangle(xa, ya, xb, yb, fill='#000', stipple='gray50',
+                                             outline='', tags='shade')
+        self.canvas.tag_raise('sel')
+
     def _press(self, ev):
         self.x0, self.y0 = ev.x, ev.y
+        self.x1 = self.y1 = None
         if self.rect:
             self.canvas.delete(self.rect)
-        self.rect = self.canvas.create_rectangle(ev.x, ev.y, ev.x, ev.y, outline='red', width=2, dash=(4, 2))
+        self.rect = self.canvas.create_rectangle(ev.x, ev.y, ev.x, ev.y, outline=ACCENT, width=2,
+                                                 dash=(5, 3), tags='sel')
+        self._shade()
 
     def _motion(self, ev):
         if self.rect:
+            self.x1, self.y1 = ev.x, ev.y
             self.canvas.coords(self.rect, self.x0, self.y0, ev.x, ev.y)
+            self._shade()
+            self._label()
 
     def _release(self, ev):
+        self.x1, self.y1 = ev.x, ev.y
         if self.rect:
             self.canvas.coords(self.rect, self.x0, self.y0, ev.x, ev.y)
-            self.x1, self.y1 = ev.x, ev.y
+            self._shade()
+            self._label()
+
+    def _label(self):
+        if self.x0 is None or self.x1 is None:
+            return
+        s = self.scale
+        w = abs(self.x1 - self.x0) / s
+        h = abs(self.y1 - self.y0) / s
+        self.size_lbl.config(text=f'{int(w)} x {int(h)} px  (in the source image)', fg=TEXT)
 
     def _ok(self):
-        if self.rect is None or self.x0 is None:
+        if self.x0 is None or self.x1 is None:
             messagebox.showwarning('Crop', 'drag a rectangle first', parent=self)
             return
         s = self.scale
-        x0, x1 = sorted((self.x0, getattr(self, 'x1', self.x0)))
-        y0, y1 = sorted((self.y0, getattr(self, 'y1', self.y0)))
-        x, y = int(x0 / s), int(y0 / s)
-        w, h = int((x1 - x0) / s), int((y1 - y0) / s)
+        x0, x1 = sorted((self.x0, self.x1))
+        y0, y1 = sorted((self.y0, self.y1))
+        x, y = int(round(x0 / s)), int(round(y0 / s))
+        w, h = int(round((x1 - x0) / s)), int(round((y1 - y0) / s))
         w = min(w, self.mat.shape[1] - x)
         h = min(h, self.mat.shape[0] - y)
         if w < 16 or h < 16:
@@ -193,77 +460,417 @@ class CropDialog(tk.Toplevel):
         self.destroy()
 
 
+class PickCard(tk.Canvas):
+    """Rounded suggestion card (safest / fastest / best), clickable to verify."""
+
+    def __init__(self, master, app, tag, color):
+        super().__init__(master, width=308, height=150, bg=BG, highlightthickness=0, cursor='hand2')
+        self.app = app
+        self.tag = tag
+        self.color = color
+        self.info = None
+        self.selected = False
+        self.bind('<Button-1>', lambda e: self.app.verify_pick(self.tag) if self.info else None)
+        self.bind('<Enter>', lambda e: self.redraw(hover=True))
+        self.bind('<Leave>', lambda e: self.redraw(hover=False))
+        self._draw_empty()
+
+    def set_info(self, r):
+        self.info = r
+        self.redraw()
+
+    def redraw(self, hover=False):
+        self.delete('all')
+        if not self.info:
+            self._draw_empty()
+            return
+        r = self.info
+        outline = self.color if (self.selected or hover) else BORDER
+        round_rect(self, 1, 1, 306, 148, 14, fill=CARD, outline=outline, width=2)
+        self.create_text(18, 18, anchor='nw', text=self.tag.upper(), fill=self.color, font=FONT_BOLD)
+        self.create_text(18, 44, anchor='nw', text=f'{r["gate"]:.1f}', fill=TEXT, font=FONT_BIG)
+        self.create_text(90, 52, anchor='nw', text='gate', fill=MUTED, font=FONT_SM)
+        self.create_text(18, 84, anchor='nw', text=f'margin {r["margin"]:.1f}', fill=TEXT, font=FONT_SM)
+        self.create_text(150, 84, anchor='nw', text=f'{r["time_ms_med"]:.1f} ms', fill=TEXT, font=FONT_SM)
+        self.create_text(18, 104, anchor='nw', fill=MUTED, font=FONT_SM,
+                         text=f'{r["recipe"]} · step {r["step"]}° · depth {r["depth"]} · {r["features"]} feat')
+        self.create_text(18, 124, anchor='nw', fill=DIM, font=('Segoe UI', 8),
+                         text='click to verify this config')
+
+    def _draw_empty(self):
+        self.delete('all')
+        round_rect(self, 1, 1, 306, 148, 14, fill=CARD, outline=BORDER, width=1)
+        self.create_text(154, 74, text='—', fill=DIM, font=FONT_BIG)
+
+
+class OverlayViewer(tk.Toplevel):
+    """Full-frame review: matched boxes + GT, prev/next."""
+
+    def __init__(self, master, entries, start=0):
+        super().__init__(master)
+        self.configure(bg=BG)
+        self.title('verification overlays')
+        self.entries = entries
+        self.idx = start
+        maxdim = int(min(1000, max(360, self.winfo_screenheight() * 0.80)))
+        self.photos = []
+        for name, bgr, sub in entries:
+            self.photos.append(png_photo(bgr, maxdim))
+        self.canvas = tk.Canvas(self, bg='#000', highlightthickness=0)
+        self.canvas.pack(padx=12, pady=(12, 6))
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', padx=12, pady=(0, 12))
+        ttk.Button(bar, text='◀  prev', command=lambda: self.step(-1)).pack(side='left')
+        ttk.Button(bar, text='next  ▶', command=lambda: self.step(1)).pack(side='left', padx=6)
+        self.lbl = tk.Label(bar, text='', bg=BG, fg=TEXT, font=FONT_SM)
+        self.lbl.pack(side='left', padx=12)
+        legend = tk.Frame(bar, bg=BG)
+        legend.pack(side='right')
+        for text, col in (('GT', '#50dc82'), ('match ≥ gate', '#ffaa3c'), ('FP in negatives', '#ff6b6b')):
+            tk.Label(legend, text=text, bg=BG, fg=col, font=('Segoe UI', 8)).pack(side='left', padx=6)
+        self.bind('<Left>', lambda e: self.step(-1))
+        self.bind('<Right>', lambda e: self.step(1))
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.canvas.bind('<Button-1>', lambda e: self.step(1))
+        self.show()
+        self.transient(master)
+        self.focus_set()
+
+    def step(self, d):
+        self.idx = (self.idx + d) % len(self.entries)
+        self.show()
+
+    def show(self):
+        name, bgr, sub = self.entries[self.idx]
+        photo = self.photos[self.idx]
+        self.canvas.config(width=photo.width(), height=photo.height())
+        self.canvas.delete('all')
+        self.canvas.create_image(0, 0, image=photo, anchor='nw')
+        self.lbl.config(text=f'{self.idx + 1}/{len(self.entries)}  ·  {name}  ·  {sub}')
+
+
+class ImagePicker(tk.Toplevel):
+    """Choose which loaded image to crop the template from."""
+
+    def __init__(self, master, app, paths):
+        super().__init__(master)
+        self.configure(bg=BG)
+        self.title('crop template from image')
+        self.app = app
+        tk.Label(self, text='choose the frame to crop the template from', bg=BG, fg=TEXT,
+                 font=FONT_BOLD).pack(anchor='w', padx=12, pady=(12, 4))
+        self.lb = tk.Listbox(self, width=70, height=min(14, max(4, len(paths))), bg=CARD, fg=TEXT,
+                             selectbackground=ACCENT2, selectforeground='#06121f', bd=0,
+                             highlightthickness=1, highlightbackground=BORDER, font=FONT_SM)
+        self.lb.pack(fill='both', expand=True, padx=12)
+        for p in paths:
+            self.lb.insert('end', os.path.basename(p))
+        self.paths = paths
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', padx=12, pady=10)
+        ttk.Button(bar, text='Open file...', command=self._open).pack(side='left')
+        ttk.Button(bar, text='Crop', style='Accent.TButton', command=self._go).pack(side='right')
+        ttk.Button(bar, text='Cancel', command=self.destroy).pack(side='right', padx=8)
+        self.lb.bind('<Double-1>', lambda e: self._go())
+        if paths:
+            self.lb.selection_set(0)
+        self.transient(master)
+        self.grab_set()
+
+    def _open(self):
+        f = filedialog.askopenfilename(filetypes=[('images', ' '.join('*' + e for e in IMG_EXT)), ('all', '*.*')])
+        if f:
+            self.app.add_image(f, self.app.g_all)
+            self.paths.append(os.path.normpath(f))
+            self.lb.insert('end', os.path.basename(f))
+            self.lb.selection_clear(0, 'end')
+            self.lb.selection_set('end')
+
+    def _go(self):
+        sel = self.lb.curselection()
+        if not sel:
+            return
+        p = self.paths[sel[0]]
+        self.destroy()
+        self.app.crop_from(p)
+
+
+# --------------------------------------------------------------------------- app
 class TunerApp:
-    def __init__(self, root, workdir=None):
+    def __init__(self, root):
         self.root = root
         self.q = queue.Queue()
-        self.mats = {}            # path -> grayscale cv2.Mat
-        self.drag = None          # (source_panel, path, ghost)
+        self.mats = {}            # path -> gray mat
+        self.gt = {}
+        self.tpl = None
+        self.src = None
+        self.roi = None
+        self.src_name = None
+        self.rows = []
+        self.picks = None
+        self.verify_pos = []
+        self.verify_neg = []
+        self.overlay_entries = []
+        self.drag = None
         self.running = False
-        root.title('shm.dll setup tuner')
+        self.verifying = False
+        self.progress_total = 0
+        self.progress_done = 0
+        self.log_open = False
+        self.page = 'images'
+
+        root.title('SHM Station Tuner')
+        root.configure(bg=BG)
+        root.geometry('1360x860')
+        root.minsize(1150, 720)
+        self._style()
+
         root.columnconfigure(0, weight=1)
-
-        top = ttk.Frame(root)
-        top.grid(row=0, column=0, sticky='ew', padx=6, pady=4)
-        ttk.Label(top, text='Workdir:').grid(row=0, column=0)
-        self.wd_var = tk.StringVar(value=workdir or '')
-        ttk.Entry(top, textvariable=self.wd_var, width=52).grid(row=0, column=1, sticky='ew')
-        ttk.Button(top, text='Browse...', command=self.browse_wd).grid(row=0, column=2, padx=2)
-        ttk.Button(top, text='New...', command=self.new_wd).grid(row=0, column=3)
-        ttk.Label(top, text='class:').grid(row=1, column=0, pady=(4, 0))
-        self.cls_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.cls_var, width=20).grid(row=1, column=1, sticky='w', pady=(4, 0))
-        self.grid_var = tk.StringVar(value='quick')
-        ttk.Radiobutton(top, text='quick grid', variable=self.grid_var, value='quick').grid(row=1, column=2, pady=(4, 0))
-        ttk.Radiobutton(top, text='full grid', variable=self.grid_var, value='full').grid(row=1, column=3, pady=(4, 0))
-        ttk.Button(top, text='Add images...', command=self.add_images).grid(row=1, column=4, padx=2, pady=(4, 0))
-
-        self.tpl_label = ttk.Label(root, text='template: none - double-click an image to crop one')
-        self.tpl_label.grid(row=1, column=0, sticky='w', padx=8)
-
-        panels = ttk.Frame(root)
-        panels.grid(row=2, column=0, sticky='nsew', padx=6)
-        self.all = GroupPanel(panels, 'All images (drag to a group)', self)
-        self.pos = GroupPanel(panels, 'Positives - part present', self)
-        self.neg = GroupPanel(panels, 'Negatives - no part', self)
-        for i, p in enumerate((self.all, self.pos, self.neg)):
-            p.grid(row=0, column=i, sticky='nsew', padx=4)
-            panels.columnconfigure(i, weight=1)
-
-        actions = ttk.Frame(root)
-        actions.grid(row=3, column=0, sticky='ew', padx=6, pady=4)
-        self.tune_btn = ttk.Button(actions, text='Tune', command=self.start_tune)
-        self.tune_btn.pack(side='left')
-        ttk.Button(actions, text='Open workdir', command=self.open_wd).pack(side='left', padx=4)
-        ttk.Button(actions, text='Open gt.json', command=self.open_gt).pack(side='left')
-        self.status = ttk.Label(actions, text='')
-        self.status.pack(side='right')
-
-        bottom = ttk.PanedWindow(root, orient='vertical')
-        bottom.grid(row=4, column=0, sticky='nsew', padx=6, pady=(0, 6))
-        root.rowconfigure(4, weight=1)
-        tree_frame = ttk.Frame(bottom)
-        cols = ('recipe', 'step', 'depth', 'feat', 'recall', 'min_pos', 'confuser', 'margin', 'gate', 'ms', 'pick')
-        self.tree = ttk.Treeview(tree_frame, columns=cols, show='headings', height=7)
-        widths = (70, 40, 50, 45, 60, 65, 70, 60, 55, 60, 130)
-        for c, w in zip(cols, widths):
-            self.tree.heading(c, text={'recipe': 'recipe', 'step': 'angle step', 'depth': 'pyr depth',
-                                        'feat': 'features', 'recall': 'recall %', 'min_pos': 'min true',
-                                        'confuser': 'max confuser', 'margin': 'margin', 'gate': 'gate',
-                                        'ms': 'ms', 'pick': 'suggestion'}[c])
-            self.tree.column(c, width=w, anchor='center')
-        self.tree.tag_configure('pick', background='#d8f0d0')
-        self.tree.pack(fill='both', expand=True)
-        bottom.add(tree_frame, weight=1)
-        self.log = tk.Text(bottom, height=8, state='disabled', font=('Consolas', 9))
-        bottom.add(self.log, weight=1)
+        root.rowconfigure(1, weight=1)
+        self._topbar()
+        self._body()
+        self._statusbar()
 
         root.bind('<B1-Motion>', self._drag_motion)
         root.bind('<ButtonRelease-1>', self._drag_release)
-        root.minsize(1000, 760)
-        if workdir:
-            self.load_workdir_state()
-        root.after(120, self.poll)
+        root.bind('<F5>', lambda e: self.start_tune())
+        root.bind('<Control-o>', lambda e: self.add_images())
+        root.bind('<Delete>', lambda e: self._delete_hovered())
+
+        self.show_page('images')
+        root.after(100, self._poll)
+
+    # ------------------------------------------------------------------ chrome
+    def _style(self):
+        st = ttk.Style(self.root)
+        st.theme_use('clam')
+        st.configure('.', background=BG, foreground=TEXT, font=FONT, borderwidth=0, focuscolor=BG)
+        st.configure('TFrame', background=BG)
+        st.configure('TLabel', background=BG, foreground=TEXT)
+        st.configure('Muted.TLabel', foreground=MUTED)
+        st.configure('TButton', background=CARD2, foreground=TEXT, bordercolor=BORDER,
+                     lightcolor=CARD2, darkcolor=CARD2, relief='flat', padding=(12, 7))
+        st.map('TButton', background=[('active', BORDER)], bordercolor=[('active', ACCENT)])
+        st.configure('Accent.TButton', background=ACCENT, foreground='#06121f',
+                     lightcolor=ACCENT, darkcolor=ACCENT, font=FONT_BOLD)
+        st.map('Accent.TButton', background=[('active', '#77b9ff')])
+        st.configure('TEntry', fieldbackground='#0b1016', foreground=TEXT, bordercolor=BORDER,
+                     lightcolor=BORDER, darkcolor=BORDER, insertcolor=TEXT, padding=6)
+        st.configure('TRadiobutton', background=BG, foreground=TEXT, focuscolor=BG)
+        st.map('TRadiobutton', background=[('active', BG)])
+        st.configure('TScrollbar', background=CARD2, troughcolor=PANEL, bordercolor=PANEL,
+                     arrowcolor=MUTED, gripcount=0)
+        st.configure('TProgressbar', troughcolor=CARD, background=ACCENT, bordercolor=CARD,
+                     lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+
+    def _topbar(self):
+        bar = tk.Frame(self.root, bg=PANEL, height=54)
+        bar.grid(row=0, column=0, sticky='ew')
+        bar.pack_propagate(False)
+        tk.Label(bar, text='WORKDIR', bg=PANEL, fg=MUTED, font=('Segoe UI', 8)).pack(side='left', padx=(14, 6))
+        self.wd_var = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.wd_var, width=54).pack(side='left')
+        ttk.Button(bar, text='Browse', command=self.browse_wd).pack(side='left', padx=4)
+        ttk.Button(bar, text='New', command=self.new_wd).pack(side='left')
+        ttk.Button(bar, text='Add images', command=self.add_images).pack(side='left', padx=(18, 0))
+        ttk.Button(bar, text='Open folder', command=self.open_wd).pack(side='left', padx=4)
+        tk.Label(bar, text='class', bg=PANEL, fg=MUTED, font=('Segoe UI', 8)).pack(side='left', padx=(18, 4))
+        self.cls_var = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.cls_var, width=16).pack(side='left')
+        self.grid_var = tk.StringVar(value='quick')
+        ttk.Radiobutton(bar, text='quick', variable=self.grid_var, value='quick').pack(side='left', padx=(14, 0))
+        ttk.Radiobutton(bar, text='full', variable=self.grid_var, value='full').pack(side='left')
+
+    def _body(self):
+        body = tk.Frame(self.root, bg=BG)
+        body.grid(row=1, column=0, sticky='nsew')
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+        self._sidebar(body)
+        self.content = tk.Frame(body, bg=BG)
+        self.content.grid(row=0, column=1, sticky='nsew', padx=(0, 12), pady=10)
+        self.content.rowconfigure(0, weight=1)
+        self.content.columnconfigure(0, weight=1)
+        self.pages = {}
+        self._page_images()
+        self._page_template()
+        self._page_results()
+
+    def _sidebar(self, body):
+        side = tk.Frame(body, bg=PANEL, width=272)
+        side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
+        side.pack_propagate(False)
+        tk.Label(side, text='SHM', bg=PANEL, fg=ACCENT, font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16, pady=(16, 0))
+        tk.Label(side, text='STATION TUNER', bg=PANEL, fg=TEXT, font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16)
+        tk.Label(side, text='shape-based matching · setup', bg=PANEL, fg=MUTED, font=FONT_SM).pack(anchor='w', padx=16, pady=(0, 18))
+
+        self.steps = {}
+        for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
+            f = tk.Frame(side, bg=CARD, cursor='hand2')
+            f.pack(fill='x', padx=12, pady=3)
+            dot = tk.Canvas(f, width=26, height=26, bg=CARD, highlightthickness=0)
+            dot.create_oval(3, 3, 23, 23, outline=BORDER, width=2, tags='ring')
+            dot.create_text(13, 13, text=num, fill=MUTED, font=('Segoe UI Semibold', 9), tags='num')
+            dot.pack(side='left', padx=(10, 8), pady=9)
+            box = tk.Frame(f, bg=CARD)
+            box.pack(side='left', fill='x', expand=True, pady=8)
+            tl = tk.Label(box, text=title, bg=CARD, fg=TEXT, font=FONT_BOLD)
+            tl.pack(anchor='w')
+            sl = tk.Label(box, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 8))
+            sl.pack(anchor='w')
+            for w in (f, box, tl, sl, dot):
+                w.bind('<Button-1>', lambda e, k=key: self.show_page(k))
+            self.steps[key] = {'frame': f, 'dot': dot, 'sub': sl, 'done': False}
+
+        tk.Frame(side, bg=BORDER, height=1).pack(fill='x', padx=14, pady=14)
+        self.tune_btn = ttk.Button(side, text='TUNE', style='Accent.TButton', command=self.start_tune)
+        self.tune_btn.pack(fill='x', padx=14)
+        tk.Label(side, text='F5', bg=PANEL, fg=DIM, font=('Segoe UI', 8)).pack(anchor='e', padx=18, pady=(2, 10))
+        ttk.Button(side, text='Open gt.json', command=self.open_gt).pack(fill='x', padx=14, pady=2)
+        ttk.Button(side, text='Console', command=self.toggle_log).pack(fill='x', padx=14, pady=2)
+
+        tk.Label(side, text='', bg=PANEL).pack(fill='both', expand=True)
+        tk.Label(side, text='engine: tuner.py · shm.dll', bg=PANEL, fg=DIM,
+                 font=('Segoe UI', 8)).pack(anchor='w', padx=16, pady=12)
+
+    def _statusbar(self):
+        bar = tk.Frame(self.root, bg=PANEL, height=30)
+        bar.grid(row=3, column=0, sticky='ew')
+        bar.pack_propagate(False)
+        self.status_dot = tk.Canvas(bar, width=10, height=10, bg=PANEL, highlightthickness=0)
+        self.status_dot.create_oval(1, 1, 9, 9, fill=MUTED, outline='', tags='dot')
+        self.status_dot.pack(side='left', padx=(14, 6))
+        self.status_lbl = tk.Label(bar, text='ready', bg=PANEL, fg=MUTED, font=FONT_SM)
+        self.status_lbl.pack(side='left')
+        self.progress = ttk.Progressbar(bar, mode='determinate', length=180, style='TProgressbar')
+        self.progress.pack(side='right', padx=12)
+
+        self.log_frame = tk.Frame(self.root, bg=PANEL)
+        self.log_text = tk.Text(self.log_frame, height=9, bg='#0b1016', fg=TEXT, insertbackground=TEXT,
+                                font=FONT_MONO, bd=0, highlightthickness=0, state='disabled')
+        self.log_text.pack(fill='both', expand=True, padx=12, pady=(6, 10))
+
+    def _page_images(self):
+        page = tk.Frame(self.content, bg=BG)
+        page.columnconfigure((0, 1, 2), weight=1)
+        page.rowconfigure(0, weight=1)
+        self.g_all = ThumbGrid(page, 'ALL IMAGES', MUTED, self)
+        self.g_pos = ThumbGrid(page, 'POSITIVES · part present', POS, self)
+        self.g_neg = ThumbGrid(page, 'NEGATIVES · no part', NEG, self)
+        self.g_all.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        self.g_pos.grid(row=0, column=1, sticky='nsew', padx=4)
+        self.g_neg.grid(row=0, column=2, sticky='nsew', padx=(8, 0))
+        tk.Label(page, text='drag thumbnails between columns  ·  double-click a positive to crop the template  ·  '
+                            'right-click for preview / remove  ·  Del removes the image under the cursor',
+                 bg=BG, fg=DIM, font=('Segoe UI', 8)).grid(row=1, column=0, columnspan=3, sticky='w', pady=(8, 0))
+        self.pages['images'] = page
+
+    def _page_template(self):
+        page = tk.Frame(self.content, bg=BG)
+        page.columnconfigure(0, weight=3)
+        page.columnconfigure(1, weight=2)
+        page.rowconfigure(0, weight=1)
+        left = tk.Frame(page, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        right = tk.Frame(page, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        right.grid(row=0, column=1, sticky='nsew')
+        tk.Label(left, text='SOURCE FRAME · ROI + context band', bg=CARD, fg=TEXT,
+                 font=FONT_BOLD).pack(anchor='w', padx=12, pady=(10, 4))
+        self.src_canvas = tk.Canvas(left, bg=CARD, highlightthickness=0)
+        self.src_canvas.pack(padx=12, anchor='nw')
+        tk.Label(left, text='green = template ROI  ·  orange = context band trained into the model',
+                 bg=CARD, fg=MUTED, font=('Segoe UI', 8)).pack(anchor='w', padx=12, pady=(6, 12))
+        tk.Label(right, text='TEMPLATE', bg=CARD, fg=TEXT, font=FONT_BOLD).pack(anchor='w', padx=12, pady=(10, 4))
+        self.tpl_canvas = tk.Canvas(right, bg=CARD, highlightthickness=0, height=300)
+        self.tpl_canvas.pack(anchor='w', padx=12)
+        self.tpl_info = tk.Label(right, text='no template yet', bg=CARD, fg=MUTED, font=FONT_SM,
+                                 justify='left', anchor='w')
+        self.tpl_info.pack(fill='x', padx=12, pady=8)
+        btns = tk.Frame(right, bg=CARD)
+        btns.pack(fill='x', padx=12, pady=(0, 12))
+        ttk.Button(btns, text='Crop template...', style='Accent.TButton',
+                   command=self.crop_picker).pack(fill='x')
+        self.pages['template'] = page
+
+    def _page_results(self):
+        page = ScrollFrame(self.content, bg=BG)
+        inner = page.inner
+        picks_row = tk.Frame(inner, bg=BG)
+        picks_row.pack(fill='x', pady=(0, 10))
+        self.cards = {}
+        for tag, color in (('safest', OK), ('fastest', ACCENT), ('best', GOLD)):
+            c = PickCard(picks_row, self, tag, color)
+            c.pack(side='left', padx=(0, 10))
+            self.cards[tag] = c
+
+        tk.Label(inner, text='CONFIG TABLE', bg=BG, fg=MUTED, font=('Segoe UI', 8)).pack(anchor='w', pady=(4, 4))
+        self.cfg_table = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        self.cfg_table.pack(fill='x')
+        self.cfg_rows = tk.Frame(self.cfg_table, bg=CARD)
+        self.cfg_rows.pack(fill='x', padx=6, pady=6)
+
+        tk.Label(inner, text='VERIFICATION · best config on your images', bg=BG, fg=MUTED,
+                 font=('Segoe UI', 8)).pack(anchor='w', pady=(14, 4))
+        self.ver_table = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        self.ver_table.pack(fill='x')
+        self.ver_rows = tk.Frame(self.ver_table, bg=CARD)
+        self.ver_rows.pack(fill='x', padx=6, pady=6)
+        self.ver_summary = tk.Label(inner, text='run Tune to verify the suggested configs',
+                                    bg=BG, fg=MUTED, font=FONT_SM, anchor='w')
+        self.ver_summary.pack(fill='x', pady=(6, 2))
+        ttk.Button(inner, text='View verification overlays', command=self.open_overlays).pack(anchor='w', pady=(4, 16))
+        self.pages['results'] = page
+
+    # ------------------------------------------------------------------ navigation
+    def show_page(self, key):
+        for k, p in self.pages.items():
+            p.pack_forget()
+        self.pages[key].pack(fill='both', expand=True)
+        self.page = key
+        for k, s in self.steps.items():
+            s['frame'].config(bg=CARD2 if k == key else CARD)
+            for child in s['frame'].winfo_children():
+                if isinstance(child, tk.Frame):
+                    child.config(bg=CARD2 if k == key else CARD)
+                    for c2 in child.winfo_children():
+                        c2.config(bg=CARD2 if k == key else CARD)
+            s['dot'].config(bg=CARD2 if k == key else CARD)
+        self.refresh_steps()
+
+    def refresh_steps(self):
+        pos_n, neg_n = len(self.g_pos.paths()), len(self.g_neg.paths())
+        tpl_txt = f'{self.tpl.shape[1]}x{self.tpl.shape[0]} · context' if (self.tpl is not None and self.src is not None) else \
+                  (f'{self.tpl.shape[1]}x{self.tpl.shape[0]} · tight' if self.tpl is not None else 'not cropped yet')
+        gate_txt = f'gate {self.picks["best"]["gate"]:.1f}' if self.picks else 'no run yet'
+        self._step_state('images', pos_n > 0, f'{pos_n} pos · {neg_n} neg')
+        self._step_state('template', self.tpl is not None, tpl_txt)
+        self._step_state('results', self.picks is not None, gate_txt)
+
+    def _step_state(self, key, done, sub):
+        s = self.steps[key]
+        s['sub'].config(text=sub)
+        color = OK if done else MUTED
+        s['dot'].itemconfigure('ring', outline=color if done else BORDER)
+        s['dot'].itemconfigure('num', fill=color if done else MUTED)
+
+    # ------------------------------------------------------------------ status/log
+    def set_status(self, text, kind='info'):
+        color = {'info': MUTED, 'ok': OK, 'warn': WARN, 'err': ERR}[kind]
+        self.status_dot.itemconfigure('dot', fill=color)
+        self.status_lbl.config(text=text, fg=TEXT if kind != 'info' else MUTED)
+
+    def log_line(self, s):
+        self.log_text.config(state='normal')
+        self.log_text.insert('end', s + '\n')
+        self.log_text.see('end')
+        self.log_text.config(state='disabled')
+
+    def toggle_log(self):
+        if self.log_open:
+            self.log_frame.grid_forget()
+        else:
+            self.log_frame.grid(row=2, column=0, sticky='ew')
+        self.log_open = not self.log_open
 
     # ------------------------------------------------------------------ workdir
     def wd(self):
@@ -272,47 +879,101 @@ class TunerApp:
     def browse_wd(self):
         d = filedialog.askdirectory(title='tuner workdir')
         if d:
-            self.wd_var.set(d)
-            self.load_workdir_state()
+            self.set_workdir(d)
 
     def new_wd(self):
+        if self.running or self.verifying:
+            return
         d = filedialog.askdirectory(title='choose parent folder for a new workdir')
         if not d:
             return
-        wd = os.path.join(d, 'tuner_job')
+        wd, n = os.path.join(d, 'tuner_job'), 1
+        while os.path.exists(wd):
+            n += 1
+            wd = os.path.join(d, f'tuner_job_{n}')
         os.makedirs(os.path.join(wd, 'images', 'pos'), exist_ok=True)
         os.makedirs(os.path.join(wd, 'images', 'neg'), exist_ok=True)
-        self.wd_var.set(wd)
-        self.log_line(f'created workdir {wd}')
+        self.set_workdir(wd)
+        self.set_status(f'created workdir {wd}', 'ok')
 
-    def load_workdir_state(self):
-        wd = self.wd()
-        if not wd or not os.path.isdir(wd):
+    def reset_results(self):
+        self.picks = None
+        self.rows = []
+        self.verify_pos, self.verify_neg, self.overlay_entries = [], [], []
+        self._vtoken = getattr(self, '_vtoken', 0) + 1
+        for w in self.cfg_rows.winfo_children():
+            w.destroy()
+        for w in self.ver_rows.winfo_children():
+            w.destroy()
+        for card in self.cards.values():
+            card.set_info(None)
+            card.selected = False
+        self.ver_summary.config(text='run Tune to verify the suggested configs', fg=MUTED)
+        self.fill_cfg_table()
+
+    def set_workdir(self, wd):
+        if self.running or self.verifying:
+            self.set_status('busy — wait for the current run to finish', 'warn')
             return
-        if not self.cls_var.get():
+        wd = os.path.abspath(wd)
+        self.wd_var.set(wd)
+        self.drag_cancel()
+        if not self.cls_var.get() or self.cls_var.get() == getattr(self, '_auto_cls', ''):
             self.cls_var.set(os.path.basename(wd))
-        for sub, panel in (('pos', self.pos), ('neg', self.neg)):
+            self._auto_cls = os.path.basename(wd)
+        for panel in (self.g_all, self.g_pos, self.g_neg):
+            for p in panel.paths():
+                panel.remove(p)
+        self.mats = {}
+        self.reset_results()
+        self.load_gt()
+        for sub, panel in (('pos', self.g_pos), ('neg', self.g_neg)):
             for p in tuner.glob_images(os.path.join(wd, 'images', sub)):
                 self.add_image(p, panel)
-        self.update_tpl_label()
+        self.load_template()
+        self.set_status(f'workdir: {wd}', 'info')
+        self.refresh_steps()
 
-    def update_tpl_label(self):
+    def load_template(self):
         wd = self.wd()
+        self.tpl = self.src = None
+        self.roi = None
+        self.src_name = None
         tp = os.path.join(wd, 'template.png') if wd else ''
         if tp and os.path.exists(tp):
-            t = cv2.imread(tp, cv2.IMREAD_GRAYSCALE)
-            ctx = 'yes' if (os.path.exists(os.path.join(wd, 'source.png'))
-                            and os.path.exists(os.path.join(wd, 'roi.txt'))) else 'no'
-            self.tpl_label.config(text=f'template: {t.shape[1]}x{t.shape[0]} | context recipe: {ctx}')
-        else:
-            self.tpl_label.config(text='template: none - double-click an image to crop one')
+            self.tpl = cv2.imread(tp, cv2.IMREAD_GRAYSCALE)
+            if self.tpl is None:
+                messagebox.showwarning('Tuner', f'cannot read {tp}')
+            sp = os.path.join(wd, 'source.png')
+            rp = os.path.join(wd, 'roi.txt')
+            if os.path.exists(sp) and os.path.exists(rp):
+                self.src = cv2.imread(sp, cv2.IMREAD_GRAYSCALE)
+                try:
+                    meta = json.load(open(rp))
+                    self.roi = meta.get('roi')
+                    self.src_name = meta.get('source')
+                except Exception:
+                    self.roi = None
+                if self.roi is None:
+                    self.src = None
+        self.refresh_template_page()
+
+    def load_gt(self):
+        wd = self.wd()
+        p = os.path.join(wd, 'gt.json') if wd else ''
+        self.gt = {}
+        if p and os.path.exists(p):
+            try:
+                self.gt = json.load(open(p))
+            except Exception:
+                self.gt = {}
 
     # ------------------------------------------------------------------ images
     def add_images(self):
-        files = filedialog.askopenfilenames(
-            title='example images', filetypes=[('images', ' '.join('*' + e for e in IMG_EXT)), ('all', '*.*')])
+        files = filedialog.askopenfilenames(title='example images',
+                                            filetypes=[('images', ' '.join('*' + e for e in IMG_EXT)), ('all', '*.*')])
         for f in files:
-            self.add_image(f, self.all)
+            self.add_image(f, self.g_all)
 
     def add_image(self, path, panel):
         path = os.path.normpath(path)
@@ -320,44 +981,72 @@ class TunerApp:
             return
         mat = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
         if mat is None:
-            self.log_line(f'cannot read {path}')
+            self.set_status(f'cannot read {os.path.basename(path)}', 'err')
             return
         self.mats[path] = mat
-        panel.add(path, mat)
+        panel.add(path, mat, self.gt.get(os.path.basename(path)))
+        self.refresh_steps()
 
     def move(self, path, src, dst):
+        if path not in src.items:
+            return
         src.remove(path)
-        mat = self.mats[path]
-        dst.add(path, mat)
+        dst.add(path, self.mats[path], self.gt.get(os.path.basename(path)))
+        self.refresh_steps()
 
-    def panel_of(self, path):
-        for p in (self.all, self.pos, self.neg):
-            if path in p.items:
-                return p
-        return None
+    def drop(self, path):
+        for panel in (self.g_all, self.g_pos, self.g_neg):
+            if path in panel.items:
+                panel.remove(path)
+        self.mats.pop(path, None)
+        self.refresh_steps()
 
-    # ------------------------------------------------------------------ drag
-    def _drag_start(self, panel, path, ev):
-        ghost = tk.Toplevel(self.root)
-        ghost.overrideredirect(True)
-        ghost.attributes('-topmost', True)
-        tk.Label(ghost, text=os.path.basename(path), bg='#ffe9a8', relief='raised').pack()
-        ghost.geometry(f'+{ev.x_root + 12}+{ev.y_root + 12}')
-        self.drag = (panel, path, ghost)
+    def _delete_hovered(self):
+        if self.page != 'images' or self.running or self.verifying:
+            return
+        if isinstance(self.root.focus_get(), (tk.Entry, ttk.Entry, tk.Text, tk.Listbox)):
+            return
+        for panel in (self.g_all, self.g_pos, self.g_neg):
+            if panel.hover:
+                self.drop(panel.hover)
+                return
+
+    # -- drag ----------------------------------------------------------------
+    def drag_start(self, panel, path, ev):
+        self.drag_cancel()
+        self.drag = {'panel': panel, 'path': path, 'x': ev.x_root, 'y': ev.y_root, 'ghost': None}
+
+    def drag_cancel(self):
+        if self.drag and self.drag.get('ghost'):
+            self.drag['ghost'].destroy()
+        self.drag = None
 
     def _drag_motion(self, ev):
-        if self.drag:
-            self.drag[2].geometry(f'+{ev.x_root + 12}+{ev.y_root + 12}')
+        d = self.drag
+        if not d:
+            return
+        if d['ghost'] is None:
+            if abs(ev.x_root - d['x']) + abs(ev.y_root - d['y']) < 6:
+                return                       # a click, not a drag
+            ghost = tk.Toplevel(self.root)
+            ghost.overrideredirect(True)
+            ghost.attributes('-topmost', True)
+            tk.Label(ghost, text=os.path.basename(d['path']), bg=CARD2, fg=TEXT, font=FONT_SM,
+                     padx=8, pady=3, highlightbackground=ACCENT, highlightthickness=1).pack()
+            d['ghost'] = ghost
+        d['ghost'].geometry(f'+{ev.x_root + 14}+{ev.y_root + 14}')
 
     def _drag_release(self, ev):
-        if not self.drag:
+        d = self.drag
+        if not d:
             return
-        panel, path, ghost = self.drag
         self.drag = None
-        ghost.destroy()
+        if d['ghost'] is None:
+            return                           # plain click
+        d['ghost'].destroy()
         target = self.panel_at(ev.x_root, ev.y_root)
-        if target and target is not panel:
-            self.move(path, panel, target)
+        if target and target is not d['panel']:
+            self.move(d['path'], d['panel'], target)
 
     def panel_at(self, x, y):
         try:
@@ -365,80 +1054,321 @@ class TunerApp:
         except (KeyError, tk.TclError):
             return None
         while w is not None:
-            for p in (self.all, self.pos, self.neg):
+            for p in (self.g_all, self.g_pos, self.g_neg):
                 if w is p or w is p.canvas:
                     return p
             w = getattr(w, 'master', None)
         return None
 
-    # ------------------------------------------------------------------ preview/crop
     def preview(self, path):
         win = tk.Toplevel(self.root)
+        win.configure(bg=BG)
         win.title(os.path.basename(path))
-        photo = png_photo(self.mats[path], 1000)
-        cv_ = tk.Canvas(win, width=photo.width(), height=photo.height())
-        cv_.pack()
+        photo = png_photo(self.mats[path], 1100)
+        cv_ = tk.Canvas(win, bg='#000', width=photo.width(), height=photo.height(), highlightthickness=0)
+        cv_.pack(padx=10, pady=10)
         cv_.create_image(0, 0, image=photo, anchor='nw')
         cv_.image = photo
-        ttk.Button(win, text='Crop template from this image...',
-                   command=lambda: self.crop_from(path)).pack(pady=4)
+
+    # ------------------------------------------------------------------ template
+    def crop_picker(self):
+        paths = list(self.mats.keys())
+        if not paths:
+            self.set_status('add images first, then crop the template from one', 'warn')
+            return
+        ImagePicker(self.root, self, paths)
 
     def crop_from(self, path):
+        self.drag_cancel()
         wd = self.wd()
         if not wd or not os.path.isdir(wd):
             messagebox.showwarning('Tuner', 'choose a workdir first')
             return
-        dlg = CropDialog(self.root, self.mats[path], f'crop template - {os.path.basename(path)}')
+        if self.running or self.verifying:
+            self.set_status('busy — wait for the current run to finish', 'warn')
+            return
+        if path not in self.mats:
+            return
+        dlg = CropDialog(self.root, self.mats[path], f'crop template — {os.path.basename(path)}')
         self.root.wait_window(dlg)
         if dlg.result:
             x, y, w, h = dlg.result
-            tuner.save_crop(wd, self.mats[path], x, y, w, h, os.path.basename(path))
-            self.update_tpl_label()
-            self.log_line(f'crop saved: template.png {w}x{h} from {os.path.basename(path)} (source.png + roi.txt written)')
+            try:
+                tuner.save_crop(wd, self.mats[path], x, y, w, h, os.path.basename(path))
+            except Exception as e:
+                messagebox.showerror('Tuner', f'could not save the crop: {e}')
+                return
+            self.load_template()
+            self.set_status(f'template {w}x{h} cropped from {os.path.basename(path)}', 'ok')
+            self.show_page('template')
 
-    # ------------------------------------------------------------------ tune
+    def refresh_template_page(self):
+        for cv_ in (self.src_canvas, self.tpl_canvas):
+            cv_.delete('all')
+        if self.tpl is None:
+            self.tpl_info.config(text='no template yet\n\ndouble-click a positive image\n(or use Crop template...)')
+            self.src_canvas.config(width=420, height=90)
+            self.src_canvas.create_text(16, 16, anchor='nw', text='no source frame yet', fill=DIM, font=FONT_SM)
+            self.tpl_canvas.config(width=420, height=90)
+            self.tpl_canvas.create_text(16, 16, anchor='nw', text='no template yet', fill=DIM, font=FONT_SM)
+            return
+        th, tw = self.tpl.shape
+        src_txt = self.src_name or ('yes' if self.src is not None else 'no')
+        self.tpl_info.config(
+            text=f'template {tw} x {th} px\n'
+                 f'source: {src_txt}\n'
+                 f'roi: {self.roi if self.roi else "—"}\n'
+                 f'context pad: {tuner.CTX_PAD} px\n'
+                 f'recipe: {"context (recommended)" if self.src is not None else "tight only"}')
+        # template preview
+        ph = png_photo(self.tpl, 270)
+        self.tpl_canvas.config(width=ph.width(), height=ph.height())
+        self.tpl_canvas.create_image(0, 0, image=ph, anchor='nw')
+        self.tpl_canvas.image = ph
+        # source frame: everything outside the context band is dimmed, the ROI
+        # is green, the band actually trained into the model is orange
+        if self.src is not None and self.roi:
+            x, y, w, h = self.roi
+            pad = tuner.CTX_PAD
+            H, W = self.src.shape[:2]
+            s = min(1.0, 640.0 / max(H, W))
+            Wd, Hd = max(1, int(round(W * s))), max(1, int(round(H * s)))
+            disp = cv2.cvtColor(self.src, cv2.COLOR_GRAY2BGR)
+            if s < 1.0:
+                disp = cv2.resize(disp, (Wd, Hd), interpolation=cv2.INTER_AREA)
+            dark = cv2.convertScaleAbs(disp, alpha=0.30)
+            X0, Y0 = int(max(0, x - pad) * s), int(max(0, y - pad) * s)
+            X1, Y1 = int(min(W, x + w + pad) * s), int(min(H, y + h + pad) * s)
+            if X1 > X0 and Y1 > Y0:
+                dark[Y0:Y1, X0:X1] = disp[Y0:Y1, X0:X1]
+            cv2.rectangle(dark, (X0, Y0), (max(X0, X1 - 1), max(Y0, Y1 - 1)), (60, 170, 255), 2)
+            RX0, RY0 = int(round(x * s)), int(round(y * s))
+            RX1, RY1 = int(round((x + w) * s)), int(round((y + h) * s))
+            cv2.rectangle(dark, (RX0, RY0), (max(RX0, RX1 - 1), max(RY0, RY1 - 1)), (80, 220, 130), 2)
+            ph2 = png_photo(dark)
+            self.src_canvas.config(width=ph2.width(), height=ph2.height())
+            self.src_canvas.create_image(0, 0, image=ph2, anchor='nw')
+            self.src_canvas.image = ph2
+        else:
+            self.src_canvas.config(width=420, height=90)
+            self.src_canvas.create_text(16, 16, anchor='nw', fill=DIM, font=FONT_SM,
+                                        text='no source frame (tight recipe only)')
+
+    # ------------------------------------------------------------------ tuning
     def start_tune(self):
         if self.running:
+            return
+        if self.verifying:
+            self.set_status('verification in progress — wait a moment', 'warn')
             return
         wd = self.wd()
         if not wd or not os.path.isdir(wd):
             messagebox.showwarning('Tuner', 'choose a workdir first')
             return
-        if not os.path.exists(os.path.join(wd, 'template.png')):
+        if self.tpl is None:
             messagebox.showwarning('Tuner', 'crop the template first (double-click an image)')
             return
-        if not self.pos.paths():
+        if not self.g_pos.paths():
             messagebox.showwarning('Tuner', 'drag at least one image into Positives')
             return
-        # sync grouping to the workdir (CLI-compatible layout). Files already
-        # in place (e.g. loaded from this workdir) are kept, not re-copied.
-        for sub, panel in (('pos', self.pos), ('neg', self.neg)):
-            d = os.path.join(wd, 'images', sub)
-            os.makedirs(d, exist_ok=True)
-            want = {os.path.basename(p): p for p in panel.paths()}
-            for f in os.listdir(d):
-                fp = os.path.join(d, f)
-                if os.path.isfile(fp) and f not in want:
-                    os.remove(fp)
-            for name, src in want.items():
-                dst = os.path.join(d, name)
-                if os.path.normpath(src) != os.path.normpath(dst):
-                    shutil.copyfile(src, dst)
+        try:
+            for sub, panel in (('pos', self.g_pos), ('neg', self.g_neg)):
+                d = os.path.join(wd, 'images', sub)
+                os.makedirs(d, exist_ok=True)
+                want = {os.path.basename(p): p for p in panel.paths()}
+                for f in os.listdir(d):
+                    fp = os.path.join(d, f)
+                    if os.path.isfile(fp) and f not in want:
+                        os.remove(fp)
+                for name, src in want.items():
+                    dst = os.path.join(d, name)
+                    if os.path.normpath(src) != os.path.normpath(dst):
+                        try:
+                            shutil.copyfile(src, dst)
+                        except shutil.SameFileError:
+                            pass
+        except OSError as e:
+            messagebox.showerror('Tuner', f'could not sync the image folders: {e}')
+            return
         self.running = True
+        self._vtoken = getattr(self, '_vtoken', 0) + 1      # invalidate any late verify
         self.tune_btn.config(state='disabled')
-        self.status.config(text='tuning...')
+        self.set_status('tuning…', 'info')
+        self.progress_total = (2 if self.src is not None else 1) * 2 * 2 * (3 if self.grid_var.get() == 'full' else 1)
+        self.progress_done = 0
+        self.progress.config(maximum=self.progress_total, value=0)
         cls = self.cls_var.get().strip() or None
         grid = self.grid_var.get()
+        self.show_page('results')
         threading.Thread(target=self._worker, args=(wd, grid, cls), daemon=True).start()
 
     def _worker(self, wd, grid, cls):
+        def log(s):
+            self.q.put(('log', s))
+            if s.startswith('  ') and 'recall' in s:
+                self.q.put(('progress', None))
         try:
-            rows, picks = tuner.run_tuning(wd, grid, cls, log=lambda s: self.q.put(('log', s)))
+            rows, picks = tuner.run_tuning(wd, grid, cls, log=log)
             self.q.put(('done', (rows, picks)))
-        except Exception as e:  # SetupError / DLL errors -> show, never crash the UI
+        except Exception as e:
             self.q.put(('error', str(e)))
 
-    def poll(self):
+    def _on_done(self, rows, picks):
+        self.running = False
+        self.tune_btn.config(state='normal')
+        self.rows = rows
+        self.picks = picks
+        self.load_gt()
+        for panel in (self.g_pos, self.g_neg):
+            panel.refresh_badges(self.gt)
+        self.fill_cfg_table()
+        for tag, card in self.cards.items():
+            card.set_info(picks[tag] if picks else None)
+            card.selected = False
+        if picks:
+            self.set_status(f'run complete — {len(rows)} configs · best gate {picks["best"]["gate"]:.1f}', 'ok')
+            self.verify_pick('best')
+        else:
+            self.set_status('no config qualified — see console', 'warn')
+            self.ver_summary.config(text='no qualifying config: no verification', fg=WARN)
+        self.refresh_steps()
+
+    # -- config table ---------------------------------------------------------
+    def fill_cfg_table(self):
+        for w in self.cfg_rows.winfo_children():
+            w.destroy()
+        if not self.rows:
+            tk.Label(self.cfg_rows, text='no sweep yet — press TUNE (F5)', bg=CARD, fg=DIM,
+                     font=FONT_SM, anchor='w').pack(fill='x', padx=6, pady=8)
+            return
+        heads = ('recipe', 'step', 'depth', 'feat', 'recall %', 'min true', 'confuser', 'margin', 'gate', 'ms', 'picks')
+        for c, h in enumerate(heads):
+            tk.Label(self.cfg_rows, text=h, bg=CARD, fg=MUTED, font=('Segoe UI', 8),
+                     anchor='w').grid(row=0, column=c, sticky='w', padx=6, pady=(0, 4))
+        pick_of = {}
+        if self.picks:
+            for tag, r in self.picks.items():
+                pick_of.setdefault((r['recipe'], r['step'], r['depth'], r['features']), []).append(tag)
+        finite = [r['margin'] for r in self.rows
+                  if isinstance(r['margin'], (int, float)) and math.isfinite(r['margin'])]
+        max_margin = max(finite, default=0) or 1
+
+        def _finite(v):
+            return isinstance(v, (int, float)) and math.isfinite(v)
+
+        for i, r in enumerate(self.rows, start=1):
+            tags = pick_of.get((r['recipe'], r['step'], r['depth'], r['features']), [])
+            bgrow = CARD2 if tags else CARD
+            vals = (r['recipe'], r['step'], r['depth'], r['features'], f'{r["recall"]} %',
+                    f'{r["min_pos"]:.1f}', f'{r["max_confuser"]:.1f}', None, f'{r["gate"]:.1f}',
+                    f'{r["time_ms_med"]:.1f}', None)
+            for c in range(len(heads)):
+                if c == 7:
+                    cell = tk.Frame(self.cfg_rows, bg=bgrow)
+                    cell.grid(row=i, column=c, sticky='w', padx=6, pady=2)
+                    bar = tk.Canvas(cell, width=96, height=14, bg=bgrow, highlightthickness=0)
+                    frac = (r['margin'] / max_margin) if _finite(r['margin']) else 0
+                    frac = max(0.0, min(1.0, frac))
+                    bar.create_rectangle(0, 5, 96, 9, fill=BORDER, outline='')
+                    col = GOLD if 'best' in tags else (OK if 'safest' in tags else (ACCENT if 'fastest' in tags else MUTED))
+                    bar.create_rectangle(0, 5, max(2, int(96 * frac)), 9, fill=col, outline='')
+                    bar.pack(side='left')
+                    tk.Label(cell, text=f'{r["margin"]:.1f}', bg=bgrow, fg=TEXT,
+                             font=FONT_SM).pack(side='left', padx=(6, 0))
+                elif c == 10:
+                    if tags:
+                        tcol = GOLD if 'best' in tags else (OK if 'safest' in tags else ACCENT)
+                        tk.Label(self.cfg_rows, text=' · '.join(tags), bg=bgrow, fg=tcol,
+                                 font=FONT_BOLD, anchor='w').grid(row=i, column=c, sticky='w', padx=6, pady=2)
+                else:
+                    tk.Label(self.cfg_rows, text=str(vals[c]), bg=bgrow, fg=TEXT,
+                             font=FONT_SM, anchor='w').grid(row=i, column=c, sticky='w', padx=6, pady=2)
+
+    # -- verification ---------------------------------------------------------
+    def verify_pick(self, tag):
+        if self.running or self.verifying or not self.picks or tag not in self.picks:
+            return
+        r = self.picks[tag]
+        for t, card in self.cards.items():
+            card.selected = (t == tag)
+            card.redraw()
+        self.verifying = True
+        self._vtoken = getattr(self, '_vtoken', 0) + 1
+        tok = self._vtoken
+        self.ver_which = tag
+        self.set_status(f'verifying the {tag} config…', 'info')
+        self.ver_summary.config(text=f'verifying the {tag} config on your images…', fg=MUTED)
+        pos = [(os.path.basename(p), self.mats[p]) for p in self.g_pos.paths()]
+        neg = [(os.path.basename(p), self.mats[p]) for p in self.g_neg.paths()]
+        threading.Thread(target=self._verify_worker, args=(tok, r, pos, neg), daemon=True).start()
+
+    def _verify_worker(self, tok, r, pos, neg):
+        try:
+            pr, nr, ov = verify_config(r, r['gate'], self.tpl, self.src, self.roi, pos, neg, self.gt)
+            self.q.put(('verify_done', (tok, pr, nr, ov)))
+        except Exception as e:
+            self.q.put(('verify_error', (tok, str(e))))
+
+    def _on_verify_done(self, tok, pr, nr, ov):
+        if tok != getattr(self, '_vtoken', None):
+            return                              # stale result from an older run
+        self.verifying = False
+        self.verify_pos, self.verify_neg, self.overlay_entries = pr, nr, ov
+        self.fill_ver_table()
+        ok_n = sum(1 for v in pr if v['ok'])
+        clean_neg = all(v['n_above'] == 0 for v in nr)
+        extras = sum(v['extras'] for v in pr)
+        parts = [f'{self.ver_which} config: {ok_n}/{len(pr)} images match GT above the gate']
+        if pr:
+            parts.append(f'{extras} extra detections')
+        parts.append(f'negatives: max {max((v["score"] for v in nr), default=0):.1f}, '
+                     f'{sum(v["n_above"] for v in nr)} above gate' if nr
+                     else 'no negatives given (FP risk unmeasured)')
+        self.ver_summary.config(text=' · '.join(parts),
+                                fg=OK if ok_n == len(pr) and clean_neg else WARN)
+        self.set_status(f'verified: {ok_n}/{len(pr)} above gate',
+                        'ok' if (ok_n == len(pr) and clean_neg) else 'warn')
+
+    def fill_ver_table(self):
+        for w in self.ver_rows.winfo_children():
+            w.destroy()
+        if not self.verify_pos and not self.verify_neg:
+            return
+        heads = ('image', 'score', 'Δ pos px', 'Δ angle°', 'extra', 'ms', 'status')
+        for c, h in enumerate(heads):
+            tk.Label(self.ver_rows, text=h, bg=CARD, fg=MUTED, font=('Segoe UI', 8),
+                     anchor='w').grid(row=0, column=c, sticky='w', padx=4, pady=(0, 4))
+        for i, v in enumerate(self.verify_pos, start=1):
+            vals = (v['name'], f'{v["score"]:.1f}',
+                    f'{v["dxy"]:.2f}' if v['dxy'] is not None else '—',
+                    f'{v["dang"]:.2f}' if v['dang'] is not None else '—',
+                    str(v['extras']), f'{v["ms"]:.1f}')
+            for c, val in enumerate(vals):
+                tk.Label(self.ver_rows, text=val, bg=CARD, fg=TEXT, font=FONT_SM,
+                         anchor='w').grid(row=i, column=c, sticky='w', padx=4, pady=1)
+            tk.Label(self.ver_rows, text='PASS' if v['ok'] else 'FAIL', bg=CARD,
+                     fg=OK if v['ok'] else ERR, font=FONT_BOLD).grid(row=i, column=6, sticky='w', padx=4)
+        if self.verify_neg:
+            r0 = len(self.verify_pos) + 2
+            tk.Label(self.ver_rows, text='negatives', bg=CARD, fg=NEG, font=FONT_BOLD).grid(
+                row=r0, column=0, sticky='w', padx=4, pady=(8, 2))
+            for j, v in enumerate(self.verify_neg, start=r0 + 1):
+                vals = (v['name'], f'{v["score"]:.1f}', '—', '—', str(v['n_above']), f'{v["ms"]:.1f}')
+                for c, val in enumerate(vals):
+                    tk.Label(self.ver_rows, text=val, bg=CARD, fg=TEXT, font=FONT_SM,
+                             anchor='w').grid(row=j, column=c, sticky='w', padx=4, pady=1)
+                tk.Label(self.ver_rows, text='OK' if v['n_above'] == 0 else 'FP', bg=CARD,
+                         fg=OK if v['n_above'] == 0 else ERR, font=FONT_BOLD).grid(
+                    row=j, column=6, sticky='w', padx=4)
+
+    def open_overlays(self):
+        if not self.overlay_entries:
+            messagebox.showinfo('Tuner', 'run Tune first — overlays appear after verification')
+            return
+        OverlayViewer(self.root, self.overlay_entries)
+
+    # ------------------------------------------------------------------ queue
+    def _poll(self):
         try:
             while True:
                 try:
@@ -446,50 +1376,36 @@ class TunerApp:
                 except queue.Empty:
                     break
                 if not (isinstance(msg, tuple) and len(msg) == 2):
-                    self.log_line('(discarded malformed queue message)')
                     continue
                 kind, payload = msg
                 if kind == 'log':
                     self.log_line(payload)
+                elif kind == 'progress':
+                    self.progress_done += 1
+                    self.progress.config(value=self.progress_done)
+                    self.set_status(f'tuning… {self.progress_done}/{self.progress_total}', 'info')
                 elif kind == 'error':
-                    self.finish_tune()
+                    self.running = False
+                    self.tune_btn.config(state='normal')
                     self.log_line(f'ERROR: {payload}')
+                    self.set_status(f'error: {payload}', 'err')
                     messagebox.showerror('Tuner', payload)
                 elif kind == 'done':
-                    rows, picks = payload
-                    self.fill_tree(rows, picks)
-                    self.finish_tune()
-                    self.status.config(text='done - setup files written to the workdir' if picks else 'done - no qualifying config')
-        except queue.Empty:
-            pass
-        self.root.after(120, self.poll)
-
-    def finish_tune(self):
-        self.running = False
-        self.tune_btn.config(state='normal')
-
-    def fill_tree(self, rows, picks):
-        self.tree.delete(*self.tree.get_children())
-        pick_labels = {}
-        if picks:
-            for tag, r in picks.items():
-                key = (r['recipe'], r['step'], r['depth'], r['features'])
-                pick_labels.setdefault(key, []).append(tag)
-        for r in rows:
-            key = (r['recipe'], r['step'], r['depth'], r['features'])
-            label = ', '.join(pick_labels.get(key, []))
-            self.tree.insert('', 'end', values=(r['recipe'], r['step'], r['depth'], r['features'], r['recall'],
-                                                r['min_pos'], r['max_confuser'], r['margin'], r['gate'],
-                                                r['time_ms_med'], label),
-                             tags=('pick',) if label else ())
+                    self._on_done(*payload)
+                elif kind == 'verify_done':
+                    self._on_verify_done(*payload)
+                elif kind == 'verify_error':
+                    tok, msg = payload
+                    if tok == getattr(self, '_vtoken', None):
+                        self.verifying = False
+                        self.log_line(f'VERIFY ERROR: {msg}')
+                        self.ver_summary.config(text=f'verification failed: {msg}', fg=ERR)
+                        self.set_status(f'verification failed: {msg}', 'err')
+        except Exception as e:      # never let the poll loop die silently
+            self.log_line(f'poll error: {e}')
+        self.root.after(100, self._poll)
 
     # ------------------------------------------------------------------ misc
-    def log_line(self, s):
-        self.log.config(state='normal')
-        self.log.insert('end', s + '\n')
-        self.log.see('end')
-        self.log.config(state='disabled')
-
     def open_wd(self):
         if self.wd() and os.path.isdir(self.wd()):
             os.startfile(self.wd())
@@ -504,13 +1420,9 @@ class TunerApp:
 
 def main():
     root = tk.Tk()
-    try:
-        style = ttk.Style(root)
-        if 'vista' in style.theme_names():
-            style.theme_use('vista')
-    except tk.TclError:
-        pass
-    TunerApp(root, sys.argv[1] if len(sys.argv) > 1 else None)
+    app = TunerApp(root)
+    if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]):
+        app.set_workdir(sys.argv[1])
     root.mainloop()
 
 

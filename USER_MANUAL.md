@@ -757,8 +757,17 @@ At machine setup you usually have a handful of example frames, not a tuned
 config. `docs/review/tools/tuner.py` sweeps the meaningful knobs on *your*
 images and writes a ready-to-load setup file. A graphical front end
 (`docs/review/tools/tuner_gui.py`, plain tkinter — run `python tuner_gui.py
-[workdir]`) does the same with drag-and-drop image grouping, a crop tool and
-a results table instead of the console. CLI flow:
+[workdir]`) drives the same engine in three steps: **Images** (add frames,
+drag them between All / Positives / Negatives; GT crosshairs + scores appear
+on the thumbnails once `gt.json` exists), **Template** (double-click an
+image for a rubber-band crop with live size readout; the page shows the ROI
+in green and the 12 px context band trained into the model in orange) and
+**Tune & verify** (Tune / F5 runs the sweep in a worker thread; SAFEST /
+FASTEST / BEST cards and the grid table show gate, margin, recall and time;
+the best config is verified automatically on every example image — score,
+dpos/dangle vs GT, extra detections, negative hits — with a full-frame
+overlay viewer). Grouping is written back to `images\pos|neg` before each
+run, so GUI and CLI share workdirs. CLI flow:
 
 ```
 1. make a workdir; copy example frames (part present) into images\pos\,
