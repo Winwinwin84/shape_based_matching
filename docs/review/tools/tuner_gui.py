@@ -1137,12 +1137,15 @@ class TunerApp:
             c.pack(side='left', padx=(0, 10))
             self.cards[tag] = c
 
-        tbl_head = tk.Frame(inner, bg=BG)
-        tbl_head.pack(fill='x', pady=(4, 4))
-        tk.Label(tbl_head, text='CONFIG TABLE', bg=BG, fg=MUTED,
-                 font=('Segoe UI', 8)).pack(side='left')
-        ttk.Button(tbl_head, text='Save config as…',
+        # under the cards, right edge aligned with the BEST card's right edge
+        save_row = tk.Frame(inner, bg=BG, width=3 * 308 + 2 * 10, height=28)
+        save_row.pack(anchor='w', pady=(2, 6))
+        save_row.pack_propagate(False)
+        ttk.Button(save_row, text='Save config as…',
                    command=self.save_config_as).pack(side='right')
+
+        tk.Label(inner, text='CONFIG TABLE', bg=BG, fg=MUTED,
+                 font=('Segoe UI', 8)).pack(anchor='w', pady=(4, 4))
         self.cfg_table = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         self.cfg_table.pack(fill='x')
         self.cfg_rows = tk.Frame(self.cfg_table, bg=CARD)
