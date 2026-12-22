@@ -1204,10 +1204,10 @@ class TunerApp:
         footer = tk.Frame(page, bg=BG)
         footer.pack(side='bottom', fill='x')
         save_row = tk.Frame(footer, bg=BG, width=3 * 308 + 2 * 10, height=34)
-        save_row.pack(anchor='w', pady=(2, 6))
+        save_row.pack(anchor='w', pady=(2, 0))
         save_row.pack_propagate(False)
         ttk.Button(save_row, text='Save config as…',
-                   command=self.save_config_as).pack(side='right')
+                   command=self.save_config_as).pack(side='right', anchor='se')
         sf = ScrollFrame(page, bg=BG)
         sf.pack(side='top', fill='both', expand=True)
         page.canvas = sf.canvas          # keep the scroll accessor
