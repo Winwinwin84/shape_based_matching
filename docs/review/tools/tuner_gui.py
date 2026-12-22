@@ -993,7 +993,7 @@ class TunerApp:
         st.configure('TRadiobutton', background=BG, foreground=TEXT, focuscolor=BG)
         st.map('TRadiobutton', background=[('active', BG)])
         st.configure('TScrollbar', background=CARD2, troughcolor=PANEL, bordercolor=PANEL,
-                     arrowcolor=MUTED, gripcount=0)
+                     lightcolor=CARD2, darkcolor=CARD2, arrowcolor=MUTED, gripcount=0)
         st.configure('TProgressbar', troughcolor=CARD, background=ACCENT, bordercolor=CARD,
                      lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
 
@@ -1127,8 +1127,20 @@ class TunerApp:
         self.pages['template'] = page
 
     def _page_results(self):
-        page = ScrollFrame(self.content, bg=BG)
-        inner = page.inner
+        page = tk.Frame(self.content, bg=BG)
+        # fixed footer: Save button at the page's bottom right, its right edge
+        # aligned with the BEST card's right edge (3 cards of 308 + 2 gaps of 10)
+        footer = tk.Frame(page, bg=BG)
+        footer.pack(side='bottom', fill='x')
+        save_row = tk.Frame(footer, bg=BG, width=3 * 308 + 2 * 10, height=34)
+        save_row.pack(anchor='w', pady=(2, 6))
+        save_row.pack_propagate(False)
+        ttk.Button(save_row, text='Save config as…',
+                   command=self.save_config_as).pack(side='right')
+        sf = ScrollFrame(page, bg=BG)
+        sf.pack(side='top', fill='both', expand=True)
+        page.canvas = sf.canvas          # keep the scroll accessor
+        inner = sf.inner
         picks_row = tk.Frame(inner, bg=BG)
         picks_row.pack(fill='x', pady=(0, 10))
         self.cards = {}
@@ -1136,13 +1148,6 @@ class TunerApp:
             c = PickCard(picks_row, self, tag, color)
             c.pack(side='left', padx=(0, 10))
             self.cards[tag] = c
-
-        # under the cards, right edge aligned with the BEST card's right edge
-        save_row = tk.Frame(inner, bg=BG, width=3 * 308 + 2 * 10, height=28)
-        save_row.pack(anchor='w', pady=(2, 6))
-        save_row.pack_propagate(False)
-        ttk.Button(save_row, text='Save config as…',
-                   command=self.save_config_as).pack(side='right')
 
         tk.Label(inner, text='CONFIG TABLE', bg=BG, fg=MUTED,
                  font=('Segoe UI', 8)).pack(anchor='w', pady=(4, 4))
