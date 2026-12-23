@@ -1185,18 +1185,18 @@ class TunerApp:
         if self.logo_img is not None:
             tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 3))
         # The three brand lines are placed (not packed) inside a frame sized from
-        # the font metrics, so the line spacing can be tighter than the fonts'
-        # natural leading: each line is pulled up by about half the visible gap
-        # its own leading leaves (measured - more than this and the descending
-        # p of "Bitmap" / g of "Matching" collide with the line below).
-        # pack_propagate(False) + an explicit size keeps the frame from
-        # collapsing, which is what made the lines vanish once before.
+        # the font metrics, so the line spacing is set from the measured gaps:
+        # the 4th field pulls a line up (negative = push down) relative to the
+        # previous line's natural leading. Values below give ~1.5x the gaps of
+        # the tight 2/3 setting (measured on screenshots: 7.2 -> 10.8 px and
+        # 5.6 -> 8.4 px). pack_propagate(False) + an explicit size keeps the
+        # frame from collapsing, which is what made the lines vanish once before.
         f_big = tkfont.Font(family='Segoe UI Semibold', size=16)
         f_mid = tkfont.Font(family='Segoe UI Semibold', size=11)
         f_sm = tkfont.Font(family='Segoe UI Semibold', size=10)
         self._brand_fonts = (f_big, f_mid, f_sm)
-        lines = (('Bitmap', f_big, ACCENT, 0), ('Pattern Matching', f_mid, ACCENT, 2),
-                 ('Sweep Tuner', f_sm, TEXT, 3))
+        lines = (('Bitmap', f_big, ACCENT, 0), ('Pattern Matching', f_mid, ACCENT, -2),
+                 ('Sweep Tuner', f_sm, TEXT, 0))
         w = max(f.measure(t) for t, f, _, _ in lines)
         ys, y = [], 0
         for i, (_, f, _, pull) in enumerate(lines):
