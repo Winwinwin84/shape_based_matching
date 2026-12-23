@@ -122,7 +122,7 @@ def thumb_photo(mat, gt=None, maxdim=THUMB):
     return png_photo(m)
 
 
-LOGO_FILE = 'bitmap_engineering_logo.png'
+LOGO_FILE = 'bitmap_logo.png'
 
 
 def logo_file():
@@ -1174,19 +1174,20 @@ class TunerApp:
         side = tk.Frame(body, bg=PANEL, width=218)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
-        # the wordmark is dark and the grid holds a white cell, so the logo sits
-        # on a white chip — that is how it renders on any background/theme
-        self.logo_img = logo_photo(176)
+        # square grid logo (transparent) beside the brand text
+        head = tk.Frame(side, bg=PANEL)
+        head.pack(anchor='w', padx=12, pady=(12, 18))
+        self.logo_img = logo_photo(64)
         if self.logo_img is not None:
-            chip = tk.Frame(side, bg='#ffffff', highlightbackground=BORDER, highlightthickness=1)
-            chip.pack(anchor='w', padx=12, pady=(12, 0))
-            tk.Label(chip, image=self.logo_img, bg='#ffffff', bd=0).pack(padx=8, pady=6)
-        tk.Label(side, text='Bitmap', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 16)).pack(anchor='w', padx=16, pady=(10, 0))
-        tk.Label(side, text='Pattern Matching', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16)
-        tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT,
-                 font=('Segoe UI Semibold', 10)).pack(anchor='w', padx=16, pady=(0, 18))
+            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(2, 10))
+        txt = tk.Frame(head, bg=PANEL)
+        txt.pack(side='left')
+        tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 16)).pack(anchor='w')
+        tk.Label(txt, text='Pattern Matching', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 11)).pack(anchor='w')
+        tk.Label(txt, text='Sweep Tuner', bg=PANEL, fg=TEXT,
+                 font=('Segoe UI Semibold', 10)).pack(anchor='w')
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
