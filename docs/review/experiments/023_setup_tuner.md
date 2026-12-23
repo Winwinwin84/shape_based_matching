@@ -272,3 +272,44 @@ bundled (`sys._MEIPASS`) -> next to the exe -> `SHM_DLL` env -> next to the
 script -> repo build folder (dev default unchanged, CLI re-verified).
 Verified: exe launched with the F435 workdir, window renders (PrintWindow
 capture), workdir + template load, theme toggle and Save button present.
+
+**Addendum 8 (same day): template constraints — angle range + target match
+qty.** Owner asked to set constraints on the Template tab (min/max angle,
+target match qty) and have them validate the positive and negative images.
+Added:
+
+- `constraints.json` in the workdir (`min_angle`, `max_angle`, `target_qty`;
+  defaults 0..360 deg, 1), edited in a **CONSTRAINTS · sweep + validation** box
+  on the Template page, persisted on edit/Tune, reloaded with the workdir and
+  kept across the theme toggle. `tuner.parse_constraints` rejects non-numbers,
+  max < min, span > 360 deg and qty outside 1..16; CLI `--min-angle`,
+  `--max-angle`, `--qty` override and persist the same file, no flags reuse it.
+- `train()`, `run_tuning(..., constraints=)` and `write_setup()` now use
+  `angle_start = min_angle`, `angle_extent = max_angle - min_angle` (0 = single
+  angle) for the pseudo-GT reference, every grid config and pick re-timing; the
+  setup yml carries the same two keys (default 0 / 360, identical lines), so
+  `shm_setup` reproduces the restricted model.
+- `target_qty`: a positive must have exactly `target_qty` detections at/above
+  the gate with one near GT; negatives still require 0. The sweep treats the
+  `target_qty` best detections per positive as true (near-GT instance plus the
+  highest-scoring detections outside the GT window) so they enter `min_pos`;
+  the rest are confusers. With qty = 1 this is exactly the previous rule.
+  Verification table/overlays now show `matches n / qty`; PASS = near-GT +
+  exact count.
+- No-negatives sweep: in-frame confuser scores are collected during the first
+  positive find pass instead of a second pass (the duplicate find loop is
+  gone).
+
+Verification (same machine/session, F435 copy = 5 pos + 2 neg, DLL untouched;
+temporary scripts + screenshots, not committed):
+
+| check | result |
+|---|---|
+| default (0..360, qty 1) | 8/8 report rows identical in recall / n_found / min_pos / max_confuser / margin / gate to the previous report.csv; setup yml angle lines unchanged (`0` / `360`); best context step2 d3 18.4 ms thr 0, 8.0 ms at gate; full-circle step2 = 180 templates |
+| angle -20..20 deg, qty 1 | 21 templates; recall 100% on all 8 rows; best context step2 d3 gate 66.5, margin 55.9, 8.9 ms thr 0 / 5.9 ms at gate; `shm_setup` loaded the exported yml (gate 66.5) and found 5/5 positives in 6-14 ms |
+| angle 30..60 deg (part at ~0 deg) | recall 0%, no qualifying config — the constraint is enforced as a validation failure |
+| invalid constraints | max < min, qty 0, span > 360 rejected; GUI edit to 50..10 left constraints.json unchanged and set a warn status |
+| qty 2 on single-part frames | sweep re-calibrates gate 42.0 (2nd score ~46.4 assumed true); verification at qty 2 / gate 66.5: 1/2 matches, count-mismatch FAIL on 5/5; gate 30: 3-6 above, FAIL; shifted GT: FAIL only on that image |
+| qty 2 on doubled frames (two copies of each F435 frame side by side, template cropped from the left copy) | sweep best context gate 68.0, margin 51.3; verification 5/5 PASS with 2/2 matches, negatives 0 above; the GT taken from the right instance still matched (0.00 px) |
+| no-negatives sweep | 1.84 s without negatives vs 2.47 s with them on the F435 copy (duplicate find pass removed; previously the no-negative case ran ~2x) |
+| GUI smoke | set_workdir loads -20..20 / 1; edit saves + invalidates picks; Tune auto-verifies 5/5 PASS + 2 negatives clean; constraints survive the light/dark toggle; screenshots reviewed (template page dark + light, results table with `matches` column) |

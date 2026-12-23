@@ -37,10 +37,18 @@ Suggestions among configs with recall == 100% and margin >= 3:
   fastest = min median time
   best    = max margin among configs within 1.25x the fastest time
 
+Template constraints (GUI Template page / <workdir>\constraints.json):
+  min_angle..max_angle  only this angle range is trained and searched
+                        (angle_start / angle_extent in the setup files)
+  target_qty            matches expected above the gate on every positive
+                        image; negatives expect 0. The sweep counts the
+                        target_qty best instances per positive as true (one
+                        of them inside the GT window) and verifies the count.
+
 Outputs: report.csv, setup_safest.yml / setup_fastest.yml / setup_best.yml
 (shm_setup format). Grid: recipe (context if source.png exists, else tight)
 x angle_step {1,2} x pyramid_depth {2,3}; refine 2 + float ICP + corr fixed
-(accuracy knobs, not recall knobs). --grid full adds num_features {64,192}.
+(accuracy knobs, not recall knobs). --grid full adds num_features {64,128,192}.
 """
 import argparse, ctypes, csv, json, math, os, statistics, sys, time
 import numpy as np, cv2
@@ -66,6 +74,54 @@ def _dll_path():
 DLL = _dll_path()
 POS_TOL, ANG_TOL = 15.0, 10.0
 CTX_PAD = 12
+M = 16                      # find() returns at most this many candidates
+DEFAULT_CONSTRAINTS = {'min_angle': 0.0, 'max_angle': 360.0, 'target_qty': 1}
+CONSTRAINTS_FILE = 'constraints.json'
+
+
+class SetupError(RuntimeError):
+    """User-fixable setup problem (missing template, no images, bad crop)."""
+
+
+def parse_constraints(min_angle, max_angle, target_qty):
+    """Validate the template constraints: angle range (deg, min <= max, span
+    <= 360; min == max = single angle) and target match qty (1..M matches
+    expected above the gate on every positive image). Accepts strings."""
+    try:
+        mn, mx, qf = float(min_angle), float(max_angle), float(target_qty)
+    except (TypeError, ValueError):
+        raise SetupError('constraints: min angle, max angle and target qty must be numbers')
+    if not (math.isfinite(mn) and math.isfinite(mx) and math.isfinite(qf)):
+        raise SetupError('constraints: min angle, max angle and target qty must be finite')
+    if mx < mn:
+        raise SetupError(f'constraints: max angle ({mx:g}) is below min angle ({mn:g})')
+    if mx - mn > 360.0:
+        raise SetupError('constraints: angle range cannot exceed 360 deg')
+    if abs(qf - round(qf)) > 1e-9 or not (1 <= int(round(qf)) <= M):
+        raise SetupError(f'constraints: target match qty must be an integer in 1..{M}')
+    return {'min_angle': mn, 'max_angle': mx, 'target_qty': int(round(qf))}
+
+
+def load_constraints(wd):
+    """Read <wd>/constraints.json; defaults 0..360 deg, 1 match per positive."""
+    p = os.path.join(wd, CONSTRAINTS_FILE)
+    if os.path.exists(p):
+        try:
+            c = json.load(open(p))
+        except Exception as e:
+            raise SetupError(f'constraints.json is unreadable: {e}')
+        return parse_constraints(c.get('min_angle', 0.0), c.get('max_angle', 360.0),
+                                 c.get('target_qty', 1))
+    return parse_constraints(DEFAULT_CONSTRAINTS['min_angle'], DEFAULT_CONSTRAINTS['max_angle'],
+                             DEFAULT_CONSTRAINTS['target_qty'])
+
+
+def save_constraints(wd, c):
+    c = parse_constraints(c.get('min_angle', 0.0), c.get('max_angle', 360.0),
+                          c.get('target_qty', 1))
+    with open(os.path.join(wd, CONSTRAINTS_FILE), 'w') as f:
+        json.dump(c, f, indent=1)
+    return c
 
 shm = ctypes.WinDLL(DLL)
 u8p = ctypes.POINTER(ctypes.c_uint8); i32 = ctypes.POINTER(ctypes.c_int32); f64 = ctypes.POINTER(ctypes.c_double)
@@ -91,10 +147,6 @@ def candiff(a):
     a = a % 360.0
     return min(a, 360.0 - a)
 
-class SetupError(RuntimeError):
-    """User-fixable setup problem (missing template, no images, bad crop)."""
-
-M = 16
 def find(h, img, cls, min_score=0.0):
     xs = (ctypes.c_double * M)(); ys = (ctypes.c_double * M)(); an = (ctypes.c_double * M)()
     sc = (ctypes.c_double * M)(); sco = (ctypes.c_double * M)(); n = ctypes.c_int32(0)
@@ -110,12 +162,13 @@ def train(h, cfg, tpl, src, roi):
     shm.shm_set_config(h, cfg['depth']); shm.shm_set_refine(h, 2)
     shm.shm_set_max_candidates(h, 16); shm.shm_set_icp_float_points(h, 1); shm.shm_set_icp_corr(h, 1)
     step = cfg['step']; nf = cfg.get('features', 128)
+    astart = cfg.get('angle_start', 0.0); aextent = cfg.get('angle_extent', 360.0)
     if cfg['recipe'] == 'context':
         rc = shm.shm_add_template_roi(h, arr(src), src.shape[1], src.shape[0], src.strides[0],
-                                      *roi, CTX_PAD, 0.0, 360.0, step, 0.0, 0.0, 0.0, nf, b'C')
+                                      *roi, CTX_PAD, astart, aextent, step, 0.0, 0.0, 0.0, nf, b'C')
     else:
         rc = shm.shm_add_template(h, arr(tpl), tpl.shape[1], tpl.shape[0], tpl.strides[0], None,
-                                  0.0, 360.0, step, 0.0, 0.0, 0.0, nf, b'C')
+                                  astart, aextent, step, 0.0, 0.0, 0.0, nf, b'C')
     if rc != 0:
         raise RuntimeError(f"train failed ({cfg}): {shm.shm_last_error().decode()}")
 
@@ -191,10 +244,12 @@ def glob_images(d):
     return sorted(os.path.join(d, f) for f in os.listdir(d)
                   if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')))
 
-def run_tuning(wd, grid='quick', cls=None, log=print):
+def run_tuning(wd, grid='quick', cls=None, log=print, constraints=None):
     """Full sweep + evaluation + setup files. log(str) receives every report
-    line (CLI: print; GUI: queue). Returns (rows, picks); picks is None when
-    no config qualified. Raises SetupError for user-fixable problems."""
+    line (CLI: print; GUI: queue). constraints = {'min_angle', 'max_angle',
+    'target_qty'} (None = read <wd>/constraints.json, else defaults
+    0..360 deg and 1 match per positive). Returns (rows, picks); picks is None
+    when no config qualified. Raises SetupError for user-fixable problems."""
     wd = os.path.abspath(wd)
     tpl_p = os.path.join(wd, 'template.png')
     if not os.path.exists(tpl_p):
@@ -206,6 +261,16 @@ def run_tuning(wd, grid='quick', cls=None, log=print):
         src = cv2.imread(os.path.join(wd, 'source.png'), cv2.IMREAD_GRAYSCALE)
         roi = json.load(open(rp))['roi']
 
+    if constraints is None:
+        cons = load_constraints(wd)
+    else:
+        cons = parse_constraints(constraints.get('min_angle', 0.0),
+                                 constraints.get('max_angle', 360.0),
+                                 constraints.get('target_qty', 1))
+    astart = cons['min_angle']
+    aextent = cons['max_angle'] - astart       # 0 = single angle (min == max)
+    qty = cons['target_qty']
+
     pos_f, neg_f = glob_images(os.path.join(wd, 'images', 'pos')), glob_images(os.path.join(wd, 'images', 'neg'))
     if not pos_f:
         raise SetupError('no positive images in images\\pos')
@@ -213,13 +278,16 @@ def run_tuning(wd, grid='quick', cls=None, log=print):
     neg = [(os.path.basename(p), cv2.imread(p, cv2.IMREAD_GRAYSCALE)) for p in neg_f]
     log(f'positives={len(pos)} negatives={len(neg)} template={tpl.shape[1]}x{tpl.shape[0]} '
         f'context={"yes" if src is not None else "no"}')
+    log(f'constraints: angle {astart:g}..{cons["max_angle"]:g} deg (extent {aextent:g}), '
+        f'target qty {qty} per positive; negatives expect 0')
 
     # ---- pseudo-GT: reference model, top match per positive (gt.json editable) --
     gt_p = os.path.join(wd, 'gt.json')
     if os.path.exists(gt_p):
         gt = json.load(open(gt_p))
     else:
-        ref = {'recipe': 'context' if src is not None else 'tight', 'step': 1, 'depth': 2}
+        ref = {'recipe': 'context' if src is not None else 'tight', 'step': 1, 'depth': 2,
+               'angle_start': astart, 'angle_extent': aextent}
         h = shm.shm_create(); train(h, ref, tpl, src, roi)
         gt = {}
         for name, img in pos:
@@ -243,33 +311,48 @@ def run_tuning(wd, grid='quick', cls=None, log=print):
         for step in (1, 2):
             for depth in (2, 3):
                 for nf in feats:
-                    grid_cfg.append({'recipe': recipe, 'step': step, 'depth': depth, 'features': nf})
+                    grid_cfg.append({'recipe': recipe, 'step': step, 'depth': depth,
+                                     'features': nf, 'angle_start': astart,
+                                     'angle_extent': aextent, 'target_qty': qty})
     rows = []
     for cfg in grid_cfg:
         h = shm.shm_create(); train(h, cfg, tpl, src, roi)
-        pos_scores, times, recall = [], [], 0
+        pos_scores, times, recall, in_frame_conf = [], [], 0, []
         for name, img in pos:
             dets, dt = find(h, img, b'C')
             times.append(dt)
             g = gt.get(name)
-            near = [d for d in dets if g and math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL
-                    and candiff(d[2] - g[2]) <= ANG_TOL] if g else []
-            if near:
+            if g:
+                near = [d for d in dets if math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL
+                        and candiff(d[2] - g[2]) <= ANG_TOL]
+                outside = [d for d in dets if not (math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL)]
+            else:
+                near, outside = [], list(dets)
+            # target qty: the near-GT instances plus the highest-scoring others
+            # are the expected true instances; the rest are in-frame confusers.
+            # With qty == 1 this is exactly the previous rule (all outside the
+            # GT window are confusers).
+            if near and len(dets) >= qty:
                 recall += 1
-                pos_scores.append(max(d[3] for d in near))
+                need = max(0, qty - len(near))
+                assumed = outside[:need]
+                conf = outside[need:]
+                sc = max(d[3] for d in near)
+                if need:
+                    sc = min(sc, min(d[3] for d in assumed))
+                pos_scores.append(sc)
+            else:
+                conf = outside
+            in_frame_conf.append(max((d[3] for d in conf), default=0.0))
         neg_scores = []
         for name, img in neg:
             dets, dt = find(h, img, b'C')
             times.append(dt)
             neg_scores.append(max((d[3] for d in dets), default=0.0))
         conf_note = 'negatives'
-        if not neg:  # no negatives: confusers inside the positive frames (outside GT window)
+        if not neg:  # no negatives: confusers inside the positive frames (outside the expected set)
             conf_note = 'in-frame confusers (no negatives given - FP risk unmeasured)'
-            for name, img in pos:
-                dets, _ = find(h, img, b'C')
-                g = gt.get(name)
-                outside = [d[3] for d in dets if not (g and math.hypot(d[0] - g[0], d[1] - g[1]) <= POS_TOL)]
-                neg_scores.append(max(outside, default=0.0))
+            neg_scores = in_frame_conf
         min_pos = min(pos_scores) if pos_scores else float('nan')
         max_neg = max(neg_scores) if neg_scores else 0.0
         margin = min_pos - max_neg if pos_scores else float('nan')
@@ -333,7 +416,9 @@ def write_setup(wd, cls, tag, r, use_ctx, out=None):
                   'roi: [%d, %d, %d, %d]' % tuple(json.load(open(os.path.join(wd, 'roi.txt')))['roi']),
                   f'context_pad: {CTX_PAD}']
     lines += ['template: template.png',
-              'angle_start: 0', 'angle_extent: 360', f'angle_step: {r["step"]}',
+              f'angle_start: {r.get("angle_start", 0.0):g}',
+              f'angle_extent: {r.get("angle_extent", 360.0):g}',
+              f'angle_step: {r["step"]}',
               'scale_min: 0', 'scale_max: 0', 'scale_step: 0', f'num_features: {r["features"]}',
               f'min_score: {r["gate"]}', 'settings:']
     lines += [f'  pyramid_depth: {r["depth"]}', '  refine: 2', '  icp_float_points: 1', '  icp_corr: 1',
@@ -349,6 +434,9 @@ def main():
     ap.add_argument('--crop', action='store_true', help='interactive template crop from the first positive image')
     ap.add_argument('--grid', choices=['quick', 'full'], default='quick')
     ap.add_argument('--class', dest='cls', default=None, help='class_id for the setup files (default: workdir name)')
+    ap.add_argument('--min-angle', type=float, default=None, help='min trained/searched angle in deg (default: constraints.json or 0)')
+    ap.add_argument('--max-angle', type=float, default=None, help='max trained/searched angle in deg (default: constraints.json or 360)')
+    ap.add_argument('--qty', type=int, default=None, help='matches expected per positive image, 1..16 (default: constraints.json or 1)')
     a = ap.parse_args()
     wd = os.path.abspath(a.workdir)
 
@@ -356,7 +444,19 @@ def main():
         crop_flow(wd)
         return
     try:
-        _, picks = run_tuning(wd, a.grid, a.cls)
+        flags = a.min_angle is not None or a.max_angle is not None or a.qty is not None
+        try:
+            cons = load_constraints(wd)
+        except SetupError:
+            if not flags:
+                raise
+            cons = parse_constraints(0.0, 360.0, 1)
+        if flags:
+            cons = parse_constraints(a.min_angle if a.min_angle is not None else cons['min_angle'],
+                                     a.max_angle if a.max_angle is not None else cons['max_angle'],
+                                     a.qty if a.qty is not None else cons['target_qty'])
+            save_constraints(wd, cons)
+        _, picks = run_tuning(wd, a.grid, a.cls, constraints=cons)
     except SetupError as e:
         sys.exit(str(e))
 

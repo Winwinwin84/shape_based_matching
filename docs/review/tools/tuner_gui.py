@@ -153,7 +153,11 @@ def draw_pose(img, x, y, ang, tw, th, color, label=None, arrow_len=0.0, thicknes
 # --------------------------------------------------------------------------- engine: verify
 def verify_config(cfg, gate, tpl, src, roi, pos, neg, gt):
     """Train cfg, score every example image at the calibrated gate.
+    cfg carries the sweep constraints: angle_start/angle_extent are trained
+    into the model; target_qty (default 1) is the number of matches expected
+    above the gate on every positive image (negatives expect 0).
     Returns (pos_rows, neg_rows, overlays)."""
+    qty = int(cfg.get('target_qty', 1))
     h = tuner.shm.shm_create()
     try:
         tuner.train(h, cfg, tpl, src, roi)
@@ -164,23 +168,29 @@ def verify_config(cfg, gate, tpl, src, roi, pos, neg, gt):
             above = [d for d in dets if d[3] >= gate]
             top = above[0] if above else (dets[0] if dets else None)
             g = gt.get(name)
-            dxy = math.hypot(top[0] - g[0], top[1] - g[1]) if (top and g) else None
-            dang = tuner.candiff(top[2] - g[2]) if (top and g) else None
-            ok = bool(top and above and g and dxy is not None and dxy <= tuner.POS_TOL
-                      and dang is not None and dang <= tuner.ANG_TOL)
+            if above and g:
+                cand = min(above, key=lambda d: math.hypot(d[0] - g[0], d[1] - g[1]))
+            else:
+                cand = top if g else None
+            dxy = math.hypot(cand[0] - g[0], cand[1] - g[1]) if cand else None
+            dang = tuner.candiff(cand[2] - g[2]) if cand else None
+            gt_ok = bool(above and cand and dxy <= tuner.POS_TOL and dang <= tuner.ANG_TOL)
+            n_above = len(above)
+            qty_ok = n_above == qty
             pos_rows.append({'name': name, 'score': top[3] if top else 0.0, 'dxy': dxy,
-                             'dang': dang, 'extras': max(0, len(above) - 1),
-                             'ok': ok, 'ms': dt})
+                             'dang': dang, 'n_above': n_above, 'qty': qty, 'gt_ok': gt_ok,
+                             'qty_ok': qty_ok, 'ok': gt_ok and qty_ok, 'ms': dt})
             bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
             for d in above:
                 draw_pose(bgr, d[0], d[1], d[2], tw, th, (255, 170, 60), f'{d[3]:.1f}')
             if g:
                 draw_pose(bgr, g[0], g[1], g[2], tw, th, (80, 220, 130), 'GT',
                           arrow_len=min(90.0, 0.55 * max(tw, th)))
-            cv2.putText(bgr, f'gate {gate:.1f} | {len(above)} above | top {top[3]:.1f}'
-                        if top else f'gate {gate:.1f} | 0 above', (8, 22),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 245), 1, cv2.LINE_AA)
-            sub = (f'{top[3]:.1f} pts' if top else 'no match') + \
+            hdr = f'gate {gate:.1f} | {n_above}/{qty} above'
+            if above:
+                hdr += f' | top {top[3]:.1f}'
+            cv2.putText(bgr, hdr, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 245), 1, cv2.LINE_AA)
+            sub = (f'{top[3]:.1f} pts' if top else 'no match') + f' | matches {n_above}/{qty}' + \
                   (f' | dpos {dxy:.2f} px | dang {dang:.2f} deg' if dxy is not None else '')
             overlays.append((name, bgr, sub))
         neg_rows = []
@@ -192,7 +202,7 @@ def verify_config(cfg, gate, tpl, src, roi, pos, neg, gt):
             bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
             for d in above:
                 draw_pose(bgr, d[0], d[1], d[2], tw, th, (255, 107, 107), f'{d[3]:.1f}')
-            cv2.putText(bgr, f'negative frame | gate {gate:.1f} | {len(above)} above', (8, 22),
+            cv2.putText(bgr, f'negative frame | gate {gate:.1f} | {len(above)} above (target 0)', (8, 22),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 238, 245), 1, cv2.LINE_AA)
             overlays.append((name, bgr, f'max {max((d[3] for d in dets), default=0.0):.1f} | '
                                         f'{len(above)} above gate'))
@@ -987,6 +997,11 @@ class TunerApp:
         self.page = 'images'
         self.theme = load_theme()
         apply_theme(self.theme)
+        # template constraints (survive a theme rebuild; reloaded per workdir)
+        self.min_angle_var = tk.StringVar(value='0')
+        self.max_angle_var = tk.StringVar(value='360')
+        self.qty_var = tk.StringVar(value='1')
+        self.cons_current = dict(tuner.DEFAULT_CONSTRAINTS)
 
         root.title('Bitmap Pattern Matching — Sweep Tuner')
         root.configure(bg=BG)
@@ -1204,9 +1219,37 @@ class TunerApp:
                                  justify='left', anchor='w')
         self.tpl_info.pack(fill='x', padx=12, pady=8)
         btns = tk.Frame(right, bg=CARD)
-        btns.pack(fill='x', padx=12, pady=(0, 12))
+        btns.pack(fill='x', padx=12, pady=(0, 8))
         ttk.Button(btns, text='Crop template...', style='Accent.TButton',
                    command=self.crop_picker).pack(fill='x')
+        box = tk.Frame(right, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        box.pack(fill='x', padx=12, pady=(0, 12))
+        tk.Label(box, text='CONSTRAINTS · sweep + validation', bg=CARD, fg=MUTED,
+                 font=('Segoe UI', 8)).grid(row=0, column=0, columnspan=4, sticky='w',
+                                            padx=10, pady=(8, 4))
+        tk.Label(box, text='min angle °', bg=CARD, fg=TEXT, font=FONT_SM).grid(
+            row=1, column=0, sticky='w', padx=(10, 6), pady=2)
+        e = ttk.Entry(box, textvariable=self.min_angle_var, width=8)
+        e.grid(row=1, column=1, sticky='w', padx=(0, 14), pady=2)
+        e.bind('<FocusOut>', self._constraints_edited)
+        e.bind('<Return>', self._constraints_edited)
+        tk.Label(box, text='target qty', bg=CARD, fg=TEXT, font=FONT_SM).grid(
+            row=1, column=2, sticky='w', padx=(0, 6), pady=2)
+        e = ttk.Entry(box, textvariable=self.qty_var, width=6)
+        e.grid(row=1, column=3, sticky='w', pady=2)
+        e.bind('<FocusOut>', self._constraints_edited)
+        e.bind('<Return>', self._constraints_edited)
+        tk.Label(box, text='max angle °', bg=CARD, fg=TEXT, font=FONT_SM).grid(
+            row=2, column=0, sticky='w', padx=(10, 6), pady=2)
+        e = ttk.Entry(box, textvariable=self.max_angle_var, width=8)
+        e.grid(row=2, column=1, sticky='w', padx=(0, 14), pady=2)
+        e.bind('<FocusOut>', self._constraints_edited)
+        e.bind('<Return>', self._constraints_edited)
+        tk.Label(box, text='Angles in degrees (positive = CCW, inclusive): only this range\n'
+                           'is trained and searched. Target qty = matches expected above\n'
+                           'the gate per positive image; negatives expect 0.',
+                 bg=CARD, fg=DIM, font=('Segoe UI', 8), justify='left', anchor='w').grid(
+            row=3, column=0, columnspan=4, sticky='w', padx=10, pady=(6, 8))
         self.pages['template'] = page
 
     def _page_results(self):
@@ -1355,12 +1398,51 @@ class TunerApp:
         self.mats = {}
         self.reset_results()
         self.load_gt()
+        self.load_constraints()
         for sub, panel in (('pos', self.g_pos), ('neg', self.g_neg)):
             for p in tuner.glob_images(os.path.join(wd, 'images', sub)):
                 self.add_image(p, panel)
         self.load_template()
         self.set_status(f'workdir: {wd}', 'info')
         self.refresh_steps()
+
+    def load_constraints(self):
+        """Load <workdir>/constraints.json (angle range + target match qty)."""
+        wd = self.wd()
+        try:
+            c = tuner.load_constraints(wd) if wd and os.path.isdir(wd) else \
+                tuner.parse_constraints(0.0, 360.0, 1)
+        except tuner.SetupError as e:
+            c = tuner.parse_constraints(0.0, 360.0, 1)
+            self.log_line(f'WARNING: {e} - using default constraints')
+        self.cons_current = dict(c)
+        self.min_angle_var.set(f'{c["min_angle"]:g}')
+        self.max_angle_var.set(f'{c["max_angle"]:g}')
+        self.qty_var.set(str(c['target_qty']))
+
+    def _constraints_edited(self, ev=None):
+        """Persist edited constraints; a change invalidates the last sweep."""
+        wd = self.wd()
+        if not wd or not os.path.isdir(wd) or self.running or self.verifying:
+            return
+        try:
+            c = tuner.parse_constraints(self.min_angle_var.get(), self.max_angle_var.get(),
+                                        self.qty_var.get())
+        except tuner.SetupError as e:
+            self.set_status(str(e), 'warn')
+            return
+        if c == self.cons_current:
+            return
+        try:
+            tuner.save_constraints(wd, c)
+        except OSError as e:
+            self.set_status(f'could not save constraints: {e}', 'warn')
+            return
+        self.cons_current = dict(c)
+        self.reset_results()
+        self.refresh_template_page()
+        self.set_status(f'constraints: angle {c["min_angle"]:g}..{c["max_angle"]:g}°, '
+                        f'{c["target_qty"]} match(es)/positive — run Tune again', 'ok')
 
     def load_template(self):
         wd = self.wd()
@@ -1570,6 +1652,9 @@ class TunerApp:
         info += [f'roi: {self.roi if self.roi else "—"}',
                  f'context pad: {tuner.CTX_PAD} px',
                  f'recipe: {"context (recommended)" if self.src is not None else "tight only"}']
+        c = self.cons_current
+        info.append(f'constraints: angle {c["min_angle"]:g}..{c["max_angle"]:g}° · '
+                    f'target {c["target_qty"]}/positive')
         self.tpl_info.config(text='\n'.join(info))
         # template preview
         ph = png_photo(self.tpl, 270)
@@ -1612,6 +1697,13 @@ class TunerApp:
         if self.verifying:
             self.set_status('verification in progress — wait a moment', 'warn')
             return
+        try:
+            cons = tuner.parse_constraints(self.min_angle_var.get(), self.max_angle_var.get(),
+                                           self.qty_var.get())
+        except tuner.SetupError as e:
+            messagebox.showwarning('Tuner', str(e))
+            self.show_page('template')
+            return
         wd = self.wd()
         if not wd or not os.path.isdir(wd):
             messagebox.showwarning('Tuner', 'choose a workdir first')
@@ -1641,6 +1733,14 @@ class TunerApp:
         except OSError as e:
             messagebox.showerror('Tuner', f'could not sync the image folders: {e}')
             return
+        try:
+            tuner.save_constraints(wd, cons)
+        except OSError as e:
+            self.set_status(f'could not save constraints: {e}', 'warn')
+        self.cons_current = dict(cons)
+        self.min_angle_var.set(f'{cons["min_angle"]:g}')
+        self.max_angle_var.set(f'{cons["max_angle"]:g}')
+        self.qty_var.set(str(cons['target_qty']))
         self.running = True
         self._vtoken = getattr(self, '_vtoken', 0) + 1      # invalidate any late verify
         self.tune_btn.config(state='disabled')
@@ -1651,15 +1751,15 @@ class TunerApp:
         cls = self.cls_var.get().strip() or None
         grid = self.grid_var.get()
         self.show_page('results')
-        threading.Thread(target=self._worker, args=(wd, grid, cls), daemon=True).start()
+        threading.Thread(target=self._worker, args=(wd, grid, cls, cons), daemon=True).start()
 
-    def _worker(self, wd, grid, cls):
+    def _worker(self, wd, grid, cls, cons):
         def log(s):
             self.q.put(('log', s))
             if s.startswith('  ') and 'recall' in s:
                 self.q.put(('progress', None))
         try:
-            rows, picks = tuner.run_tuning(wd, grid, cls, log=log)
+            rows, picks = tuner.run_tuning(wd, grid, cls, log=log, constraints=cons)
             self.q.put(('done', (rows, picks)))
         except Exception as e:
             self.q.put(('error', str(e)))
@@ -1822,17 +1922,22 @@ class TunerApp:
         self.update_ver_summary()
         ok_n = sum(1 for v in pr if v['ok'])
         clean_neg = all(v['n_above'] == 0 for v in nr)
-        self.set_status(f'verified: {ok_n}/{len(pr)} above gate',
+        self.set_status(f'verified: {ok_n}/{len(pr)} positive(s) PASS',
                         'ok' if (ok_n == len(pr) and clean_neg) else 'warn')
 
     def update_ver_summary(self):
         pr, nr = self.verify_pos, self.verify_neg
+        qty = pr[0].get('qty', 1) if pr else 1
         ok_n = sum(1 for v in pr if v['ok'])
         clean_neg = all(v['n_above'] == 0 for v in nr)
-        extras = sum(v['extras'] for v in pr)
-        parts = [f'{self.ver_which} config: {ok_n}/{len(pr)} images match GT above the gate']
-        if pr:
-            parts.append(f'{extras} extra detections')
+        gt_bad = sum(1 for v in pr if not v.get('gt_ok', v['ok']))
+        qty_bad = sum(1 for v in pr if v['n_above'] != qty)
+        parts = [f'{self.ver_which} config: {ok_n}/{len(pr)} positives PASS '
+                 f'(target {qty} match(es) above the gate)']
+        if gt_bad:
+            parts.append(f'{gt_bad} GT miss')
+        if qty_bad:
+            parts.append(f'{qty_bad} count mismatch')
         parts.append(f'negatives: max {max((v["score"] for v in nr), default=0):.1f}, '
                      f'{sum(v["n_above"] for v in nr)} above gate' if nr
                      else 'no negatives given (FP risk unmeasured)')
@@ -1844,7 +1949,7 @@ class TunerApp:
             w.destroy()
         if not self.verify_pos and not self.verify_neg:
             return
-        heads = ('image', 'score', 'Δ pos px', 'Δ angle°', 'extra', 'ms', 'status')
+        heads = ('image', 'score', 'Δ pos px', 'Δ angle°', 'matches', 'ms', 'status')
         for c, h in enumerate(heads):
             tk.Label(self.ver_rows, text=h, bg=CARD, fg=MUTED, font=('Segoe UI', 8),
                      anchor='w').grid(row=0, column=c, sticky='w', padx=4, pady=(0, 4))
@@ -1852,7 +1957,7 @@ class TunerApp:
             vals = (v['name'], f'{v["score"]:.1f}',
                     f'{v["dxy"]:.2f}' if v['dxy'] is not None else '—',
                     f'{v["dang"]:.2f}' if v['dang'] is not None else '—',
-                    str(v['extras']), f'{v["ms"]:.1f}')
+                    f'{v["n_above"]} / {v.get("qty", 1)}', f'{v["ms"]:.1f}')
             for c, val in enumerate(vals):
                 tk.Label(self.ver_rows, text=val, bg=CARD, fg=TEXT, font=FONT_SM,
                          anchor='w').grid(row=i, column=c, sticky='w', padx=4, pady=1)
@@ -1863,7 +1968,8 @@ class TunerApp:
             tk.Label(self.ver_rows, text='negatives', bg=CARD, fg=NEG, font=FONT_BOLD).grid(
                 row=r0, column=0, sticky='w', padx=4, pady=(8, 2))
             for j, v in enumerate(self.verify_neg, start=r0 + 1):
-                vals = (v['name'], f'{v["score"]:.1f}', '—', '—', str(v['n_above']), f'{v["ms"]:.1f}')
+                vals = (v['name'], f'{v["score"]:.1f}', '—', '—', f'{v["n_above"]} / 0',
+                        f'{v["ms"]:.1f}')
                 for c, val in enumerate(vals):
                     tk.Label(self.ver_rows, text=val, bg=CARD, fg=TEXT, font=FONT_SM,
                              anchor='w').grid(row=j, column=c, sticky='w', padx=4, pady=1)

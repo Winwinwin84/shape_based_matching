@@ -769,12 +769,22 @@ or ← →, Shift snaps to 15°. A rotated crop is de-rotated into an upright
 template; the source frame is stored de-rotated with `crop_angle` in
 `roi.txt`. The page shows the ROI in green and the 12 px context band trained
 into the model in orange, plus the crop rotation; a new crop clears
-`gt.json`, whose poses belonged to the old template) and **Tune & verify**
+`gt.json`, whose poses belonged to the old template. The Template page also
+carries the sweep **constraints**: `min angle` / `max angle` (degrees, CCW,
+inclusive; only this range is trained and searched, min == max = single angle)
+and `target qty` (matches expected above the gate on every positive image,
+default 1; negatives always expect 0). They are saved in
+`<workdir>\constraints.json`, reloaded with the workdir, and changing them
+invalidates the last run; angle range is written to the setup yml as
+`angle_start` / `angle_extent` (default 0 / 360), while `target qty` is a
+validation setting) and **Tune & verify**
 (Tune / F5 runs the sweep in a worker thread; SAFEST / FASTEST / BEST cards
 and the grid table show gate, margin, recall and time; the best config is
 verified automatically on every example image — score, dpos/dangle vs GT,
-extra detections, negative hits — with a full-frame overlay viewer).
-Grouping is written back to `images\pos|neg` before each run, so GUI and CLI
+matches `n / target qty`, negative hits — with a full-frame overlay viewer).
+A positive PASSes only when it has a match near GT **and exactly `target qty`
+detections above the gate**; each negative must stay at 0. Grouping is
+written back to `images\pos|neg` before each run, so GUI and CLI
 share workdirs. **Save config as…** exports the selected pick under your own name anywhere on
 disk; since `shm_setup` resolves the referenced images relative to the config
 file, the `template.png` (and `source.png` for the context recipe) are copied
@@ -793,14 +803,22 @@ The tool establishes each positive image's pose with a reference model
 (`gt.json` — edit it if the top match was wrong, then re-run), then trains every
 config in the grid on the same images and reports recall, the lowest score a
 true instance reaches, the highest confuser score, their margin, a suggested
-gate (midpoint), and median find time. Among configs with 100% recall and
+gate (midpoint), and median find time. Template constraints restrict and
+validate the sweep: the angle range trains only that span (F435: 0..360 deg at
+step 2 trains 180 templates; -20..20 deg trains 21, and the best config drops
+from 18.4 to 8.9 ms at threshold 0 / 8.0 to 5.9 ms at the gate), and
+`target qty` is the number of matches expected above the gate per positive
+(the `target qty` best detections per positive are treated as true; one must
+be near GT; negatives expect 0). With the defaults (0..360, qty 1) the sweep
+output is unchanged. Among configs with 100% recall and
 margin ≥ 3 it writes three setup files: **safest** (max margin), **fastest**
 (min time), **best** (max margin within 25% of the fastest time). Without
 `images\neg\` the false-positive risk is measured only against confusers
-inside the positive frames and the report says so — and the sweep takes about
-twice as long, because every config is then run over the positives twice
-(measured: 3.7–4.1 s without negatives vs 2.2 s with one negative on 5 F435
-frames). Timing has two columns: `ms thr 0` is the per-image `shm_find` median
+inside the positive frames and the report says so (those in-frame scores are
+collected in the same find pass: 1.84 s without negatives vs 2.47 s with them
+on the F435 copy). CLI flags `--min-angle`, `--max-angle`, `--qty` set the
+constraints and persist them to `<workdir>\constraints.json` (also editable on
+the GUI Template page). Timing has two columns: `ms thr 0` is the per-image `shm_find` median
 with every candidate refined — the worst case, because during the sweep the
 gate is not known yet — while the three picks are additionally timed at their
 own gate (`ms @ gate`), which is the cycle time production actually sees

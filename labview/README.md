@@ -441,7 +441,9 @@ calibrated threshold — so a tuned station's whole startup is
 the file's folder, so keep `setup_best.yml` next to its `template.png` /
 `source.png`. It replaces any models on the handle (call before spawning
 workers). Errors: -4 file/image unreadable, -2 missing key or bad ROI, -3
-training failed. See USER_MANUAL § 13.10 for the tuner workflow.
+training failed. See USER_MANUAL § 13.10 for the tuner workflow. The tuner's
+Template constraints (min/max angle) become `angle_start` / `angle_extent` in
+the yml; `target qty` is a tuner validation setting and is not stored there.
 
 ## Error handling
 
