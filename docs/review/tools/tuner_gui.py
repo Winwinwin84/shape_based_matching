@@ -34,7 +34,6 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from tkinter import font as tkfont
 
 import cv2
 import numpy as np
@@ -1183,20 +1182,14 @@ class TunerApp:
         self.logo_img = logo_photo(56)
         if self.logo_img is not None:
             tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 9))
-        # place (not pack) so the line spacing can be tighter than the fonts'
-        # natural leading: every line is pulled up by the descent of the line
-        # above it (1 px clearance kept under "Bitmap", whose p descends)
         txt = tk.Frame(head, bg=PANEL)
         txt.pack(side='left')
-        f_big = tkfont.Font(family='Segoe UI Semibold', size=16)
-        f_mid = tkfont.Font(family='Segoe UI Semibold', size=11)
-        f_sm = tkfont.Font(family='Segoe UI Semibold', size=10)
-        self._brand_fonts = (f_big, f_mid, f_sm)
-        tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT, font=f_big).place(x=0, y=0)
-        y2 = f_big.metrics('linespace') - max(1, f_big.metrics('descent') - 1)
-        tk.Label(txt, text='Pattern Matching', bg=PANEL, fg=ACCENT, font=f_mid).place(x=0, y=y2)
-        y3 = y2 + f_mid.metrics('linespace') - f_mid.metrics('descent')
-        tk.Label(txt, text='Sweep Tuner', bg=PANEL, fg=TEXT, font=f_sm).place(x=0, y=y3)
+        tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 16)).pack(anchor='w', pady=(0, 1))
+        tk.Label(txt, text='Pattern Matching', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 11)).pack(anchor='w', pady=(0, 1))
+        tk.Label(txt, text='Sweep Tuner', bg=PANEL, fg=TEXT,
+                 font=('Segoe UI Semibold', 10)).pack(anchor='w')
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
