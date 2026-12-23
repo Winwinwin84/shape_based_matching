@@ -1171,17 +1171,18 @@ class TunerApp:
         self._page_results()
 
     def _sidebar(self, body):
-        side = tk.Frame(body, bg=PANEL, width=218)
+        side = tk.Frame(body, bg=PANEL, width=236)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
         # brand row: grid mark on the left, the three text lines stacked to its
         # right and vertically centred against it (pack centres each side-left
-        # slave in the row cavity)
+        # slave in the row cavity). Widths: 84 logo + 7 gap + 119 px for the
+        # widest line ("Pattern Matching") + padding.
         head = tk.Frame(side, bg=PANEL)
-        head.pack(anchor='w', padx=12, pady=(12, 16))
-        self.logo_img = logo_photo(56)
+        head.pack(anchor='w', padx=10, pady=(12, 16))
+        self.logo_img = logo_photo(84)
         if self.logo_img is not None:
-            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 9))
+            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 7))
         txt = tk.Frame(head, bg=PANEL)
         txt.pack(side='left')
         tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
