@@ -96,6 +96,13 @@ IMG_EXT = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
 THUMB = 104
 CELL_W, CELL_H = 120, 150
 
+# Sidebar brand lines: per font size, (distance from the label's own y to the
+# ink top, ink height from cap top to descender bottom), in px. Measured from
+# the rendered app; Tk is not DPI-aware so these 96 dpi metrics hold at any
+# Windows display scaling. Used to align the text block to the logo mark.
+BRAND_INK = {16: (8.8, 21.2), 11: (5.6, 14.4), 10: (5.6, 11.4)}
+BRAND_GAP_MIN = 4.0   # minimum equal gap between two brand lines, px
+
 
 def png_photo(mat, maxdim=0):
     m = mat
@@ -161,6 +168,30 @@ def logo_photo(width=0):
         if not ok:
             return None
         return tk.PhotoImage(data=base64.encodebytes(buf.tobytes()).decode('ascii'))
+    except Exception:
+        return None
+
+
+def logo_inset():
+    """Fraction of the logo image that is transparent border on each side, as
+    (left, top, right, bottom). The grid mark is drawn inside a square canvas
+    with transparent padding, so the visible mark is smaller than the label
+    that shows it; the brand text has to line up with the mark, not the canvas.
+    Returns None when the file is missing."""
+    p = logo_file()
+    if not p:
+        return None
+    try:
+        m = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+        if m is None:
+            return None
+        alpha = (m if m.ndim == 2 else m[:, :, 3])
+        solid = (alpha > 200).astype('uint8')
+        ys, xs = np.nonzero(solid)
+        if not len(xs):
+            return None
+        h, w = alpha.shape
+        return (xs.min() / w, ys.min() / h, (w - 1 - xs.max()) / w, (h - 1 - ys.max()) / h)
     except Exception:
         return None
 
@@ -1175,38 +1206,45 @@ class TunerApp:
         side = tk.Frame(body, bg=PANEL, width=236)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
-        # brand row: grid mark on the left, the three text lines stacked to its
-        # right and vertically centred against it (pack centres each side-left
-        # slave in the row cavity). Widths: 84 logo + 3 gap + 119 px for the
-        # widest line ("Pattern Matching") + padding.
+        # Brand row: the grid mark and the three text lines share one height -
+        # the cap top of "Bitmap" sits on the mark's top edge, the bottom of
+        # "Sweep Tuner" on its bottom edge, and the two gaps between the lines
+        # are equal. Three measured facts drive it:
+        #  * the png has transparent padding (measured 11.6% per side), so the
+        #    visible mark is only ~77% of the label showing it - the text has to
+        #    line up with the mark, not the canvas;
+        #  * Tk is not DPI-aware, so these fonts always report their 96 dpi
+        #    metrics, which lets the ink geometry be calibrated once (see
+        #    BRAND_INK);
+        #  * the mark is then scaled to the text stack (not the other way round)
+        #    so both ends meet with two equal gaps.
+        # The lines are placed inside a mark-height frame with pack_propagate
+        # off, so the frame cannot collapse (that made the lines vanish once).
+        specs = (('Bitmap', 16, ACCENT), ('Pattern Matching', 11, ACCENT), ('Sweep Tuner', 10, TEXT))
+        fonts = [tkfont.Font(family='Segoe UI Semibold', size=s) for _, s, _ in specs]
+        self._brand_fonts = tuple(fonts)
+        inset = logo_inset() or (0.0, 0.0, 0.0, 0.0)
+        frac = 1.0 - inset[1] - inset[3]
+        stack = sum(BRAND_INK[s][1] for _, s, _ in specs)
+        logo_px = max(84, int(round((stack + 2 * BRAND_GAP_MIN) / frac)))
+        gap = (logo_px * frac - stack) / 2.0
         head = tk.Frame(side, bg=PANEL)
         head.pack(anchor='w', padx=10, pady=(12, 16))
-        self.logo_img = logo_photo(84)
+        self.logo_img = logo_photo(logo_px)
         if self.logo_img is not None:
-            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 3))
-        # The three brand lines are placed (not packed) inside a frame sized from
-        # the font metrics, so the line spacing is set from the measured gaps:
-        # the 4th field pulls a line up (negative = push down) relative to the
-        # previous line's natural leading. Values below give ~1.5x the gaps of
-        # the tight 2/3 setting (measured on screenshots: 7.2 -> 10.8 px and
-        # 5.6 -> 8.4 px). pack_propagate(False) + an explicit size keeps the
-        # frame from collapsing, which is what made the lines vanish once before.
-        f_big = tkfont.Font(family='Segoe UI Semibold', size=16)
-        f_mid = tkfont.Font(family='Segoe UI Semibold', size=11)
-        f_sm = tkfont.Font(family='Segoe UI Semibold', size=10)
-        self._brand_fonts = (f_big, f_mid, f_sm)
-        lines = (('Bitmap', f_big, ACCENT, 0), ('Pattern Matching', f_mid, ACCENT, -2),
-                 ('Sweep Tuner', f_sm, TEXT, 0))
-        w = max(f.measure(t) for t, f, _, _ in lines)
-        ys, y = [], 0
-        for i, (_, f, _, pull) in enumerate(lines):
-            ys.append(y)
-            y += f.metrics('linespace') - (lines[i + 1][3] if i + 1 < len(lines) else 0)
-        txt = tk.Frame(head, bg=PANEL, width=w, height=y)
+            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0,
+                     highlightthickness=0).pack(side='left', padx=(0, 3))
+        w = max(f.measure(t) for f, (t, _, _) in zip(fonts, specs))
+        txt = tk.Frame(head, bg=PANEL, width=w, height=logo_px)
         txt.pack(side='left')
         txt.pack_propagate(False)
-        for (t, f, col, _), top in zip(lines, ys):
-            tk.Label(txt, text=t, bg=PANEL, fg=col, font=f).place(x=0, y=top)
+        base = logo_px * inset[1]  # frame y of the mark's top edge
+        y = base
+        for (t, _, col), f in zip(specs, fonts):
+            off, h = BRAND_INK[f.cget('size')]
+            tk.Label(txt, text=t, bg=PANEL, fg=col, font=f, bd=0, pady=0,
+                     highlightthickness=0).place(x=0, y=y - off)
+            y += h + gap
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
