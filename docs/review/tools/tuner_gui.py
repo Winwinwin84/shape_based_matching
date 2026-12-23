@@ -1130,11 +1130,11 @@ class TunerApp:
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
         tk.Label(side, text='Bitmap', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16, pady=(16, 0))
+                 font=('Segoe UI Semibold', 16)).pack(anchor='w', padx=16, pady=(16, 0))
         tk.Label(side, text='Pattern Matching', bg=PANEL, fg=ACCENT,
                  font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16)
         tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT,
-                 font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16, pady=(0, 18))
+                 font=('Segoe UI Semibold', 8)).pack(anchor='w', padx=16, pady=(0, 18))
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
