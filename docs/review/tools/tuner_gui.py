@@ -345,7 +345,8 @@ class ThumbGrid(tk.Frame):
         super().__init__(master, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         self.app = app
         self.accent = accent
-        self.cols = cols
+        self.cols = cols          # column count, recomputed from the width below
+        self._cw = 0              # canvas width the current layout was built for
         self.items = {}          # path -> {'photo', 'tag', 'items', 'badge'}
         self.tagmap = {}         # tag -> path
         self._seq = 0
@@ -370,6 +371,7 @@ class ThumbGrid(tk.Frame):
         self.canvas.bind('<Motion>', self._hover)
         self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
         self.canvas.bind('<Leave>', self._leave)
+        self.canvas.bind('<Configure>', self._reflow)
         self._hover_tag = None
 
     # -- content ------------------------------------------------------------
@@ -418,10 +420,25 @@ class ThumbGrid(tk.Frame):
             self.remove(path)
             self.add(path, mat, gt.get(os.path.basename(path)))
 
+    def _reflow(self, ev=None):
+        """How many thumbnails fit per row follows the panel width, so resizing
+        the window re-arranges the grid instead of leaving the columns fixed.
+        Only relayouts when the count actually changes."""
+        w = ev.width if ev is not None else self.canvas.winfo_width()
+        if w < 2 * CELL_W:          # not mapped yet (or a 1 px configure)
+            return
+        cols = max(1, (w - 16) // CELL_W)
+        if w == self._cw and cols == self.cols:
+            return
+        self._cw, self.cols = w, cols
+        self._layout()
+
     def _layout(self):
+        # the block is centred in the panel when the width leaves spare room
+        x0 = max(8, (self._cw - self.cols * CELL_W) // 2 + 4) if self._cw else 8
         for i, it in enumerate(self.items.values()):
             r, c = divmod(i, self.cols)
-            x, y = c * CELL_W + 8, r * CELL_H + 8
+            x, y = x0 + c * CELL_W, r * CELL_H + 8
             pw, ph = it['photo'].width(), it['photo'].height()
             self.canvas.coords(it['items'][0], x, y)                          # image
             self.canvas.coords(it['items'][1], x - 3, y - 3, x + pw + 3, y + ph + 3)   # hover frame
@@ -434,7 +451,8 @@ class ThumbGrid(tk.Frame):
                 if bb:
                     self.canvas.coords(bg, bb[0] - 3, bb[1] - 1, bb[2] + 3, bb[3] + 1)
         rows = max(1, -(-len(self.items) // self.cols))
-        self.canvas.configure(scrollregion=(0, 0, self.cols * CELL_W + 12, rows * CELL_H + 4))
+        self.canvas.configure(scrollregion=(0, 0, max(self.cols * CELL_W + 12, self._cw),
+                                            rows * CELL_H + 4))
         self.count.config(text=str(len(self.items)))
 
     # -- interaction --------------------------------------------------------
