@@ -1174,18 +1174,20 @@ class TunerApp:
         side = tk.Frame(body, bg=PANEL, width=218)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
-        # square grid logo (transparent) beside the brand text
+        # brand row: grid mark on the left, the three text lines stacked to its
+        # right and vertically centred against it (pack centres each side-left
+        # slave in the row cavity)
         head = tk.Frame(side, bg=PANEL)
-        head.pack(anchor='w', padx=12, pady=(12, 18))
-        self.logo_img = logo_photo(64)
+        head.pack(anchor='w', padx=12, pady=(12, 16))
+        self.logo_img = logo_photo(56)
         if self.logo_img is not None:
-            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(2, 10))
+            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 9))
         txt = tk.Frame(head, bg=PANEL)
         txt.pack(side='left')
         tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 16)).pack(anchor='w')
+                 font=('Segoe UI Semibold', 16)).pack(anchor='w', pady=(0, 1))
         tk.Label(txt, text='Pattern Matching', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 11)).pack(anchor='w')
+                 font=('Segoe UI Semibold', 11)).pack(anchor='w', pady=(0, 1))
         tk.Label(txt, text='Sweep Tuner', bg=PANEL, fg=TEXT,
                  font=('Segoe UI Semibold', 10)).pack(anchor='w')
 
