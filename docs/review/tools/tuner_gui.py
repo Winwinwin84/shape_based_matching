@@ -286,6 +286,36 @@ def verify_config(cfg, gate, tpl, src, roi, pos, neg, gt):
 
 
 # --------------------------------------------------------------------------- widgets
+class ThemeSwitch(tk.Canvas):
+    """Slider toggle for the dark theme: knob right = dark, knob left = light.
+    Click anywhere on it to flip. Track and knob follow the active theme, and
+    the whole UI is rebuilt on a flip anyway (see TunerApp.toggle_theme)."""
+    W, H = 38, 18
+
+    def __init__(self, master, on, command=None):
+        super().__init__(master, width=self.W, height=self.H, bg=PANEL,
+                         highlightthickness=0, bd=0, cursor='hand2')
+        self.command = command
+        self.on = on
+        self.bind('<Button-1>', self.flip)
+        self.redraw()
+
+    def flip(self, _=None):
+        self.on = not self.on
+        self.redraw()
+        if self.command:
+            self.command()
+
+    def redraw(self):
+        self.delete('all')
+        round_rect(self, 0, 0, self.W - 1, self.H - 1, (self.H - 1) / 2.0,
+                   fill=ACCENT if self.on else BORDER, outline='')
+        r = (self.H - 8) / 2.0
+        cx = (self.W - 1 - r - 2) if self.on else (2 + r)
+        self.create_oval(cx - r, (self.H - 1) / 2.0 - r, cx + r, (self.H - 1) / 2.0 + r,
+                         fill='#ffffff' if self.on else MUTED, outline='')
+
+
 class ScrollFrame(tk.Frame):
     """Vertical scrollable frame (dark)."""
 
@@ -1184,8 +1214,19 @@ class TunerApp:
         self.grid_var = tk.StringVar(value='quick')
         ttk.Radiobutton(bar, text='quick', variable=self.grid_var, value='quick').pack(side='left', padx=(14, 0))
         ttk.Radiobutton(bar, text='full', variable=self.grid_var, value='full').pack(side='left')
-        ttk.Checkbutton(bar, text=('light theme' if self.theme == 'dark' else 'dark theme'),
-                        command=self.toggle_theme).pack(side='right', padx=(14, 12))
+        # Theme switch. Grid-placed in the root's top row instead of packed in
+        # the topbar: the topbar's own widgets are wider than the window at the
+        # default size, so a right-packed control lands past the panel edge
+        # below. In the root cell its right edge follows the window edge and
+        # lines up with the content panel (same 12 px inset).
+        box = tk.Frame(self.root, bg=PANEL)
+        box.grid(row=0, column=0, sticky='e', padx=(0, 12))
+        self.theme_switch = ThemeSwitch(box, on=(self.theme == 'dark'), command=self.toggle_theme)
+        self.theme_switch.pack(side='right')
+        lbl = tk.Label(box, text='dark theme', bg=PANEL, fg=MUTED, font=('Segoe UI', 8),
+                       cursor='hand2')
+        lbl.pack(side='right', padx=(0, 6))
+        lbl.bind('<Button-1>', self.theme_switch.flip)
 
     def _body(self):
         body = tk.Frame(self.root, bg=BG)
