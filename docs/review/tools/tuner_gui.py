@@ -1,4 +1,4 @@
-"""tuner_gui.py — SHM Station Tuner: graphical setup tuner for shm.dll.
+"""tuner_gui.py — Bitmap Pattern Matching / Sweep Tuner: graphical setup tuner for shm.dll.
 
     python tuner_gui.py [workdir]
 
@@ -988,7 +988,7 @@ class TunerApp:
         self.theme = load_theme()
         apply_theme(self.theme)
 
-        root.title('SHM Station Tuner')
+        root.title('Bitmap Pattern Matching — Sweep Tuner')
         root.configure(bg=BG)
         root.geometry('1360x860')
         root.minsize(1150, 720)
@@ -1114,8 +1114,9 @@ class TunerApp:
         side = tk.Frame(body, bg=PANEL, width=272)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
-        tk.Label(side, text='SHM', bg=PANEL, fg=ACCENT, font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16, pady=(16, 0))
-        tk.Label(side, text='STATION TUNER', bg=PANEL, fg=TEXT, font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16)
+        tk.Label(side, text='Bitmap Pattern Matching', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16, pady=(16, 0))
+        tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT, font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16)
         tk.Label(side, text='shape-based matching · setup', bg=PANEL, fg=MUTED, font=FONT_SM).pack(anchor='w', padx=16, pady=(0, 18))
 
         self.steps = {}
