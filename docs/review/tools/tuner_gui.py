@@ -122,6 +122,48 @@ def thumb_photo(mat, gt=None, maxdim=THUMB):
     return png_photo(m)
 
 
+LOGO_FILE = 'bitmap_engineering_logo.png'
+
+
+def logo_file():
+    """Locate the company logo: bundled in the frozen exe, else next to the script."""
+    cands = []
+    if getattr(sys, 'frozen', False):
+        cands += [os.path.join(getattr(sys, '_MEIPASS', ''), LOGO_FILE),
+                  os.path.join(os.path.dirname(sys.executable), LOGO_FILE)]
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), LOGO_FILE))
+    for p in cands:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+def logo_photo(width=0):
+    """Company logo as a PhotoImage (alpha preserved). The resize goes through
+    cv2 INTER_AREA because Tk's own subsample would alias the wordmark away.
+    Returns None when the file is missing (text branding still shows)."""
+    p = logo_file()
+    if not p:
+        return None
+    try:
+        m = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+        if m is None:
+            return None
+        if m.ndim == 2:
+            m = cv2.cvtColor(m, cv2.COLOR_GRAY2BGRA)
+        elif m.shape[2] == 3:
+            m = cv2.cvtColor(m, cv2.COLOR_BGR2BGRA)
+        if width and m.shape[1] != width:
+            h = max(1, int(round(m.shape[0] * width / m.shape[1])))
+            m = cv2.resize(m, (width, h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode('.png', m)
+        if not ok:
+            return None
+        return tk.PhotoImage(data=base64.encodebytes(buf.tobytes()).decode('ascii'))
+    except Exception:
+        return None
+
+
 def round_rect(cv, x0, y0, x1, y1, r, **kw):
     pts = []
     for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
@@ -1007,6 +1049,9 @@ class TunerApp:
         root.configure(bg=BG)
         root.geometry('1360x860')
         root.minsize(1150, 720)
+        self._icon_img = logo_photo(64)
+        if self._icon_img is not None:
+            root.iconphoto(True, self._icon_img)
         self._style()
 
         root.columnconfigure(0, weight=1)
@@ -1129,12 +1174,19 @@ class TunerApp:
         side = tk.Frame(body, bg=PANEL, width=218)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
+        # the wordmark is dark and the grid holds a white cell, so the logo sits
+        # on a white chip — that is how it renders on any background/theme
+        self.logo_img = logo_photo(176)
+        if self.logo_img is not None:
+            chip = tk.Frame(side, bg='#ffffff', highlightbackground=BORDER, highlightthickness=1)
+            chip.pack(anchor='w', padx=12, pady=(12, 0))
+            tk.Label(chip, image=self.logo_img, bg='#ffffff', bd=0).pack(padx=8, pady=6)
         tk.Label(side, text='Bitmap', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 16)).pack(anchor='w', padx=16, pady=(16, 0))
+                 font=('Segoe UI Semibold', 16)).pack(anchor='w', padx=16, pady=(10, 0))
         tk.Label(side, text='Pattern Matching', bg=PANEL, fg=ACCENT,
                  font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16)
         tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT,
-                 font=('Segoe UI Semibold', 8)).pack(anchor='w', padx=16, pady=(0, 18))
+                 font=('Segoe UI Semibold', 10)).pack(anchor='w', padx=16, pady=(0, 18))
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
