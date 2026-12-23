@@ -1176,13 +1176,13 @@ class TunerApp:
         side.pack_propagate(False)
         # brand row: grid mark on the left, the three text lines stacked to its
         # right and vertically centred against it (pack centres each side-left
-        # slave in the row cavity). Widths: 84 logo + 7 gap + 119 px for the
+        # slave in the row cavity). Widths: 84 logo + 3 gap + 119 px for the
         # widest line ("Pattern Matching") + padding.
         head = tk.Frame(side, bg=PANEL)
         head.pack(anchor='w', padx=10, pady=(12, 16))
         self.logo_img = logo_photo(84)
         if self.logo_img is not None:
-            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 7))
+            tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 3))
         txt = tk.Frame(head, bg=PANEL)
         txt.pack(side='left')
         tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
