@@ -34,6 +34,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 import cv2
 import numpy as np
@@ -1183,14 +1184,29 @@ class TunerApp:
         self.logo_img = logo_photo(84)
         if self.logo_img is not None:
             tk.Label(head, image=self.logo_img, bg=PANEL, bd=0).pack(side='left', padx=(0, 3))
-        txt = tk.Frame(head, bg=PANEL)
+        # The three brand lines are placed (not packed) inside a frame sized from
+        # the font metrics, so the line spacing can be tighter than the fonts'
+        # natural leading: each line is pulled up by about half the visible gap
+        # its own leading leaves (measured - more than this and the descending
+        # p of "Bitmap" / g of "Matching" collide with the line below).
+        # pack_propagate(False) + an explicit size keeps the frame from
+        # collapsing, which is what made the lines vanish once before.
+        f_big = tkfont.Font(family='Segoe UI Semibold', size=16)
+        f_mid = tkfont.Font(family='Segoe UI Semibold', size=11)
+        f_sm = tkfont.Font(family='Segoe UI Semibold', size=10)
+        self._brand_fonts = (f_big, f_mid, f_sm)
+        lines = (('Bitmap', f_big, ACCENT, 0), ('Pattern Matching', f_mid, ACCENT, 2),
+                 ('Sweep Tuner', f_sm, TEXT, 3))
+        w = max(f.measure(t) for t, f, _, _ in lines)
+        ys, y = [], 0
+        for i, (_, f, _, pull) in enumerate(lines):
+            ys.append(y)
+            y += f.metrics('linespace') - (lines[i + 1][3] if i + 1 < len(lines) else 0)
+        txt = tk.Frame(head, bg=PANEL, width=w, height=y)
         txt.pack(side='left')
-        tk.Label(txt, text='Bitmap', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 16)).pack(anchor='w', pady=(0, 1))
-        tk.Label(txt, text='Pattern Matching', bg=PANEL, fg=ACCENT,
-                 font=('Segoe UI Semibold', 11)).pack(anchor='w', pady=(0, 1))
-        tk.Label(txt, text='Sweep Tuner', bg=PANEL, fg=TEXT,
-                 font=('Segoe UI Semibold', 10)).pack(anchor='w')
+        txt.pack_propagate(False)
+        for (t, f, col, _), top in zip(lines, ys):
+            tk.Label(txt, text=t, bg=PANEL, fg=col, font=f).place(x=0, y=top)
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
