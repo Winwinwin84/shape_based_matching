@@ -1111,13 +1111,15 @@ class TunerApp:
         self._page_results()
 
     def _sidebar(self, body):
-        side = tk.Frame(body, bg=PANEL, width=272)
+        side = tk.Frame(body, bg=PANEL, width=218)
         side.grid(row=0, column=0, sticky='nsew', padx=12, pady=10)
         side.pack_propagate(False)
-        tk.Label(side, text='Bitmap Pattern Matching', bg=PANEL, fg=ACCENT,
+        tk.Label(side, text='Bitmap', bg=PANEL, fg=ACCENT,
                  font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16, pady=(16, 0))
-        tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT, font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16)
-        tk.Label(side, text='shape-based matching · setup', bg=PANEL, fg=MUTED, font=FONT_SM).pack(anchor='w', padx=16, pady=(0, 18))
+        tk.Label(side, text='Pattern Matching', bg=PANEL, fg=ACCENT,
+                 font=('Segoe UI Semibold', 11)).pack(anchor='w', padx=16)
+        tk.Label(side, text='Sweep Tuner', bg=PANEL, fg=TEXT,
+                 font=('Segoe UI Semibold', 17)).pack(anchor='w', padx=16, pady=(0, 18))
 
         self.steps = {}
         for key, num, title in (('images', '1', 'Images'), ('template', '2', 'Template'), ('results', '3', 'Tune & verify')):
